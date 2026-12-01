@@ -349,11 +349,26 @@ int selftest_tree(void) {
                 for (int f = 0; f < 400; f++) { tank_tick(&T, 0.04f, advisor_rules); T.clock = 1.0f; frame(fa, true); render_grass_loop_bake_more(&T, 4); }
                 frame(fa, true);
                 const int cx = (int)((x0 + x1) * 0.5f);
+#ifdef CONFIG_POCKET_TANK_320X240
+                /* (this fork) the 320 x 240 world: a frond's pixel is one green in BOTH frames, the tree in the water and on the shelf - the
+                   loop's fronds stand where they stood, only their light differs. The night water in the box is lighter here (8,20,16 where
+                   the 1.8's is 0,12,8), and where the tree lights it in the scene (24,36,24) it passed for frond: 188 of the 826 px, so the
+                   control - the loop's bake with the first light only - still read 86 against 80 and passed. Counted on both frames the
+                   control reads 1% brighter and the build 12% */
+                if (!with) memcpy(fb2, fa, sizeof fb2);                                   /* (the frame with the tree shelved, kept for the next pass) */
+                else for (int y = TANK_BOT - 110; y < TANK_BOT - 30; y++) for (int x = cx - 60; x <= cx + 60; x++) {
+                    if (abs(x - cx) < TREE_HALF_W + 4) continue;                       /* (beside the tree, not on it) */
+                    const uint16_t v = FB_SWAP16(fa[y * TANK_W + x]), u = FB_SWAP16(fb2[y * TANK_W + x]);
+                    const int r = (v >> 11) << 3, g = ((v >> 5) & 63) << 2, b = (v & 31) << 3, ru = (u >> 11) << 3, gu = ((u >> 5) & 63) << 2, bu = (u & 31) << 3;
+                    if (g > r + 8 && g > b + 8 && gu > ru + 8 && gu > bu + 8) { fr[1] += r + g + b; fn[1]++; fr[0] += ru + gu + bu; fn[0]++; }   /* a frond's pixel, lit and not */
+                }
+#else
                 for (int y = TANK_BOT - 110; y < TANK_BOT - 30; y++) for (int x = cx - 60; x <= cx + 60; x++) {
                     if (abs(x - cx) < TREE_HALF_W + 4) continue;                       /* (beside the tree, not on it) */
                     const uint16_t v = FB_SWAP16(fa[y * TANK_W + x]); const int r = (v >> 11) << 3, g = ((v >> 5) & 63) << 2, b = (v & 31) << 3;
                     if (g > r + 8 && g > b + 8) { fr[with] += r + g + b; fn[with]++; }      /* a frond's pixel */
                 }
+#endif
                 render_grass_loop_on(false); render_set_grass_loop_task(false); render_set_gfx_level(RENDER_GFX_HIGH);
             }
             const long m0 = fn[0] ? fr[0] / fn[0] : 0, m1 = fn[1] ? fr[1] / fn[1] : 0;

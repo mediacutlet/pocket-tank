@@ -1835,8 +1835,9 @@ upstream's text but for one block.
      arrow but not the corner arrows.
    - `firmware/main/main.c` - the IMU, the sleep modes and the dark, the
      SCREEN and SLEEP settings, the update paths the CYD leaves out, the sleep's
-     grace (20 minutes on a board with no PMIC, where upstream tests the
-     clock chip alone), upstream's sleep hooks, which the dark calls itself,
+     grace on a 320 x 240 board (20 minutes with no PMIC, where upstream
+     tests the clock chip alone - as its own boards still do, in the
+     `#else`), upstream's sleep hooks, which the dark calls itself,
      and THE LIBRARY's fish tank alone (`SHELF_XT_LIBRARY`). Since 0.4.4
      BOOT's press is a chain - the 320 x 240 window, then upstream's
      Waveshare dark glass or MY TANKS, then the plain press - and

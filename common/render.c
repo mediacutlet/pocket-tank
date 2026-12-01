@@ -16449,8 +16449,9 @@ _Static_assert(SHP_PRICE_Y - 1 + 16 < UI(184) && UI(184) + 7 * UI_TEXT(2) < SHP_
    lines had it, the shop's other six showed a bare number) */
 static void have_line(ctx_t *c, int X, int W, int y, int bal) {
 #ifdef CONFIG_POCKET_TANK_320X240
-    /* (this fork) on a 320 x 240 board, YOU HAVE N and no coin of its own, as the lab's pop-up says it there since 0.4.3: the
-       16 px coin keeps its size (ui.h), and under the price's own it ran into what stands under the line (the assert below) */
+    /* (this fork) on a 320 x 240 board, YOU HAVE N and no coin of its own, as THE FISH LAB's pop-up has said it there since
+       0.4.3 (through this line now too): the 16 px coin keeps its size (ui.h), and under the price's own it ran into what
+       stands under the line (the assert below) */
     char line[32]; snprintf(line, sizeof line, "YOU HAVE %d", bal);
     draw_text(c, X + (W - text_w(line, UI_TEXT(2))) / 2, y, UI_TEXT(2), MSP_QUIET, line);
 #else
@@ -16459,10 +16460,11 @@ static void have_line(ctx_t *c, int X, int W, int y, int bal) {
 #endif
 }
 #ifdef CONFIG_POCKET_TANK_320X240
-/* (this fork) have_line's six callers on a 320 x 240 board. The 16 px coin with the words, under the price's own coin, ran
-   5 rows into the shop pop-ups' button (the line at UI(184), the button's top 10 rows under it), 4 into the PAIR card's
-   (render_breed_card) and over the fry pop-up's hours line; the words alone are 7 rows. The shop pop-ups' line is held by
-   SHP_PRICE_Y's assert above and the PAIR card's by BP_H's; the fry pop-up's, its price 4 px higher (shop_fry_modal), here */
+/* (this fork) have_line's callers on a 320 x 240 board: upstream's six, and THE FISH LAB's pop-up (shop_lab_modal). The
+   16 px coin with the words, under the price's own coin, ran 5 rows into the shop pop-ups' button (the line at UI(184), the
+   button's top 10 rows under it), 4 into the PAIR card's (render_breed_card) and over the fry pop-up's hours line; the words
+   alone are 7 rows. The shop pop-ups' line, the lab's among them, is held by SHP_PRICE_Y's assert above and the PAIR card's
+   by BP_H's; the fry pop-up's, its price 4 px higher (shop_fry_modal), here */
 _Static_assert(UI(134) - 1 + 16 < UI(160) && UI(160) + 7 * UI_TEXT(2) < UI(180),
                "the fry pop-up: YOU HAVE (or why not) between its price's coin and its hours line");
 #endif
@@ -16668,9 +16670,8 @@ static void shop_lab_modal(ctx_t *c, const tank_t *t) {
     if (owned) { draw_text(c, x0, Y + SHP_PRICE_Y, UI_TEXT(2), 0xffffff, "EACH FRY"); x0 += text_w("EACH FRY ", UI_TEXT(2)); }
     price_tag(c, x0, Y + SHP_PRICE_Y, price, owned || can ? 0xffffff : MSP_QUIET);
 #ifdef CONFIG_POCKET_TANK_320X240
-    if (!owned && !can) { snprintf(line, sizeof line, "YOU HAVE %d", (int)t->sd_balance);   /* (this fork) the balance as the other pop-ups give it:
-                                                                       a second 16 px coin under the price's would reach the button here */
-                          draw_text(c, X + (W - text_w(line, UI_TEXT(2))) / 2, Y + UI(184), UI_TEXT(2), MSP_QUIET, line); }
+    if (!owned && !can) have_line(c, X, W, Y + UI(184), (int)t->sd_balance);   /* (this fork) the balance as the other pop-ups give it, have_line's
+                                                                     coinless form: a second 16 px coin under the price's would reach the button here */
 #else
     if (!owned && !can) { const int w = text_w("YOU HAVE ", 2) + render_price_w((int)t->sd_balance), x1 = X + (W - w) / 2;   /* (a balance is sand dollars: its coin says so) */
                           draw_text(c, x1, Y + 184, 2, MSP_QUIET, "YOU HAVE"); price_tag(c, x1 + text_w("YOU HAVE ", 2), Y + 184, (int)t->sd_balance, MSP_QUIET); }

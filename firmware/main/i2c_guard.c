@@ -89,11 +89,25 @@ static bool timed_out(esp_err_t e) {
 /* the PMIC asked for a register (its status, REG 00): a real read through the driver's checks, not the probe (which
    skips the bus-busy check). Not tried while a line is still held: it could only fail. 1: answered, 0: failed */
 static int pmic_read(void) {
+#if CONFIG_POCKET_TANK_320X240
+    /* (this fork) THE 320 x 240 BOARDS HAVE NO PMIC - no AXP2101 at 0x34 on the CYD or the Touch-LCD-2 - so this read
+       found nobody: every recovery logged "the PMIC read FAILED", the bus freed or not, and the director's `blackbox
+       recover` said failed. 2: not asked. The recovery's line says so, and its answer is the lines, true when both are
+       free after it. Nothing decides by this read - the back-off and the refusals go by the lines
+       (i2c_guard_rule_recovered, s_stuck) - so no other chip is read in its place */
+    return 2;
+#else
     i2c_master_dev_handle_t dev = NULL;
     for (int i = 0; i < MAP_N; i++) if (s_map[i].h && s_map[i].addr == 0x34) dev = s_map[i].h;
     if (dev) { uint8_t reg = 0x00, v = 0; return __real_i2c_master_transmit_receive(dev, &reg, 1, &v, 1, 20) == ESP_OK; }
     return s_bus && __real_i2c_master_probe(s_bus, 0x34, 20) == ESP_OK;   /* (before the PMIC's own device is made: boot) */
+#endif
 }
+#if CONFIG_POCKET_TANK_320X240   /* (this fork) what the recovery's line says of the read (pmic_read, above) */
+#define PMIC_READ_SAID(p) ((p) > 1 ? "not tried (no PMIC on this board)" : "not tried (a line still held)")
+#else
+#define PMIC_READ_SAID(p) ((p) > 0 ? "answered" : (p) == 0 ? "FAILED" : "not tried (a line still held)")
+#endif
 
 /* THE RECOVERY: the controller's bus reset (its clear: 9 SCL pulses), then - a line still held - the software clear
    (the same pulses from the pins themselves, as the boot clear frees a stuck bus), then the PMIC read. Every wait in it
@@ -116,7 +130,7 @@ static bool recover_locked(const char *why, bool held, bool by_hand) {
                   " | %lu failures so far (%lu touch rests, %lu refused with a line held), the last at 0x%02x",
              (unsigned long)s_recov, why, sda0 ? "high" : "LOW", scl0 ? "high" : "LOW", e == ESP_OK ? "ran" : esp_err_to_name(e),
              soft ? ", then the software clear" : "", sda1 ? "high" : "LOW", scl1 ? "high" : "LOW",
-             pmic > 0 ? "answered" : pmic == 0 ? "FAILED" : "not tried (a line still held)", (unsigned long)(s_rule.gap_us / 1000000),
+             PMIC_READ_SAID(pmic), (unsigned long)(s_rule.gap_us / 1000000),
              (unsigned long)s_fails, (unsigned long)s_rests, (unsigned long)s_refused, s_last);
     return pmic > 0;
 }

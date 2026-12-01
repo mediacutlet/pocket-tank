@@ -50,9 +50,10 @@ A summary; the licence texts are what count.
 - The CYD port's own files, listed in LICENSE-MIT-CYD, may be reused under
   the MIT License alone, apart from the rest of the tree - in another
   project, commercial or not - keeping the copyright and permission notice
-  in LICENSE-MIT-CYD. Three of them also hold a few lines from upstream's
-  MIT releases (layer 1): imu_mpu6050.c, orientation.c and sleep_setting.c.
-  Whoever reuses one of those keeps MediaCutlet's copyright notice too -
+  in LICENSE-MIT-CYD. Four of them also hold a few lines from upstream's
+  MIT releases (layer 1): imu_mpu6050.c, orientation.c, sleep_setting.c
+  and tools/gen_icons_small.py. Whoever reuses one of those keeps
+  MediaCutlet's copyright notice too -
   "Copyright (c) 2026 MediaCutlet", which the file's header names beside
   LM's. The permission notice is the same MIT text for both; NOTICE holds
   it for MediaCutlet's.

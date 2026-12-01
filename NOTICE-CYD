@@ -85,10 +85,18 @@ In the tree, under licences of their own:
   which is under the MIT License, "Copyright (c) 2023 Andrej", with the
   same permission notice as NOTICE's. The rest of each file is upstream's,
   under upstream's terms.
+- firmware/i2c-s3/esp_driver_i2c/ is ESP-IDF 5.4.1's I2C driver, by
+  Espressif Systems, under the Apache License 2.0, as the SPDX header of
+  each of its source files says, with upstream's patches, marked POCKET
+  TANK in i2c_master.c. Upstream added it in v0.4.4, and NOTICE names it;
+  the ESP32-S3 images built here take it, the CYD's and the Touch-LCD-2's
+  among them. Its licence text is not in the tree: ESP-IDF ships it as
+  its LICENSE, and it is at https://www.apache.org/licenses/LICENSE-2.0
 
 Not in the tree: model/llama2.c/ and sim/lvgl/ are cloned separately and
-carry their own MIT licenses. ESP-IDF, and the components idf.py fetches
-into firmware/managed_components/, come with their own licences too.
+carry their own MIT licenses. The rest of ESP-IDF, and the components
+idf.py fetches into firmware/managed_components/, come with their own
+licences too.
 
 OTHER CONTRIBUTORS
 

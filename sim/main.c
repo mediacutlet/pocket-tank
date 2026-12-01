@@ -20401,8 +20401,11 @@ static int selftest_shop(void) {
             setup_begin_place(&tank, 2);
             if (!setup_is_place() || setup_item() != 2) { printf("FAIL: the castle's placement page did not open\n"); return 1; }
             int bx = (PAGE_W - 2 * SETUP_DEPTH_SEG_W) / 2;               /* the two segments, centered on the page */
+            /* (this fork) the order arrow's probe 4 px over it, in its UI(6) slop, written from the arrow: upstream's SETUP_DEPTH_Y + 10 on
+               its boards, where the arrow stands 14 px down the bar; on a 320 x 240 board it stands 13 down, DEPTH_Y + UI(10) is 6 px
+               over it, past the slop's 4, and ORD_Y - UI(4) is 3 */
             if (pg_hit(bx + UI(10), SETUP_DEPTH_Y + UI(10)) != SETUP_HIT_Z0 + DECOR_Z_BACK || pg_hit(bx + SETUP_DEPTH_SEG_W + UI(10), SETUP_DEPTH_Y + UI(10)) != SETUP_HIT_Z0 + DECOR_Z_FRONT
-                || pg_hit(bx - UI(30), SETUP_ORD_Y + UI(10)) != SETUP_HIT_BCK || pg_hit(bx - UI(30), SETUP_DEPTH_Y + SETUP_DEPTH_H + UI(20)) != 0) { printf("FAIL: the castle's two-segment DEPTH bar (the order arrow at its left end since 0.3.9; nothing under it)\n"); return 1; }
+                || pg_hit(bx - UI(30), SETUP_ORD_Y - UI(4)) != SETUP_HIT_BCK || pg_hit(bx - UI(30), SETUP_DEPTH_Y + SETUP_DEPTH_H + UI(20)) != 0) { printf("FAIL: the castle's two-segment DEPTH bar (the order arrow at its left end since 0.3.9; nothing under it)\n"); return 1; }
             pg_touch(bx + UI(10), SETUP_DEPTH_Y + UI(18), true); pg_touch(bx + UI(12), SETUP_DEPTH_Y + UI(20), false);
             if (tank_decor_z(&tank, 2) != DECOR_Z_BACK) { printf("FAIL: BEHIND did not set the castle's depth\n"); return 1; }
             render_tank(&tank, fb, TANK_W); render_setup(&tank, fb, TANK_W, 1.0f);   /* the page draws (the castle live, BEHIND) */

@@ -905,7 +905,8 @@ static int evo_hit(float x, float y) {
        the rest of each gap stays LATER's / KEEP's slop. PAGE_W is 448 on every world (the big screens draw this page at 2x). */
     /* (this fork) through UI(), upstream's 6, 3 and 10 on its boards: the gap is UI(6), 4 px on a 320 x 240 board, so NONE's
        side slop is half the SCALED gap, UI(6) / 2, and the others' slop above and below UI(10) (render.h's 320 x 240 block
-       holds NONE between LATER and KEEP THIS, half of each gap its own and the other half theirs) */
+       holds NONE between LATER and KEEP THIS, half of each gap its own and the other half theirs, and stands the three
+       buttons UI(10) under the tiles, so a slop above ends at the tiles' foot) */
     if (!s_evo_confirm && x >= EVP_NONE_X - UI(6) / 2 && x < EVP_NONE_X + EVP_NONE_W + UI(6) / 2 && y >= EVP_BTN_Y - UI(10) && y < EVP_BTN_Y + EVP_BTN_H + UI(10))
         return SETUP_HIT_NONE;
     if (in_box(x, y, EVP_BACK_X, EVP_BTN_Y, EVP_BACK_W, EVP_BTN_H, UI(10))) return SETUP_HIT_BACK;

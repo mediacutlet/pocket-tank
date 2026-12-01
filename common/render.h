@@ -2107,7 +2107,9 @@ void render_collection_where(int j, int *x, int *y);   /* VISITORS' place j (0..
 #undef  EVP_TILE_Y
 #define EVP_TILE_Y   UI(156)
 #undef  EVP_BTN_Y
-#define EVP_BTN_Y    UI(278)
+#define EVP_BTN_Y    (EVP_TILE_Y + EVP_TILE_H + UI(10))   /* (upstream's 278: the tiles' foot and the 10 px the buttons' slop
+                                                            above fills, setup.c evo_hit. UI(278) is 181, 6 rows under the
+                                                            tiles, and LATER's, NONE's and KEEP THIS's 7 took their last row) */
 #undef  EVP_BTN_H
 #define EVP_BTN_H    UI(42)
 #undef  EVP_BACK_X
@@ -2174,10 +2176,11 @@ _Static_assert(RESET_PANEL_Y + RESET_PANEL_H <= PAGE_H && EVP_BTN_Y + EVP_BTN_H 
                "the scaled pages must fit on this page");
 /* the paragon's reveal (render.c render_evo_page): KEEP's question stands UI(6) round the three tiles, on the page; the
    titles (CHOOSE ONE at UI(16), scale UI_TEXT(3); <NAME> IS READY TO EVOLVE at UI(22)) end over the fish's moving box,
-   which the held page clears every frame (at upstream's 22 and scale 2 the title ran into it); the buttons under the tiles */
+   which the held page clears every frame (at upstream's 22 and scale 2 the title ran into it); the buttons under the tiles,
+   their slop above (UI(10), evo_hit) clear of them: a tap on a tile's last row is the tile's, as on upstream's boards */
 _Static_assert(EVP_TILE_X(0) - UI(6) >= 0 && EVP_TILE_X(2) + EVP_TILE_W + UI(6) <= PAGE_W &&
-               UI(16) + 7 * UI_TEXT(3) <= EVP_FISH_Y0 && UI(22) + 7 * UI_TEXT(2) <= EVP_FISH_Y0 && EVP_TILE_Y + EVP_TILE_H <= EVP_BTN_Y,
-               "the paragon's reveal: its tiles and KEEP's box on the page, the titles over the fish's box, the buttons under the tiles");
+               UI(16) + 7 * UI_TEXT(3) <= EVP_FISH_Y0 && UI(22) + 7 * UI_TEXT(2) <= EVP_FISH_Y0 && EVP_TILE_Y + EVP_TILE_H + UI(10) <= EVP_BTN_Y,
+               "the paragon's reveal: its tiles and KEEP's box on the page, the titles over the fish's box, the buttons' slop under the tiles");
 /* NONE (0.4.4) on CHOOSE ONE: upstream's 80 px button, 6 px clear of LATER and of KEEP THIS, fills the 92 px between them;
    through UI() it is 52 px, 4 clear of each - the 60 px the scaled buttons leave, to the pixel. evo_hit (setup.c) tests it
    first, with half of each gap to the side (UI(6) / 2): the three apart, and each gap holds two halves - NONE's, and the

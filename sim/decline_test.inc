@@ -198,6 +198,14 @@ static int selftest_decline(void) {
             { x0 - UI(6) / 2, cy, SETUP_HIT_NONE, "NONE's 3 px left" }, { x1 + UI(6) / 2, cy, SETUP_HIT_NONE, "NONE's 3 px right" },
             { x0 - UI(6) / 2 - 1, cy, SETUP_HIT_BACK, "the gap's LATER half" }, { x1 + UI(6) / 2 + 1, cy, SETUP_HIT_NEXT, "the gap's KEEP half" },
             { EVP_BACK_X + EVP_BACK_W - 1, cy, SETUP_HIT_BACK, "LATER's right edge" }, { EVP_KEEP_X, cy, SETUP_HIT_NEXT, "KEEP THIS's left edge" },
+#ifdef CONFIG_POCKET_TANK_320X240
+            /* (this fork) a tile's last row is the tile's: the buttons stand UI(10) under the tiles (render.h), so LATER's, NONE's
+               and KEEP THIS's slop above ends at the tiles' foot, as upstream's 10 px does on its boards. At UI(278) the buttons
+               stood a row higher, and their slop took that row */
+            { EVP_TILE_X(0) + EVP_TILE_W / 2, EVP_TILE_Y + EVP_TILE_H - 1, SETUP_HIT_SLOT0, "the left tile's last row, over LATER" },
+            { EVP_NONE_X + EVP_NONE_W / 2, EVP_TILE_Y + EVP_TILE_H - 1, SETUP_HIT_SLOT0 + 1, "the middle tile's last row, over NONE" },
+            { EVP_TILE_X(2) + EVP_TILE_W / 2, EVP_TILE_Y + EVP_TILE_H - 1, SETUP_HIT_SLOT0 + 2, "the right tile's last row, over KEEP THIS" },
+#endif
         };
         for (unsigned k = 0; k < sizeof hp / sizeof hp[0]; k++) {
             const int got = setup_hit(PAGE_X + hp[k].x, PAGE_Y + hp[k].y);

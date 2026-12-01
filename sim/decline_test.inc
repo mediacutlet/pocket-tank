@@ -74,6 +74,40 @@ static int decline_page_shot(const char *prefix) {
 static int dcl_fails;
 #define DC_FAIL(...) do { printf("FAIL: decline: "); printf(__VA_ARGS__); printf("\n"); dcl_fails++; } while (0)
 static void dcl_tick(tank_t *tk, int secs) { for (int k = 0; k < secs; k++) { for (int i = 0; i < tk->n_fish; i++) tk->fish[i].hunger = 2; progression_tick(tk, 1.0f); } }
+#ifdef CONFIG_POCKET_TANK_320X240
+/* D7's frames (this fork): the reveal as a board holds it - two buffers swapped every frame, render_evo_held - with a
+   finger at page (px, py), down or not */
+static uint16_t dcl_hb[2][TANK_W * TANK_H], dcl_was[2][TANK_W * TANK_H], dcl_ref[TANK_W * TANK_H];
+static int dcl_hn;
+static void dcl_frame(float px, float py, bool down) {
+    render_frame_begin(); tank.clock += 1.0 / 30; pg_touch(px, py, down);
+    render_evo_held(&tank, dcl_hb[++dcl_hn & 1], TANK_W, tank.clock);
+}
+/* n frames with nothing new on the page: none draws it whole, nothing outside its moving boxes changes in either buffer, and
+   then the held page is the page drawn whole at the same clock (--selftest-evo-kept's K2 and K3, for NONE's page) */
+static void dcl_held(const char *what, int n, float px, float py, bool down) {
+    dcl_frame(px, py, down); dcl_frame(px, py, down);         /* (a change just made: each buffer drawn whole once) */
+    memcpy(dcl_was, dcl_hb, sizeof dcl_was);
+    int b0, w0, b1, w1; render_evo_held_counts(&b0, &w0);
+    for (int k = 0; k < n; k++) dcl_frame(px, py, down);
+    render_evo_held_counts(&b1, &w1);
+    if (w1 != w0 || b1 != b0 + n) DC_FAIL("D7: %s: %d frames drew the page whole %d times, the boxes alone %d (want 0, %d)", what, n, w1 - w0, b1 - b0, n);
+    int bx[SETUP_EVO_BANDS][4]; const int nb = setup_evo_bands(&tank, bx);
+    int out = 0, ox = 0, oy = 0;
+    for (int j = 0; j < 2; j++) for (int y = 0; y < TANK_H; y++) for (int x = 0; x < TANK_W; x++) {
+        if (dcl_hb[j][y * TANK_W + x] == dcl_was[j][y * TANK_W + x]) continue;
+        bool in = false;
+        for (int i = 0; i < nb && !in; i++) in = x - PAGE_X >= bx[i][0] && x - PAGE_X <= bx[i][2] && y - PAGE_Y >= bx[i][1] && y - PAGE_Y <= bx[i][3];
+        if (!in && !out++) { ox = x; oy = y; }
+    }
+    if (out) DC_FAIL("D7: %s: %d px outside the moving boxes changed (first at %d,%d)", what, out, ox, oy);
+    render_setup(&tank, dcl_ref, TANK_W, tank.clock);        /* (a buffer nobody keeps: the page whole, at this clock) */
+    int d = 0, fx = 0, fy = 0;
+    for (int i = 0; i < TANK_W * TANK_H; i++) if (dcl_hb[dcl_hn & 1][i] != dcl_ref[i]) { if (!d) { fx = i % TANK_W; fy = i / TANK_W; } d++; }
+    if (d) DC_FAIL("D7: %s: the held page differs from the page drawn whole at the same clock (%d px, first at %d,%d)", what, d, fx, fy);
+    dcl_frame(px, py, down); dcl_frame(px, py, down);         /* (the reference draw spoiled both kept buffers: each drawn whole again) */
+}
+#endif
 static int selftest_decline(void) {
     dcl_fails = 0;
     shelf_wipe(); shelf_reboot();
@@ -223,6 +257,33 @@ static int selftest_decline(void) {
     setup_activate(&tank, SETUP_HIT_NONE); setup_activate(&tank, SETUP_HIT_NEXT);
     if (f->evo_wait) DC_FAIL("D6: declined next door");
     f->away = false; setup_cancel(&tank); (void)setup_take_renamed();
+#ifdef CONFIG_POCKET_TANK_320X240
+    {   /* D7 (this fork): NONE's page held as the boards hold the reveal (render_evo_held) - NONE pressed and held on CHOOSE ONE,
+           NONE OF THESE? at rest, its HOLD held part way and full in the doorway, BACK to CHOOSE ONE: each frame draws inside
+           the moving boxes alone, and leaves nothing the page drawn whole does not have. --selftest-evo-kept holds KEEP's
+           question so (K2, K3, K9); NONE's has words, BACK and a bare fish of its own, in boxes render.h's 320 x 240 block
+           places */
+        const float nx = EVP_NONE_X + EVP_NONE_W / 2, kx = EVP_KEEP_X + EVP_KEEP_W / 2, bx = EVP_BACK_X + EVP_BACK_W / 2, by = EVP_BTN_Y + EVP_BTN_H / 2;
+        f->evo_wait = 0; dcl_ready(&tank, 0);
+        setup_begin_evolve(&tank, 0); tank.clock += 1;
+        if (setup_evo_phase(&tank) != SETUP_EVO_CHOOSE) DC_FAIL("D7: CHOOSE ONE is not up (phase %d)", setup_evo_phase(&tank));
+        tank.clock += 0.3; dcl_held("NONE held down on CHOOSE ONE", 12, nx, by, true);
+        dcl_frame(nx, by, false);                                                   /* (let go on NONE: its question) */
+        if (setup_evo_phase(&tank) != SETUP_EVO_KEEP) DC_FAIL("D7: NONE let go: phase %d, want its question", setup_evo_phase(&tank));
+        dcl_held("NONE OF THESE? at rest", 12, 0, 0, false);
+        tank.clock += 0.3; dcl_held("NONE's HOLD held part way", 6, kx, by, true);   /* (0.33 s of its 0.5) */
+        if (f->evo_wait || !(setup_evo_bar(&tank) > 0)) DC_FAIL("D7: NONE's HOLD part way: wait %.0f, bar %.2f - want the bar part filled, nothing declined", f->evo_wait, setup_evo_bar(&tank));
+        dcl_frame(kx, by, false);
+        f->door = DOOR_ASKED;                                                       /* (in the doorway: full, refused, the bar short of its end) */
+        tank.clock += 0.3; dcl_held("NONE's HOLD full in the doorway", 24, kx, by, true);
+        dcl_frame(kx, by, false); f->door = DOOR_NONE;
+        if (f->evo_wait || setup_evo_phase(&tank) != SETUP_EVO_KEEP) DC_FAIL("D7: NONE's HOLD let go in the doorway: wait %.0f, phase %d - want nothing declined, the question up", f->evo_wait, setup_evo_phase(&tank));
+        tank.clock += 0.3; dcl_frame(bx, by, true); dcl_frame(bx, by, false);       /* BACK */
+        if (setup_evo_phase(&tank) != SETUP_EVO_CHOOSE) DC_FAIL("D7: BACK: phase %d, want CHOOSE ONE", setup_evo_phase(&tank));
+        dcl_held("BACK, CHOOSE ONE again", 6, 0, 0, false);
+        setup_cancel(&tank); (void)setup_take_renamed();
+    }
+#endif
     printf("selftest-decline: %s (%d failed)\n", dcl_fails ? "FAIL" : "ok", dcl_fails);
     return dcl_fails ? 1 : 0;
 }

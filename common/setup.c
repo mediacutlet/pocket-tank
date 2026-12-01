@@ -1483,7 +1483,7 @@ static void depth_tile(const tank_t *t, uint16_t *fb, int stride, int x, int y, 
     }
     if (item == 12) {                                   /* the tree (0.4.4): the pumpkin's reading */
         if (z == DECOR_Z_BACK) tree_glyph(fb, stride, cx, yb);
-        leaf_glyph(fb, stride, cx - 14, yb, lh, la); leaf_glyph(fb, stride, cx + 15, yb, lh, lb);
+        leaf_glyph(fb, stride, cx - UI(14), yb, lh, la); leaf_glyph(fb, stride, cx + UI(15), yb, lh, lb);
         if (z != DECOR_Z_BACK) tree_glyph(fb, stride, cx, yb);
         return;
     }

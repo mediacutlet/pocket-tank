@@ -71,8 +71,10 @@ static void on_recv(const esp_now_recv_info_t *info, const uint8_t *data, int le
     portEXIT_CRITICAL(&s_mux);
 }
 
-/* (this fork) ESP-IDF 5.5 hands the send callback the frame's tx info where 5.4 handed the peer's address: the fork
-   builds with 5.5, upstream's pocket boards with 5.4. The argument is not read either way. */
+/* (this fork) ESP-IDF 5.5 hands the send callback the frame's tx info where 5.4 handed the peer's address. Since
+   upstream's 0.4.4 the fork builds its S3 boards with 5.4.1, as upstream does (the patched I2C driver); the 5.5 form
+   is for a build on 5.5 with the stock driver (-DPT_I2C_STOCK=1), as every build here was before. The argument is
+   not read either way. */
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
 static void on_sent(const esp_now_send_info_t *info, esp_now_send_status_t st) {
     (void)info;

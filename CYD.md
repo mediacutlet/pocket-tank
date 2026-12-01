@@ -49,8 +49,10 @@ Against upstream's main (`git log upstream/main..main`):
   The model's distance bands scale with the tank's width, and the algae
   films the glass at the 1.8's pace per cell (*What the port changes*).
 - **The simulator's 320 x 240 world.** `make -C sim 320X240=1` builds
-  `fishsim-320x240`, and `make -C sim check-all` runs the selftests in
-  all seven worlds, upstream's six and this one.
+  `fishsim-320x240`, and `make -C sim check-all PW_SKIP=Q` runs the
+  selftests in all seven worlds, upstream's six and this one (`PW_SKIP=Q`
+  leaves out the one leg that needs upstream's website and node: step 4 of
+  *Syncing with upstream*).
 - **MY TANKS without BOOT.** Upstream's shelves of tanks (0.3.9.3) open
   with BOOT pressed twice or, since 0.4, the milestones page's MY TANKS.
   On a 320 x 240 board a single BOOT press waits 0.4 s for a second before
@@ -68,9 +70,9 @@ What reaches upstream's boards: the IMU code split into one driver per chip
 Kconfig (deepsleep, their default, which is upstream's behaviour), the
 touch hooks, and the tank link's ESP-NOW send callback in ESP-IDF 5.5's
 form beside upstream's 5.4 one. Their simulator pages are byte for byte
-upstream's but for the lines that print the tree's build id; their
-firmware builds, and has been read against upstream's, not run on one of
-those boards.
+upstream's when both trees are built with one build id (step 5 of
+*Syncing with upstream*); their firmware builds, and has been read against
+upstream's, not run on one of those boards.
 
 ## Licence
 
@@ -78,8 +80,11 @@ Pocket Tank's code in this tree, upstream's and the port's, is under two
 licences, in three layers (`NOTICE-CYD` says what they mean together - a
 summary; the licence texts are what count). The third-party code the tree
 also carries keeps its own: ESP Web Tools in `installer/vendor/`
-(Apache-2.0), and llama2.c's `runq.c` inside `common/llm/q4_model.c` and
-`model/runq4.c` (MIT); `NOTICE-CYD` names them.
+(Apache-2.0), llama2.c's `runq.c` inside `common/llm/q4_model.c` and
+`model/runq4.c` (MIT), and, since upstream's v0.4.4, ESP-IDF 5.4.1's I2C
+driver in `firmware/i2c-s3/esp_driver_i2c/` (Apache-2.0, Espressif
+Systems, with upstream's patches marked POCKET TANK in `i2c_master.c`;
+`NOTICE` names it); `NOTICE-CYD` names them.
 
 | Layer | Licence | Copyright | Its text |
 |---|---|---|---|
@@ -251,6 +256,22 @@ tank.
   and the price; a second tap sells the fish for sand dollars. A tank keeps
   at least two fish, so with two the button is dim.
 
+### An elder ready to evolve
+
+An elder that is ready to evolve (0.4.3) has a gold EVOLVE in its stats
+card's MORE place, and on the milestones page its card has EVOLVE beside
+ELDER, which opens the paragon's reveal: three shells (TAP A SHELL), then
+CHOOSE ONE with the three parts, a tap on one trying it on the fish. Under
+them, LATER leaves the choice for another time; KEEP THIS asks once more
+(KEEP THE <PART>?), and HOLD, held until its bar fills, keeps it for good;
+and since 0.4.4 **NONE**, between the two, turns all three down: NONE OF
+THESE? says new ones will be offered later, and HOLD does it. NOT YET and
+BACK leave the questions. A fish that turned its three down waits 4 to 72
+hours of the tank's waking time and is then offered three new parts,
+leaving out the three it declined; a fish visiting next door has no NONE.
+On these boards the reveal is the design scaled: NONE is 52 px wide and
+stands 4 px from each neighbour (*What the port changes*).
+
 ### The shop
 
 UPGRADES, the sand dollar at the foot of the milestones page. The shop
@@ -282,6 +303,15 @@ To move it later, hold a still finger on the piece in the tank for a moment
 (0.7 s) and its placement page opens; or tap its row in the shop, whose card
 has MOVE and SHELVE for a piece in the tank, PLACE and SELL for one on the
 shelf. A locked piece opens only from the shop.
+
+In December DECORATIONS also has **the festive tree** (0.4.4, 75 sand
+dollars; one bought stays yours): a fir in a pot, a star on top and six
+lights that twinkle. With the tank light off they glow, lighting the water
+round the tree, as the pumpkin's candle does, and the seahorse can coil
+round the foot of the star. Its DEPTH is BEHIND or IN FRONT of the grass.
+The tree and its glow keep their pixels on this smaller glass, so the glow
+lights about twice the share of the tank it does on the 1.8 (*What the
+port changes*).
 
 ### MY TANKS
 
@@ -381,7 +411,7 @@ only when the show finds no memory (*What the port changes*).
 | SLEEP | NEVER / SCREEN / LIGHT | under the tiles: what every way into sleep does, on every 320 x 240 board. NEVER ignores it, SCREEN darkens the glass with the chip awake, LIGHT darkens it and light-sleeps. LIGHT is the factory default; a choice is kept in NVS and applies from the next sleep (*Sleeping and waking*) |
 
 At the foot: the release over the build id, small and dim, on two lines
-cut short of LINK ("V0.4.3 ALPHA" over "BUILD" and the build id, whose tail
+cut short of LINK ("V0.4.4 ALPHA" over "BUILD" and the build id, whose tail
 gives way), then LINK and CLOSE on the last two of the milestones foot's
 squares. LINK opens link mode, upstream's tank link (README.md's *The
 living tank*, under *Tanks side by side*), which has never run on a
@@ -556,16 +586,23 @@ over the cable, which keeps the app and the model (*Recovering a board*).
   BATTERY row, which sets that chip's charge current (*The ADVANCED page*).
 - **No PWR key.** BOOT is the sleep key.
 - **No clock chip.** The time runs on through sleep; a power cut or the
-  RESET button loses it (*Still open*).
+  RESET button loses it (*Still open*). So 0.4.4's checks of that chip
+  never run here: neither the boot's judge of its time nor THE CLOCK
+  CHECK, whose TIME CHECK page asks a board with a clock chip and a saved
+  network.
 
 ## Building and flashing
 
 The browser installer is for upstream's boards only; the CYD is built and
-flashed from this tree with ESP-IDF 5.5 (`IDF_PATH`, or
-`~/.espressif/esp-idf/v5.5`). `tools/build_cyd.sh` runs on Linux: it
-flashes only through a `/dev/serial/by-id/` path, which other systems do
-not have. Elsewhere, build with the script and no port, then run its last
-`idf.py` line by hand with your own port.
+flashed from this tree with ESP-IDF 5.4.1 (`IDF_PATH`, or
+`~/.espressif/esp-idf/v5.4.1`), as upstream builds its ESP32-S3 boards:
+since upstream's 0.4.4 an S3 build takes upstream's copy of 5.4.1's I2C
+driver with its fixes (`firmware/i2c-s3`, the patches marked POCKET TANK),
+and `firmware/CMakeLists.txt` stops one on any other IDF. Until 0.4.4's
+sync the fork built every board with 5.5. `tools/build_cyd.sh` runs on
+Linux: it flashes only through a `/dev/serial/by-id/` path, which other
+systems do not have. Elsewhere, build with the script and no port, then
+run its last `idf.py` line by hand with your own port.
 
 **Find the port.** With the board plugged in, `ls /dev/serial/by-id/`
 lists it as
@@ -577,7 +614,7 @@ plug-ins; the script refuses anything that is not a by-id path.
 board goes back to how it arrived (*Recovering a board*):
 
 ```sh
-. "${IDF_PATH:-$HOME/.espressif/esp-idf/v5.5}/export.sh"   # esptool.py comes with ESP-IDF
+. "${IDF_PATH:-$HOME/.espressif/esp-idf/v5.4.1}/export.sh"   # esptool.py comes with ESP-IDF
 esptool.py --chip esp32s3 -p <port> -b 921600 read_flash 0 0x1000000 factory_16MB.bin
 ```
 
@@ -598,7 +635,22 @@ sdkconfig - `sdkconfig.defaults` with `sdkconfig.defaults.cyd` on top - so
 the AMOLED build is untouched, and it flashes nothing when the build fails.
 The defaults only fill in what an sdkconfig lacks, so a changed default
 would never reach the existing one; the script starts it afresh whenever a
-defaults file is newer.
+defaults file is newer. A build directory another ESP-IDF made it deletes
+and builds afresh (it reads `esp-idf_SOURCE_DIR` from `CMakeCache.txt`):
+reconfigured in place, such a directory kept the other IDF's toolchain file
+and its sdkconfig values - a 5.5 one kept 5.5's `PM_SLP_IRAM_OPT=y` - so
+the first run after 0.4.4's sync is a full build.
+
+The script passes upstream's two bench switches on every `idf.py` line, as
+upstream's `tools/flash*.sh` do, 0 unless set in the environment: they are
+CMake cache entries, and a directory once configured as a control would
+otherwise stay one. `PT_I2C_STOCK=1 tools/build_cyd.sh` builds a bench
+control with the IDF's stock I2C driver - its boot log says STOCK I2C
+DRIVER, and it is never an image to keep - and `PT_I2C_FAULT=1` adds the
+director's `i2cfault`. When the build refuses an IDF the script says why,
+in `firmware/CMakeLists.txt`'s words (`pocket-tank: i2c-s3/esp_driver_i2c
+is ESP-IDF 5.4.1's driver; this is 5.5.0`), then BUILD FAILED and the IDF
+it used.
 
 Every build is signed, as upstream's are, with
 `firmware/keys/ota_signing_key.pem` (never committed; `firmware/keys/` is
@@ -719,7 +771,7 @@ at 320 x 240, for previews and the selftests:
 
 ```sh
 make -C sim 320X240=1                       # builds sim/fishsim-320x240
-make -C sim 320X240=1 check                 # its selftests
+make -C sim 320X240=1 check PW_SKIP=Q       # its selftests (PW_SKIP=Q: step 4 of Syncing with upstream)
 ```
 
 README.md's [*Try it: PC simulator*](README.md#try-it-pc-simulator) has the
@@ -769,12 +821,24 @@ would not fit, the page is laid out for the short tank instead (the CYD's
 blocks in `common/render.h` and `common/render.c`):
 
 - the **stats card** goes to two columns, the needs down the left and the
-  traits and MORE down the right (its 24 px and 16 px icons cannot shrink);
+  traits and MORE down the right (its 24 px and 16 px icons cannot shrink).
+  Since 0.4.4 its eleven icons are drawn in code (`common/vicons.c`), 1x on
+  these boards as on upstream's other pocket boards, at the old art's sizes
+  and corners, so the two columns (`TX`, `TY`, `TW`) did not move. The boot
+  still makes the pocket boards' set, the heart at 2x among it, about 7 KB
+  of PSRAM these boards never draw (upstream's rule, left as it is);
 - the **milestones page** uses 24 px copies of the 32 px badges, FIRST
   MUTATION's among them, and keeps every row on one screen; the detail
-  modal keeps the full size. Its icon foot (0.4: UPGRADES, SETTINGS, MY
-  TANKS, VISITORS, CLOSE) is five 22 px squares spread across the glass,
-  x 8 to 312, each with its sprite's 18 px half-size copy (`foot_art`). The
+  modal keeps the full size (a code-drawn badge, such as 0.4.4's TRUST
+  heart for the fry, is drawn there at `2 * UI_TEXT(2)`: the 1x bitmap
+  itself here, 24 px, where the 1.8 draws 48). The modal's corner arrows
+  draw the design's chevron scaled, 8 x 15 in their `UI(40)` x `UI(32)`
+  boxes (`ms_arrow_chevron`): the design's 12 x 24 stood over the boxes'
+  top and bottom edges on every modal that steps through a group - a
+  fish's badges, the tank's, the fry's gates, a fish's card. The page's
+  icon foot (0.4: UPGRADES, SETTINGS, MY TANKS, VISITORS, CLOSE) is five 22 px
+  squares spread across the glass, x 8 to 312, each with its sprite's
+  18 px half-size copy (`foot_art`). The
   TANK row slid left in 0.4.1 to seven badges a page, its page pips right
   under the arrow's rings (`MSP_TPIP_Y`), as on the 1.8. THE WAITING ROW
   (0.4.2) answers a tap from the rows' own left edge, where its bowl starts.
@@ -786,15 +850,21 @@ blocks in `common/render.h` and `common/render.c`):
   (0.4.1) is the keeper page's 22 px squares with the half-size sprites,
   and the area showing is marked by an 8 x 2 bar on the glass's last two
   rows, the half-size foot's scale of upstream's 16 x 2 - which, 4 px under
-  the square, would fall below the glass. Every row - the items', the
-  FRY's, and 0.4.1 to 0.4.3's BACKGROUNDS, SELECTIVE BREEDING and THE FISH
-  LAB - stands in the fork's columns (`SHP_ROW_X`, `SHP_TEXT_X`), four to a
-  page, its button centred on its art (`SHP_BTN_DY`). A pop-up draws its
-  art at 1x, and its price line sits `UI(4)` higher than the design
-  (`SHP_PRICE_Y` in `render.c`), so the 16 px coin clears the YOU HAVE
-  line under it. THE FISH LAB's pop-up, not owned and short of its price,
-  says YOU HAVE N without upstream's second coin, which would reach its
-  button;
+  the square, would fall below the glass. Every row - the items' (0.4.4's
+  festive tree among them), the FRY's, and 0.4.1 to 0.4.3's BACKGROUNDS,
+  SELECTIVE BREEDING and THE FISH LAB - stands in the fork's columns
+  (`SHP_ROW_X`, `SHP_TEXT_X`), four to a page, its button centred on its
+  art (`SHP_BTN_DY`). A pop-up draws its art at 1x, and its price line sits
+  `UI(4)` higher than the design (`SHP_PRICE_Y` in `render.c`), so the
+  16 px coin clears the YOU HAVE line under it. That line has no coin of
+  its own here: 0.4.4's `have_line` gives upstream's six (SELECTIVE
+  BREEDING, the fry, a background, the castle's upgrade, an item and the
+  PAIR card) the balance with a coin, and on a 320 x 240 board it says
+  YOU HAVE N, as THE FISH LAB's pop-up has since 0.4.3 and now does through
+  it: with the coin it ran 5 rows into the shop pop-ups' button, 4 into the
+  PAIR card's and over the fry pop-up's hours line. Those pages are the
+  0.4.3 fork's, pixel for pixel, and asserts by `SHP_PRICE_Y`, `BP_H` and
+  `have_line` hold the line;
 - **settings** gains a SCREEN tile, UPRIGHT or FLIPPED, for a board with
   no IMU to turn the picture (`firmware/main/orientation.c`, kept in NVS
   beside the brightness, and re-saved after a tank reset as the brightness
@@ -919,6 +989,20 @@ steps over the label's 7 rows and the gap scaled, and its COLLECTED stamp
 stands beside STAGE, since IN YOUR TANK at scale 1 reaches the stamp's
 design place.
 
+**The notices' warning triangle is the design scaled** (0.4.4's sync), as
+the other notices' pictures - the moon, the tick, the pill - already were:
+22 rows from 9 px under the card's top (`NOTE_WARN_*`, before
+`render_notice` in `common/render.c`), its strokes still 2 px and its mark
+3 px. AI MODEL DAMAGED, WRONG VERSION and 0.4.4's OLDER VERSION carry a
+second caption line, which lifts the title to `UI(70)`, 46 px, and
+upstream's 34 rows from 14 px ran the triangle's base through the title's
+top rows - AI MODEL DAMAGED's ever since that notice came. The mark's rows
+are the design's gaps scaled, the dot `UI(3)` over the base and the bar
+`UI(3)` over the dot, and the bar takes the rest: `UI()` of each of the
+design's numbers stood the dot on the base. Its base now ends 14 rows over
+the title, and a static assert holds the triangle clear of it and the mark
+inside it.
+
 **The paragon's reveal and THE FISH LAB are the design scaled** (0.4.3's
 sync), and so are the first run's BODY, FINS and COLORS, which are the
 lab's stage pages over the live tank. `render.h`'s 320 x 240 block gives
@@ -940,6 +1024,25 @@ plate ran into the letters' band; and the sword plant's placement page,
 with a piece beside the plant, moves its hint to the drag zone's top and
 the chevron onto the sand under it.
 
+**NONE on the reveal (0.4.4) is upstream's button through `UI()`**: 52 px
+wide (`EVP_NONE_W`, `UI(80)`), standing `UI(6)` = 4 px from LATER and from
+KEEP THIS, which is exactly the 60 px the scaled buttons leave between
+them. `evo_hit` in `common/setup.c` tests it first, as upstream's does,
+with half of each scaled gap to its side, `UI(6) / 2` = 2 px, the other
+half its neighbour's, and `UI(10)` = 7 px above and below; `render.h`
+asserts the three apart and each gap two halves. NONE OF THESE? stands in
+KEEP's question box (`UI(6)` round the three tiles), its three lines on
+KEEP's rows, and `render.c` asserts each clear of the line above by the
+design's gap scaled; BACK and HOLD take KEEP's places. The three buttons
+stand `UI(10)` under the tiles' foot, at y 182 (`EVP_BTN_Y` is a formula,
+`EVP_TILE_Y + EVP_TILE_H + UI(10)`), not at `UI(278)`, 181: upstream's
+buttons are 10 px under the tiles and their 10 px slop above fills that
+gap to the tiles' foot, but at `UI(278)` the gap was 6 rows against
+`UI(10)`'s 7, so from 0.4.3's sync a tap on a tile's last row answered
+LATER or KEEP THIS, and with NONE the whole row did. `render.h` asserts
+the buttons' slop clear of the tiles, and the question box now stands
+3 px clear of the buttons, the 1.8's 4 scaled.
+
 **A hold-approach starts 120 px from the finger, not 140** (`common/tank.c`,
 `HOLD_APPROACH_FROM`). Upstream's 0.3.9.3 moved the start out to 140 px,
 past the ring its fish now swim round a held finger. On the 320 x 240 tank a
@@ -957,6 +1060,39 @@ was set down on top of it; with a crab already in the water, the search for
 clear sand pushed it against the urchin's spot instead. Here it starts left
 of the urchin's spot by its own half and 30 px (x 110 to 134 for a baby),
 where neither critter is set down on it later.
+
+**The festive tree keeps its pixels** (0.4.4), as every piece does: 70 x 87
+px as placed, its star 86 px over the back line, on both glasses. Its own
+spot is `TANK_FLOOR_X(90)`, x 64 here, which overlaps the coral's own spot
+(x 107) by 23 px, where on the 1.8 the two overlap by 6; the 320 px floor
+has no spot clear of every other piece's own spot (*Still open*). The
+seahorse's post round the star's foot is at y 154 (162 IN FRONT), well
+inside the glass, and `--selftest-tree`'s K puts 29 to 31% of its holds on
+the star, inside upstream's 20 to 45%. On the placement page the tree's
+DEPTH tiles stand their leaves `UI(14)` and `UI(15)` from it, 9 and 10 px
+here, as the castle's, the coral's, the reef cluster's, the pumpkin's and
+the volcano's tiles do (`depth_tile` in `common/setup.c`): at upstream's 14
+and 15 px the 240 px page's shorter leaves stood clear of the tree, and
+BEHIND and IN FRONT drew the same picture. Its shop row is an ordinary
+item's in the fork's columns: DECORATIONS has six rows without the pumpkin
+(pages of four and two) and seven with it (four and three).
+
+**The night lights keep the 1.8's reach.** A lit piece - the pumpkin's candle,
+and since 0.4.4 the tree's lights - lights the water round it out to
+`PK_HALO_R` 176 and `PK_HALO_RY` 150 px (`common/render.c`), as on
+upstream's glass: the glow is part of the piece's look, and the pieces keep
+their pixels. So the same pool covers about twice the share of this smaller
+tank. Brightened by 16 levels or more, the pumpkin alone at its own spot
+lights 24.5% of the tank (11.6% on the 1.8), the tree alone 14.6% (6.6%),
+both at their own spots 30.5% (16.1%), and both at the floor's two ends
+36.4% (15.1%), in 319 of the 320 columns, with no dark water between them.
+The top ~90 rows stay dark, and nothing blows out (`--selftest-tree`'s E).
+A reach scaled by 320 / 448 would hug every piece tighter than on
+upstream's glass and move every number that reads the light; which reads
+right is for the glass (*Still open*). On the host the tree adds ~15 us to
+a night frame (36 to 51 us), and with the pumpkin lit too a frame goes
+from 56 to 70 us and a scene bake from 1.1 to 1.9 ms, the 1.8's in
+proportion.
 
 **BOOT's single press waits 0.4 s** on a 320 x 240 board. Upstream's two
 presses for MY TANKS (0.3.9.3) cost nothing on its boards, where BOOT alone
@@ -1074,6 +1210,20 @@ clock behind the save's stamp and the sleep counted as nothing.
 reads turned 180 degrees from the picture, and the AMOLED's 10 px
 finger-landing correction made every miss land above its button, so it is
 0 here.
+
+**The I2C bus guard knows there is no PMIC** (0.4.4's sync). Upstream's
+guard (0.4.3, `firmware/main/i2c_guard.c`) frees a stuck bus and then reads
+the AXP2101 at 0x34 to see that it answers. No 320 x 240 board has one, so
+every recovery logged "the PMIC read FAILED", the bus freed or not, and the
+director's `blackbox recover` answered failed. Here the read is not tried
+(`pmic_read`, `PMIC_READ_SAID`): the recovery's line says "not tried (no
+PMIC on this board)", its answer is the lines, true when both are free
+after it, and `blackbox recover` says "both lines free after it" or "a line
+still held". Nothing decides by that read - automatic recoveries ignore it,
+the back-off and the refusals go by the lines, and the black box keeps only
+counts - so no other chip is read in its place. Upstream's boards compile
+`i2c_guard.c` and `director.c` to the same code as upstream's. The guard's
+rule is upstream's, numbers and all (*Still open*).
 
 ## Measured (2026-09-26, the first board)
 
@@ -1335,6 +1485,16 @@ there needs the IMU's INT line wired (below).
   reset (GPIO18, which floating could reset the FT6336 in every slice), the
   amplifier's enable (GPIO1, off when high) and the backlight (GPIO45) - and
   leaves the rest isolated, as every 1 s slice of the old grace did.
+- **The light sleep's code runs from flash since 0.4.4's sync.** On
+  ESP-IDF 5.4.1 `CONFIG_PM_SLP_IRAM_OPT` is n, as on upstream's S3 boards;
+  on 5.5 it was y, selected by `PM_SLEEP_FUNC_IN_IRAM`. So about 2.1 KB of
+  light-sleep code runs from flash now, and by ESP-IDF's own help text each
+  light sleep's entry and exit can take up to ~310 us longer (at 160 MHz;
+  the CYD runs at 240). The dark light-sleeps in 0.1 s slices, which bounds
+  this at about 3 ms more awake a second; what the dark draws is unmeasured
+  either way. `CONFIG_PM_SLP_IRAM_OPT=y` in `sdkconfig.defaults.cyd` and
+  `.wst` would put it back for about 2.1 KB of internal RAM, of the 4.5 KB
+  5.4.1 frees against 5.5. Undecided.
 - **Nothing takes the tank back into the dark.** There is no idle timeout:
   a wake that nobody meant - a bump that read as a pick-up - leaves it lit
   until it is laid face down. If that happens in the case, a timeout back
@@ -1361,6 +1521,18 @@ there needs the IMU's INT line wired (below).
   RTC timer too): the clock starts again from the save's stamp (or the
   build time, if that is later), and that absence is not lived through.
   Deep sleep keeps it.
+- **The I2C guard's rule is upstream's** (0.4.3; *What the port changes*
+  for its PMIC read). Its touch rest - timeouts at 0x38 with both lines
+  free, counted as rests, not failures - was tuned on the watch's FT3168.
+  On the CYD 0x38 is the FT6336, of the same FocalTech family, read through
+  esp_lcd with no software timeout, so a timeout there can only be the
+  controller's own SCL timeout, and the driver resets the controller at the
+  next transaction after any timeout. But on a CYD without an IMU the touch
+  is the only chip read regularly (no PMIC, no clock chip, the codec only
+  round a cue): if the FT6336 timed out over and over with the lines free,
+  those reads would count as rests and the failures-in-a-row recovery would
+  never run. Not seen; a held line still recovers. Whether the CYD wants a
+  rule of its own is undecided.
 - **Sending while drawing.** A frame is drawn and then sent, one after the
   other; sending it while the next one is drawn would lift the ceiling at
   40 MHz to about 33 fps.
@@ -1376,10 +1548,17 @@ there needs the IMU's INT line wired (below).
   none come out, and an adult's depth against it hardly ever changes (7
   changes in twenty minutes in `--selftest-depth-pop`'s old staging, none
   with it IN FRONT); `--selftest-hold-emerge` and `--selftest-depth-pop`
-  stage it at x 122 in this world. Undecided: a 320 x 240 default spot at
-  one end of the span (new volcanoes only), a side-exit fallback in
-  `tank.c` (it frees fish up to size ~1.16 at x 160, not fed adults or
-  elders), or leaving it.
+  stage it at x 122 in this world. With another piece IN FRONT beside it,
+  a fish behind the two has no way out anywhere on this floor: the pair
+  reaches within 26 px of both glasses with no top to go over, so 0.4.4's
+  `--selftest-sh-trap-more` stages its fish cases with the pumpkin and the
+  reef cluster here. The full castle (stage 3: 192 px wide, its top at
+  y 64) has the same trouble at the floor's middle: a size 1.12 fish behind
+  it at x 160 stays hidden, while at the castle's own spot (x 214 here) the
+  way out is on its left and the fish comes out in 16 s. Undecided: a
+  320 x 240 default spot at one end of the span (new volcanoes only), a
+  side-exit fallback in `tank.c` (it frees fish up to size ~1.16 at x 160,
+  not fed adults or elders), or leaving it.
 - **The grass is taller than the glass**, and not since 0.4: the 320 x 240
   world has always taken the 1.8's frond pitch (`VEG_SEG_PX`, 3.2 px, in
   `common/tank.h`), where upstream's taller boards scale theirs so that
@@ -1437,22 +1616,46 @@ there needs the IMU's INT line wired (below).
   badge and the fry's HOLD step come in fair time is a check on the glass.
 - **The crab card's COLLECT** (0.3.9.4) touches the big numbers above it on
   a 240 px card, both scaled from upstream's design.
-- **0.4.3's pages have not been on the glass**, a CYD's or a
-  Touch-LCD-2's: everything the sync laid out is checked in the simulator
-  only - the keeper page's 22 px icon foot, the fish card's 26 px buttons
-  with their half-size sprites and the halved bowl, the TANK row's pips
-  under its arrow, the shop's area bar (8 x 2 on rows 238 and 239) and the
-  half-size crab's 2 px lift in its square, the cards over the tank,
-  VISITORS, THE FISH LAB and the paragon's reveal. The tank link has never
-  run on either board: link mode, the DRIFTED notice and VISITORS are
-  checked only in the 320 x 240 world's pictures.
+- **0.4.3's and 0.4.4's pages have not been on the glass**, a CYD's or a
+  Touch-LCD-2's: everything those syncs laid out is checked in the
+  simulator only - the keeper page's 22 px icon foot, the fish card's 26 px
+  buttons with their half-size sprites and the halved bowl, the TANK row's
+  pips under its arrow, the shop's area bar (8 x 2 on rows 238 and 239) and
+  the half-size crab's 2 px lift in its square, the cards over the tank,
+  VISITORS, THE FISH LAB and the paragon's reveal; and from 0.4.4 NONE and
+  its question, the reveal's buttons a row lower, the code-drawn icons on
+  the stats card and the fry's TRUST heart, the corner arrows' chevron, the
+  notices' triangle, and the festive tree in the shop, on its placement
+  page and in the water. The tank link has never run on either board: link
+  mode, the DRIFTED notice and VISITORS are checked only in the 320 x 240
+  world's pictures.
+- **The festive tree and the night lights** (0.4.4) have been seen in the
+  simulator only. Whether a glow that covers 25 to 36% of this tank - two
+  lights at the floor's ends merging with no dark water between them -
+  reads right at 143 ppi is for the glass; a reach scaled by 320 / 448,
+  about 0.71, is the other way (*What the port changes*). The tree's DEPTH
+  tiles read green on green, so BEHIND and IN FRONT are plain but subtler
+  than the pumpkin's orange. The twinkle's cost and the night scene's bake
+  with two lights are unmeasured on the board.
+- **The festive tree's own spot** (`TREE_X_DEFAULT`, x 64 here) overlaps
+  the coral's by 23 px, where on the 1.8 the two overlap by 6. No spot on
+  the 320 px floor is clear of every other piece's own spot, so it is
+  upstream's; a 320 x 240 spot of its own is undecided.
 - **The golden-hash selftests compare only on Apple arm64**
   (`--selftest-bg-golden`, `--selftest-gfx-high`'s `GFX_GOLD`,
   `--selftest-vignette-off`'s `VO_GOLD_MED`, `--selftest-libload`'s and
   `--selftest-oldfish`'s). The 320 x 240 world takes the rectangle's tables
   (their `#else`), so on Linux it passes them unchecked, and on a Mac it
   would fail them. It needs tables of its own, made on a Mac, or a skip in
-  this world.
+  this world. Likewise `--selftest-seam`, plain and with 0.4.4's
+  `SEAM_DECLINE=1 SEAM_EVENTS=600` (the seam soak with declines), says
+  "skipped (the section swap is Mach-O only)" on Linux: in this world it
+  has never run.
+- **A price's number stands at the top of its 16 px coin** on 320 x 240,
+  on every price line since 0.4.1's shop rows: the number keeps scale 1's
+  7 rows beside the coin's 16. Centring it would move every price and the
+  words that share those lines (EACH FRY, A FRY). Seen in the simulator and
+  left as it is; the glass decides.
 - **Upstream's own, seen in its worlds in the simulator** (the fork sends
   nothing back): THE FISH LAB's held FINS page leaves a ring's trail under
   the stage's moving box for some long belly fins (rows 266 to 268 on the
@@ -1524,6 +1727,11 @@ What only its own hardware can confirm, since nobody here has one:
   cannot, so the dark still wakes on a touch;
 - **that the CST816D answers through the dark,** or, if it dozes, that a
   touch brings it back in time for the next look;
+- **what the I2C bus guard makes of the CST816D** (0.4.3's guard, upstream's
+  rule). Its touch rest is a timeout at 0x38; the CST816D is at 0x15, so if
+  it dozes and does not answer, its reads count as failures: four in a row
+  run a recovery on free lines, and the back-off then doubles the gap, up
+  to 10 minutes. Upstream's 1.8 V2 board's CST816 takes the same path;
 - **what the dark draws.** The panel gets DISPOFF, not SLPIN, and the IMU
   stays awake for the pick-up; if the glass glows or the cell drains faster
   than it should, the backlight's hold and those two are where to look. The
@@ -1552,15 +1760,20 @@ path (*Building and flashing*) and its factory image backed up the same
 way:
 
 ```sh
-. "${IDF_PATH:-$HOME/.espressif/esp-idf/v5.5}/export.sh"
+. "${IDF_PATH:-$HOME/.espressif/esp-idf/v5.4.1}/export.sh"
 idf.py -B build_wst -D SDKCONFIG=build_wst/sdkconfig \
-       -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.wst" build
+       -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.wst" -D PT_I2C_STOCK=0 build
 esptool.py --chip esp32s3 -p <port> -b 921600 write_flash 0x290000 ../model/out/model_q4.bin   # the first time: the model
-idf.py -B build_wst -D SDKCONFIG=build_wst/sdkconfig -p <port> -b 921600 flash
+idf.py -B build_wst -D SDKCONFIG=build_wst/sdkconfig -D PT_I2C_STOCK=0 -p <port> -b 921600 flash
 ```
 
-The defaults only fill in what an sdkconfig lacks: after a defaults file
-changes, delete `build_wst/sdkconfig` before building. `PT_BOARD` names the
+ESP-IDF 5.4.1, as the CYD's (*Building and flashing*); `-D PT_I2C_STOCK=0`
+brings a directory once configured as a bench control back to the patched
+driver. The first time on 5.4.1, delete `build_wst` entirely, not only its
+sdkconfig: reconfigured by 5.4.1, a 5.5 directory keeps 5.5's toolchain
+file and 5.5's sdkconfig values. The defaults only fill in what an
+sdkconfig lacks: after a defaults file changes, delete
+`build_wst/sdkconfig` before building. `PT_BOARD` names the
 image `wst_320x240`. An sdkconfig from the pull request's own build, which
 named the board `CONFIG_POCKET_TANK_BOARD_TLCD2`, keeps its board:
 `firmware/main/sdkconfig.rename` carries the old name across (and the
@@ -1598,10 +1811,15 @@ upstream's text but for one block.
      For the pages these boards scale - the reset prompt's tall pages, the
      critter cards' foot, the paragon's reveal, THE FISH LAB
      (`RESET_PANEL_*`, `RENDER_CRIT_*`, `EVP_*`, `LAB_*`, `STG_*`,
-     `LAB_TUBE_*`) - the block holds upstream's numbers through `UI()`, and
-     `EVP_FISH_Y1`'s `EVP_TILE_Y - UI(6) - 1` mirrors upstream's `- 7`: an
-     upstream change to any of them has to be repeated there, so compare
-     them at every sync. `RESET_PANEL_W` is the fork's own 240. The fork's
+     `LAB_TUBE_*`) - the block holds upstream's numbers through `UI()`,
+     `EVP_FISH_Y1`'s `EVP_TILE_Y - UI(6) - 1` mirrors upstream's `- 7`, and
+     0.4.4's `EVP_NONE_X`'s `+ UI(6)` its `+ 6`: an upstream change to any
+     of them has to be repeated there, so compare them at every sync.
+     `RESET_PANEL_W` is the fork's own 240, and since 0.4.4's sync
+     `EVP_BTN_Y` is a formula, `EVP_TILE_Y + EVP_TILE_H + UI(10)`, not
+     upstream's 278 through `UI()` (below): an upstream change to
+     `EVP_TILE_Y`, `EVP_TILE_H`, `EVP_BTN_Y` or `evo_hit`'s 10 px slop is
+     checked against it. The fork's
      settings taps, `SET_TAP_FLIP` and `SET_TAP_SLEEP`, are 40 and 41,
      `#define`s beside upstream's enum (below says why).
    - `common/render.c` - the CYD's paths for the card, the badges, the shop's
@@ -1609,18 +1827,34 @@ upstream's text but for one block.
      feet's half-size sprites (`foot_art`, `bowl_icon_half`), the cards over
      the tank, link mode and VISITORS (`LINK_*`, `COLL_*`), MY TANKS's foot
      and THE LIBRARY (`SH_*`), the reset prompt and the paragon's held
-     boxes.
+     boxes; since 0.4.4's sync `have_line`'s coinless YOU HAVE, the
+     notices' warning triangle (`NOTE_WARN_*`, inside `render_notice`) and
+     the milestones modal's corner arrows (`ms_arrow_chevron`). An upstream
+     change to the triangle lands in the `#else` and is repeated in the
+     320 x 240 branch; one to `ms_chevron`'s look reaches the TANK row's page
+     arrow but not the corner arrows.
    - `firmware/main/main.c` - the IMU, the sleep modes and the dark, the
      SCREEN and SLEEP settings, the update paths the CYD leaves out, the sleep's
      grace (20 minutes on a board with no PMIC, where upstream tests the
      clock chip alone), upstream's sleep hooks, which the dark calls itself,
-     and THE LIBRARY's fish tank alone (`SHELF_XT_LIBRARY`).
+     and THE LIBRARY's fish tank alone (`SHELF_XT_LIBRARY`). Since 0.4.4
+     BOOT's press is a chain - the 320 x 240 window, then upstream's
+     Waveshare dark glass or MY TANKS, then the plain press - and
+     `device_poweroff` keeps the fork's sleep reason beside upstream's P4
+     and Tab5 bench lines.
    - `sim/main.c`, and since 0.4.3's sync upstream's harnesses beside it
      (`selftest_touch.c`, `selftest_libload.c`, `selftest_move.c`,
      `selftest_octokeep.c`, `selftest_full_reset.c`,
      `selftest_critshelf.c`, `selftest_upgrade042.c`, `stretch_test.inc`,
-     `evo_kept_test.inc`, `updui_shot.c`) - the 320 x 240 world's selftest
-     branches and snapshots.
+     `evo_kept_test.inc`, `updui_shot.c`, and since 0.4.4's
+     `decline_test.inc`, `selftest_tree.c` and `sh_trap_test.inc`) - the
+     320 x 240 world's selftest branches and snapshots.
+   - `sim/Makefile` - the 320 x 240 world, and since 0.4.4's sync the two
+     `--selftest-pw` lines, upstream's with their letters wrapped in
+     `$(subst $(PW_SKIP),,...)` (step 4). When upstream changes either
+     line, take upstream's and wrap its letters again; the fork's block
+     above them, which holds `PW_SKIP ?=`, gives the reason. If upstream
+     ships `site/`, or makes leg Q skip itself, `PW_SKIP` can go.
    - `firmware/main/touch_port_ft3168.c` - the FT6336's and the CST816D's
      init, the CYD's turn, and the 5 s holds that open MY TANKS on a locked
      glass and from an experimental tank's corner.
@@ -1665,7 +1899,9 @@ upstream's text but for one block.
    - Smaller blocks that can meet an upstream edit:
      `firmware/main/CMakeLists.txt` and `Kconfig.projbuild` (the board, the
      IMUs, the sleep modes), `board_pins.h`, `audio_port_es8311.c`,
-     `director.c`, `link_port_espnow.c` and `link_spike.c` (the ESP-NOW
+     `director.c` (and its `blackbox recover` line), `i2c_guard.c`
+     (`pmic_read` and `PMIC_READ_SAID`: no PMIC to read back),
+     `link_port_espnow.c` and `link_spike.c` (the ESP-NOW
      callback), `common/tank.c` (the algae pace, the hold-approach, the
      octopus's starting spot), `common/advanced.c` and `advanced.h` (the
      BATTERY row, a calibration with no IMU), `common/shelf.h` (the crew's
@@ -1691,7 +1927,13 @@ upstream's text but for one block.
    - a new page measurement upstream writes as a literal, not `UI(n)`,
      draws at full size on the CYD's 240 px page. On the lab's stage, its
      room, the tube or the paragon's reveal, look at `--lab-shot`,
-     `--evo-page` and `--evo-page-hold` in this world;
+     `--evo-page`, `--evo-page-hold` and, since 0.4.4, `--decline-page` in
+     this world. Such a literal can stand unseen for releases: the
+     notices' warning triangle kept the 1.8's numbers and ran into AI MODEL
+     DAMAGED's title from that notice's first day until 0.4.4's sync, when
+     OLDER VERSION showed it (`--sps-notices` draws every notice); and the
+     milestones modal's corner arrows drew `ms_chevron`'s 12 x 24 in boxes
+     `UI()` made 26 x 21;
    - a step over a line of scale-1 text, or lines a fixed 20 px apart,
      written as `UI(n)`: the line keeps its 7 rows at every size, so the
      step comes out shorter than the line and a label runs into its value.
@@ -1720,13 +1962,31 @@ upstream's text but for one block.
      (`--selftest-crit-names`: NAME answers 11 px out and 5 up, not 13 and
      7), the neighbour's slop gives way, not the test - the crab's and the
      octopus's COLLECT reach only 4 px below themselves here
-     (`CRIT_COLLECT_SLOP_DN`);
+     (`CRIT_COLLECT_SLOP_DN`). A slop that exactly fills a gap on upstream's
+     boards can take a row of its neighbour once both round through
+     `UI()`: the paragon's buttons stood `UI(278)` - `UI(156)` - `UI(112)` =
+     6 rows under the tiles and their slop above is `UI(10)` = 7, so from
+     0.4.3's sync to 0.4.4's a tap on a tile's last row answered the button
+     under it (`EVP_BTN_Y` is a formula now, with an assert). 0.4.4's NONE
+     takes half of each scaled gap, `UI(6) / 2`, as its side slop, and
+     upstream's `--selftest-decline` D6 probed at its literal 3, 9 and 4 px,
+     which here fell on a tile, on nothing, on LATER and on KEEP THIS: its
+     probes take `UI()` (upstream's numbers on its boards, its labels
+     kept), and in this world D6 also taps each tile's last row. With
+     NONE's slops put back at upstream's 3 and 10 px three probes fail; with
+     the buttons back at `UI(278)` `render.h`'s assert stops the build, and
+     with the assert relaxed too the three tile-row probes fail;
    - a rule upstream adds that is keyed on the tank's size needs a look at
      320 x 240;
    - an `#if` upstream puts around a function the fork has split into two
      branches can lose its `#endif` to the fork's: v0.3.4's `#if !TANK_WORN`
      around `set_lock_icon` in `common/render.c` merged unterminated, and
-     the simulator would not build;
+     the simulator would not build. 0.4.4 did it twice: upstream's
+     `#ifndef CONFIG_POCKET_TANK_RADIO_HOSTED` round `main.c`'s provisioning
+     line merged into the fork's 320 x 240 `#else` and took its `#endif`,
+     which only a firmware build finds, and in `sim/selftest_touch.c` a
+     conflict's upstream lines swallowed the `#endif` of the fork's 320 x 240
+     heading;
    - a name upstream removes that a fork assert used: the assert can lose
      half its check without a word. 0.4.2 removed `RENDER_TOOLS_Y` and
      `RENDER_TOOLS_H`, and `render.h`'s "card and toolbox inside the tank"
@@ -1739,7 +1999,9 @@ upstream's text but for one block.
      SLEEP's. Since 0.4.3's sync the two are 40 and 41, `#define`s beside
      upstream's enum, clear of every answer a settings tap can carry:
      `common/render.h` asserts them past upstream's `SET_TAP_*` and the big
-     screens' `SET_TAP_TO_*` (a tap upstream adds joins that assert), and
+     screens' `SET_TAP_TO_*` (a tap upstream adds joins that assert, as
+     0.4.4's `SET_TAP_SWO_PAGE`, `SET_TAP_SWITCH_OFF` and
+     `SET_TAP_DARK_GLASS`, 30 to 32, did), and
      `common/render.c` below its LIGHTS OUT hits (`SET_HIT_LIGHT_*`, 100)
      and the GRAPHICS page's `GFXP_HIT` (200). Plain numbers, not a second
      enum: GCC's `-Wenum-compare` warns on two enums' constants compared, as
@@ -1791,7 +2053,11 @@ upstream's text but for one block.
    - a layout name upstream adds that pins a thing to its own glass:
      v0.3.9.1's `MSP_FOOT_Y` put the milestones foot at y 326, off a 240 px
      page. It needs a value in `render.h`'s 320 x 240 block, and a static
-     assert there to hold it;
+     assert there to hold it. A name for a page the block already scales
+     merges cleanly at upstream's number too: 0.4.4's `EVP_NONE_W` and
+     `EVP_NONE_X` (80, and 6 px past LATER) would have stood a full-size
+     NONE between the scaled LATER and KEEP THIS; the block gives them
+     `UI(80)` and `UI(6)`, and an assert holds the three apart;
    - layout names upstream keeps in `common/render.c`, not `render.h`
      (link mode's `LINK_*`, VISITORS' `COLL_*`, as MY TANKS's `SH_*` and
      `NK_*`): `render.h`'s 320 x 240 block cannot redefine them, because
@@ -1819,7 +2085,12 @@ upstream's text but for one block.
      A line upstream puts under a pop-up's price with a coin of its own
      (0.4.3's lab: YOU HAVE and its coin) does not fit at all: the 16 px
      coin does not shrink, and two such lines and the button overrun the
-     320 x 240 pop-up's 159 px;
+     320 x 240 pop-up's 159 px. 0.4.4 made that line a helper, `have_line`,
+     for six pop-ups and the PAIR card; its 320 x 240 branch says YOU HAVE N
+     with no coin, as the lab's line did, and the lab calls it now too. A
+     pop-up upstream adds with `have_line` gets the coinless line by itself,
+     and the asserts by `SHP_PRICE_Y`, `BP_H` and `have_line` say whether
+     the line fits under its price;
    - a tap band upstream writes in the 1.8's numbers on a page whose
      320 x 240 columns are the glass's: 0.4.2's waiting row tapped from
      x 24 to `PAGE_W - 24`, and `render_bowl_row` reported that box, but its
@@ -1847,7 +2118,13 @@ upstream's text but for one block.
      returns before upstream's lines run, so it calls the hook itself
      (v0.3.9.2's `adv_close`; 0.4's `link_dev_sleep`, `keys_up_wait` and
      the watchdog's feed; 0.4.3's `tank_link_swap_park` and the black box's
-     grace events);
+     grace events). 0.4.4 added none on the pocket boards' path: its sleep
+     additions are the big screens' (the Waveshare P4's `boot_at_entry` and
+     `boot_dark_or_tanks`, the p4sleep bench, the Tab5's SWITCH OFF and DARK
+     GLASS), and `tank_moved`, which took over the IMU's handling from
+     `tank_handled`, is merged beside the fork's face-down sleep;
+     `enter_sleep_for`'s `ota_valid_now` still runs before the 320 x 240
+     branch;
    - an upstream selftest whose probe lands on something only the 320 x 240
      layout overlaps: v0.3.9.1's probe above the milestones foot fell on
      the sand dollar, and the battery pill stands over the NEXT arrow. A
@@ -1875,7 +2152,10 @@ upstream's text but for one block.
      lock, so the fork's branch went and the hold is left for the plain
      locked tank. Look for the words that name BOOT too: on 320 x 240 the
      touch lock's note (`TLNOTE`), its hint, and the experimental tank's
-     thank-you (`render_xt_notice`) name the hold instead. And for a glass
+     thank-you (`render_xt_notice`) name the hold instead. Since 0.4.4 the
+     Tab5's lock names its side button (`PT_SWITCH_OFF`), so the note and
+     the hint are a chain: the hold on 320 x 240, the side button on the
+     Tab5, BOOT on the rest. And for a glass
      of its own: 0.4.2's experimental tanks have one, so the hold leaves
      them too - only from the glass's bottom-left corner (`XT_BACK_PX`,
      56 px), since a still finger anywhere else is the tank's own gesture
@@ -1909,7 +2189,12 @@ upstream's text but for one block.
      for the 1.8's world. The 1.8's fixtures do that on the 320 px floor
      (their bubble column at 358), so `--selftest-saves` moves its expected
      images the same way in that world (`cyd_expect_relayout`); a CYD's own
-     save never has a spot past 320;
+     save never has a spot past 320. A spot upstream adds to the save joins
+     `progression.c`'s relayout list and `saves_check`'s `SPOTS`, and
+     `cyd_expect_relayout` needs it too: 0.4.4's festive tree's x (2308)
+     did. No fixture shows the gap, since the tree's fixture carries its
+     world; a save made for the check (that fixture without its world,
+     every other spot inside the floor, the tree at 400) failed without it;
    - a distance in pixels chosen on the 1.8's tank: v0.3.9.3's
      `HOLD_APPROACH_FROM` 140 (120 here), and v0.4.3's octopus set down
      100 px past the crab's spot, past the end of its span on the 320 px
@@ -1961,6 +2246,56 @@ upstream's text but for one block.
      fronds 0 and 4) passed with 0.3.9.5's splice put back; bed 0's fronds
      0 and 4 with bed 2's last frond fails there, as upstream's does on the
      1.8;
+   - the same kind, from 0.4.4's sync, each moved staging shown to fail with
+     its bug put back for a run. `--selftest-sh-trap-more` stages a fish
+     behind the volcano, and behind the full castle, with another piece IN
+     FRONT beside it, and on the 320 px floor such a fish has no way out
+     whatever gap is asked (*Still open*, the volcano): here the volcano's
+     part is the pumpkin's, the widest piece that stands 70 px from the
+     coral, and the castle's the reef cluster's, the biggest piece a size
+     1.12 fish can clear, the stagings spanning the floor and overlapping
+     as the 1.8's do. To show such a staging catches its bug, take the way
+     out away (`tank_debug_hold_emerge_off`); `PT_SH_TRAP_OLD` does not do
+     it, as upstream's three fish cases pass it on the 1.8 too (here it
+     fails the 70 px pair alone). `--selftest-tree`'s G takes a pixel
+     greener than red and blue for a frond, and this world's night water in
+     its box (8,20,16), lit by the tree in the scene (24,36,24), passes that
+     test: its control (`PT_LOOP_ONE_LIGHT=1`) read 86 against 80 and
+     passed. Here G counts a pixel only if it is green in both frames, the
+     tree in the water and on the shelf: the control reads 82 against 81
+     and fails, the build 91 against 81. If upstream changes G's box or its
+     test, the 320 x 240 branch takes the change too. Two of 0.4.4's
+     stagings need no branch: `--selftest-shop`'s castle shadow moves the
+     fish and the bubble column off its samples, and the column, clamped to
+     `TANK_FX1 - 30` (290), stands 36 px right of the "open water" sample -
+     left at its default x 256 it would stand on it
+     (`PT_SHOP_CS_PPM=<path>` writes the staged scene with the samples
+     marked); and `--selftest-touch-port`'s light taps land in open water
+     through the stand-in's map, every group passing with
+     `PT_TOUCH_GROUPS=1` (64 here: the 1.8's 63 and `xt_hold_port`);
+   - a count pinned per world that this world takes from the `#else`, such
+     as `--selftest-stack`'s `want_cells` (1570): compare the cells, not
+     only the count (`PT_STACK_LIST=1` in both worlds). At 0.4.4 the
+     320 x 240 world meets the 1.8's 1558 matrix cells cell for cell and the
+     same 12 bed-order cells, so it needs no `#elif`; with the tree's body
+     mask broken for a run the count falls to 1518 and the test fails. If
+     upstream moves the 1.8's count, compare the lists again before giving
+     this world a number of its own;
+   - a new piece's DEPTH tiles (`depth_tile` in `common/setup.c`) take
+     `UI()` on their leaves' offsets, as the castle's, the coral's, the
+     reef cluster's, the pumpkin's, the volcano's and since 0.4.4's sync the
+     tree's do: at upstream's literal offsets the 240 px page's shorter
+     leaves stand clear of the piece, and BEHIND and IN FRONT draw the same
+     picture. Look at the piece's placement page in this world
+     (`--tree-shop` has the tree's);
+   - a selftest's scratch save named by world: 0.4.4's
+     `--selftest-touch-port` names its save by `TP_WORLD`, and the 320 x 240
+     world has a name of its own, `320x240`, so its save is never the
+     1.8's. Two of upstream's other names in `sim/selftest_touch.c`
+     (`reset_pages_port`'s and `--selftest-back-overlap`'s) are built from
+     `HB_*` and say `rect` in this world; they are fixed paths under `/tmp`,
+     as many of upstream's are, so each run takes a `/tmp` of its own
+     (step 4);
    - a held page's moving boxes (`setup_lab_bands`, `render_evo_boxes`)
      must hold everything the page redraws. On 320 x 240 the lab's stage
      box's foot is `SETUP_ST_BOT + 2`, because a held belly-fin handle's
@@ -1968,7 +2303,12 @@ upstream's text but for one block.
      higher, because a held page kept a dorsal tip. `--selftest-lab`'s L7,
      in this world only, drags every handle of every body and fin set and
      compares the held page with the page drawn whole. Upstream's boards
-     still leave both trails (*Still open*);
+     still leave both trails (*Still open*). `--selftest-decline`'s D7, in
+     this world only since 0.4.4's sync, holds NONE's page the same way -
+     NONE held, NONE OF THESE? at rest, HOLD part way and full in the
+     doorway, BACK - and finds no trail; with 0.4.3's box condition
+     (`pg->confirm && pg->sel >= 0`) put back in `render_evo_boxes` and
+     `render_evo_bands` it fails, the tiles drawn over the question;
    - the IMU's interface grows: v0.3.9.3's quarter turns (`imu_port_sides`,
      `imu_port_quarter`, the way up seeded from NVS `inv` and `side`) went
      into `imu_port.c` by hand, the side's sign from each chip's own axes,
@@ -1980,13 +2320,32 @@ upstream's text but for one block.
      `board_port_probed` and `board_sd_select`, answered in
      `display_port_spi.c` (no sides; `board_port_hw` NULL, since nothing it
      probes tells the CYD from the Touch-LCD-2, so no WRONG VERSION card);
-   - an ESP-IDF call whose signature changed between 5.4, which upstream
-     builds its S3 boards with, and 5.5, which the fork builds every board
-     with: 0.4's tank link registers an ESP-NOW send callback, and
-     `esp_now_send_cb_t` takes `(const esp_now_send_info_t *,
-     esp_now_send_status_t)` in 5.5 where 5.4's took
-     `(const uint8_t *mac, ...)`, so `firmware/main/link_port_espnow.c` and
-     `link_spike.c` pick theirs by `ESP_IDF_VERSION`;
+   - an ESP-IDF call whose signature changed between 5.4 and 5.5: 0.4's
+     tank link registers an ESP-NOW send callback, and `esp_now_send_cb_t`
+     takes `(const esp_now_send_info_t *, esp_now_send_status_t)` in 5.5
+     where 5.4's took `(const uint8_t *mac, ...)`. Since 0.4.4's sync the S3
+     boards here build with 5.4.1, as upstream's do, and take upstream's
+     form; `firmware/main/link_port_espnow.c` and `link_spike.c` still pick
+     theirs by `ESP_IDF_VERSION`, so a 5.5 build with the stock driver
+     (`-DPT_I2C_STOCK=1`) still compiles;
+   - an IDF version upstream requires: in 0.4.4 `firmware/CMakeLists.txt`
+     stops an ESP32-S3 build on any IDF but 5.4.1, the version its vendored
+     I2C driver comes from. `tools/build_cyd.sh`'s default IDF and this
+     page's export lines follow it; every build directory another IDF made
+     is deleted (`build_cyd.sh` does it for its own), and the generated
+     sdkconfigs are compared: 5.5.0 to 5.4.1 turned
+     `CONFIG_PM_SLP_IRAM_OPT` from y to n (*Still open*) and
+     `CONFIG_HTTPD_MAX_REQ_HDR_LEN` from 1024 to 512 (an HTTP server these
+     boards never run), and the rest are names one IDF has and the other
+     lacks; every option the defaults files ask for, 5.4.1 knows;
+   - a read-back of a chip the 320 x 240 boards lack: upstream's I2C bus
+     guard (0.4.3) reads the PMIC at 0x34 after every recovery, and on
+     these boards found nobody and logged "the PMIC read FAILED" every
+     time. A 320 x 240 branch (`pmic_read`, `PMIC_READ_SAID`) reads nothing
+     and answers by the lines, and `director.c`'s `blackbox recover` says
+     the same (*What the port changes*). A change upstream makes to
+     `pmic_read`, to the recovery's log line or to `blackbox recover` meets
+     that branch;
    - **the simulator never compiles `main.c`**: a conflict resolved there
      is checked only by a firmware build (0.3.9.5's sync left a stray brace
      there). Run `tools/build_cyd.sh` before the long sim runs. Since 0.4.1
@@ -2012,23 +2371,53 @@ upstream's text but for one block.
    layers and the table in *Licence*. Then, whether or not they changed,
    re-run the file-list command in *Licence* and bring `LICENSE-MIT-CYD`'s
    list and the SPDX headers in line with what it prints: a path upstream
-   now has as well is upstream's from this sync on.
+   now has as well is upstream's from this sync on. Third-party code
+   upstream starts to carry under a licence of its own goes into
+   `NOTICE-CYD`'s list of it and *Licence*'s first paragraph.
+
+   At 0.4.4 `NOTICE` gained a paragraph for the vendored I2C driver
+   (`firmware/i2c-s3/esp_driver_i2c/`, ESP-IDF 5.4.1's, Apache-2.0, which
+   the CYD's and the Touch-LCD-2's images take); no `Required Notice:` line
+   changed, nor did `LICENSE` or `CONTRIBUTING.md`, and `NOTICE-CYD` names
+   the driver. The file list printed the same paths as at 0.4.3, with the
+   same histories, so `LICENSE-MIT-CYD`'s list and the SPDX headers stayed
+   as they were.
 
 4. **The simulator, in all seven worlds:**
 
    ```sh
-   make -C sim check-all          # the 1.8, the round board, the watch, the square, the P4, the Tab5, then the 320 x 240
+   make -C sim check-all PW_SKIP=Q          # the 1.8, the round board, the watch, the square, the P4, the Tab5, then the 320 x 240
+   make -C sim 320X240=1 check PW_SKIP=Q    # one world
    ```
+
+   `PW_SKIP=Q` since 0.4.4: `--selftest-pw`'s leg Q (the 0.4.4 audit's
+   second round: ten waiting fish through the backup page's "as a new tank"
+   copy) runs node on upstream's `site/src/assets/tankbackup.js`, and the
+   public tree has no `site/`. Without the two, Q fails in every world,
+   upstream's own 1.8 too, and each world's check stops at its PW line, so
+   nothing after it runs - the light flip, the seam soak with declines, the
+   controls - and `check-all` never gets past the 1.8. `PW_SKIP=Q` takes Q
+   out of upstream's letters in both PW lines, the pocket worlds' and the
+   big screens', in every world (a variable given on the command line
+   reaches `check-all`'s sub-makes); left empty, each of upstream's six
+   worlds runs upstream's recipe exactly.
 
    A pocket world's `check` runs, after its selftests, the grass loop's
    tests again at GRAPHICS LOW and MEDIUM, the variants
    (`--selftest-crab-depth` at LOW, at MEDIUM and with `PT_VIG=off`,
-   `PW_ONLY=ABCDEF --selftest-pw`, the octopus's tests with
-   `PT_OCTO_ASYNC=1`) and the controls that must fail. The cuts tests'
-   controls are targets of their own: `make -C sim 320X240=1
-   check-cuts-control check-crit-cuts-control` proves those tests in this
-   world. The golden-hash selftests compare only on Apple arm64, so on
-   Linux this world passes them unchecked (*Still open*).
+   `PW_ONLY=ABCDEFNTSWZRQ --selftest-pw` - `ABCDEFNTSWZR` with
+   `PW_SKIP=Q` - and the octopus's tests with `PT_OCTO_ASYNC=1`) and the
+   controls that must fail. The cuts tests' controls are targets of their
+   own: `make -C sim 320X240=1 check-cuts-control check-crit-cuts-control`
+   proves those tests in this world. Two binaries the controls build stay
+   behind in `sim/`, untracked and in no `.gitignore`: since 0.4.4
+   `check-mix-control`, which `check` runs, leaves `fishsim-mixold`
+   (`fishsim-320x240-mixold` in this world), and the cuts controls leave
+   `<binary>-cutbreak`; delete them. The golden-hash selftests compare only
+   on Apple arm64, so on Linux this world passes them unchecked, and the
+   seam soak is skipped there (*Still open*). At 0.4.4's sync the
+   320 x 240 world passed all 213 of its jobs and the 1.8 all 215, each run
+   job by job, three at a time, in a `/tmp` of its own.
 
    (From v0.3.5 to v0.3.8 the round world failed `--selftest-tend` on
    Linux, in upstream's own tree too; v0.3.9 widened the two-fish hold's
@@ -2044,12 +2433,22 @@ upstream's text but for one block.
 
    The pages: every page option the simulator has, not a chosen few. Each
    `--*-shot` (`grep -ho '"--[a-z0-9-]*-shot"' sim/*.c | sort -u` lists
-   them) but the P4 worlds' `--big*`, which never end in a pocket world;
-   `--snapshot`, `--critter-cards`, `--evo-page` and `--evo-page-hold`; the
-   boot show's frames (`--boot-show`, `--boot-show-fill`, and `--boot-show`
-   again with `PT_LOOP_OFF=1`); and `--selftest-front-keep <prefix>` with
-   `PT_FRONT_KEEP_PLAIN=1`. 0.4.3's sync compared 853 pages this way, where
-   0.3.9.6's chosen few were 449. Three of upstream's harnesses write theirs
+   them, 0.4.4's `--have-shot` and `--pk-compare-shot` among them) but the
+   P4 worlds' `--big*`, which never end in a pocket world; `--snapshot`,
+   `--critter-cards`, `--evo-page` and `--evo-page-hold`; the boot show's
+   frames (`--boot-show`, `--boot-show-fill`, and `--boot-show` again with
+   `PT_LOOP_OFF=1`); `--selftest-front-keep <prefix>` with
+   `PT_FRONT_KEEP_PLAIN=1`; and 0.4.4's `--tree`, `--tree-icon`,
+   `--tree-lights`, `--tree-pumpkin`, `--tree-shop`, `--night-light`,
+   `--night-checks`, `--night-movers`, `--night-quality`, `--decline-page`
+   and `--sps-notices`. 0.3.9.6's chosen few were 449 pages and 0.4.3's
+   sync compared 853; at 0.4.4 the 320 x 240 world writes 1063, and two raw
+   `.rgb565` thumbnails from `--shelf-shot`, in 61 runs, the 1.8 1046, the
+   P4 1097 and the Tab5 1102. 0.4.4's audit probes that write frames
+   (`--str-audit`, `--str-visitor`, `--str-fronds`, `--str2-edge`,
+   `--str2-pair`, `--str-boot`) are extras; `--sbg-rows` is the big
+   screens' alone, and in a pocket world it adds fish past the cap and never
+   ends. Three of upstream's harnesses write theirs
    with writers of their own that do not undo the swap (`ll_ppm` in
    `sim/selftest_libload.c` for `--libload-shot`, `ppm` in
    `sim/selftest_xtnotice.c` for `--xt-notice-shot`, and
@@ -2058,24 +2457,50 @@ upstream's text but for one block.
    unswapped - the frame is right, and the writers are upstream's and stay.
    (Two developer sheets outside this set, `--genes` and `--eye-sheet`,
    fill their background with a raw RGB565 value, so in the swap build the
-   background alone differs.) `--linknote-shot` and `--notice-shot` never end in
-   a pocket world, in upstream's tree too: run them under `timeout` and
-   compare the exit codes (124), not pages.
+   background alone differs. 0.4.4's `vicon_bench.c`, for
+   `--selftest-card-golden <shot>`, is a fourth writer that does not undo
+   the swap, outside the set too.) `--linknote-shot`
+   and `--notice-shot` never end in a pocket world, in upstream's tree too,
+   nor do 0.4.4's `--left-shot`, `--smother-shot` and `--switch-off-shot`,
+   which only the big screens dispatch - `--switch-off-shot` only the Tab5,
+   so it never ends in the P4 world either: run them under `timeout` and
+   compare the exit codes (124), not pages. On the P4 and the Tab5,
+   `--fishinfo-shot` and `--urchin-frond-shot` exit 1 after writing their
+   pages, in upstream's tree too.
 
    Each run can have a `/tmp` of its own (bubblewrap: `bwrap --dev-bind /
    / --tmpfs /tmp ...`) and `POCKET_TANK_SAVE` pointing at a scratch file;
-   then they run side by side (step 5 says why they must not share).
+   then they run side by side (step 5 says why they must not share). For
+   pages that repeat from run to run, give each run a fresh `HOME` too, so
+   that the developer's `~/.cache/pocket-tank` (a Wi-Fi network, a storage
+   image, frames, a board code) neither feeds the pages nor takes from them,
+   with the pictures' board code, `KM4T-7RXA` (as `updui_shot.c` sets it),
+   in its `.cache/pocket-tank/board_code.txt`: without one the simulator
+   draws a new code at every run, and `--snapshot`'s four UPDATES pages
+   print it. And run both builds with one `POCKET_TANK_BUILD_ID`: without
+   it the build id is the one compiled into `persist_port_sim.o`, which an
+   incremental build can leave older than the tree, and the plain and swap
+   builds of one tree differed by `-DIRTY` on seven settings pages until
+   both ran with the same id. So run, all 1065 files of the 320 x 240
+   world match between the two builds at 0.4.4 once the three writers' 17
+   pages are unswapped.
 
 5. **Upstream's six worlds against upstream's own tree.** Build upstream's
    simulator in a worktree of `upstream/main` (it needs its own `sim/lvgl`),
    write every page option of step 4 from `fishsim`, `fishsim-round`,
    `fishsim-watch`, `fishsim-square`, `fishsim-p4` and `fishsim-tab5` in
    both trees - the `--big*` options in the P4 and Tab5 worlds alone - and
-   compare them with `cmp`. The only differences expected are the lines
-   that print the tree's own `git describe`: at 0.4.3 the settings pages'
-   build id (a 71 x 8 px box at the foot) and the UPDATES pages' version
-   line (142 x 14 px). Any other page that differs is the fork reaching an
-   upstream board. The Tab5's update-mode pages (`--bigum-shot`) change
+   compare them with `cmp`, every run's exit code too. Run both trees with
+   one `POCKET_TANK_BUILD_ID` (step 4): then every page matches. With each
+   tree's own build id, at 0.4.3 the settings pages' build id (a 71 x 8 px
+   box at the foot) and the UPDATES pages' version line (142 x 14 px)
+   differed; at 0.4.4 so do two travel bowl pages
+   (`bowl-shot_04a_why_last_two`, `_04b_why_fry_not_named`), whose fish
+   behind the card are drawn differently under another build id (why is
+   not traced). Any other page that differs is the fork reaching an
+   upstream board. At 0.4.4's sync, with one build id, the 1.8 matched
+   upstream's tree in all 1048 files and the P4 in all 1099, every exit
+   code alike. The Tab5's update-mode pages (`--bigum-shot`) change
    with the machine's load: run them back to back in both trees, and they
    match.
 
@@ -2100,6 +2525,10 @@ upstream's text but for one block.
    message prints `__LINE__`, so a line the fork adds above it in
    `sim/main.c` moves two constants in the P4 worlds' code; compiled with
    `-Wno-builtin-macro-redefined -D__LINE__=0` the two are the same.
+   0.4.4's sync compared every file its fixes touched the same way, against
+   the merge: the same code in upstream's six worlds (and in the P4's 7 inch
+   build for `render.c`), and in the firmware the same disassembly and
+   strings for `i2c_guard.c` and `director.c` in the 1.8's build.
 
 6. **The eight firmware images build:** `tools/build_cyd.sh` with no port;
    the Touch-LCD-2 with `idf.py` into `build_wst`, as
@@ -2108,8 +2537,13 @@ upstream's text but for one block.
    into its own build directory as README.md's
    [*Run it on real hardware*](README.md#run-it-on-real-hardware) shows -
    delete those directories first, or at least their `sdkconfig`, since the
-   defaults only fill in what an sdkconfig lacks; and since v0.4.3
-   upstream's P4 home tank and the Tab5, on their own target:
+   defaults only fill in what an sdkconfig lacks. Since 0.4.4 these six
+   ESP32-S3 images build with ESP-IDF 5.4.1, as upstream's do:
+   `firmware/CMakeLists.txt` stops an S3 build on any other IDF unless
+   `-DPT_I2C_STOCK=1` asks for a bench control, and a build directory
+   another IDF made is deleted whole, not only its sdkconfig
+   (`build_cyd.sh` does it for its own). And since v0.4.3 upstream's P4
+   home tank and the Tab5, on their own target and still on 5.5.5:
 
    ```sh
    idf.py -B <dir> -D IDF_TARGET=esp32p4 -D SDKCONFIG=<dir>/sdkconfig -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.p4" build
@@ -2129,6 +2563,23 @@ upstream's text but for one block.
    CYD's image fills 95% of its 2.5 MB app slot (`0x261000` of
    `0x280000`), as upstream's four S3 boards' do; the Touch-LCD-2's 88%,
    the two P4 images' 90%.
+
+   At 0.4.4, on 5.4.1, the CYD's image is still `0x261000` of `0x280000`,
+   as are the 1.8's, the round board's, the watch's and the square's, and
+   the Touch-LCD-2's is `0x231000`; the CYD's bootloader is `0x5830`. The
+   release packers' marker check, `check_release_image` in
+   `tools/pt_boards.py` (`PT-I2C-PATCHED-5.4.1` in the image, `i2cfault`
+   not), passes the CYD's and the Touch-LCD-2's images: a quick test that
+   an image has the patched driver. Against the same tree on 5.5 with the
+   stock driver, 5.4.1 leaves the CYD 4.5 KB more internal RAM for the
+   heap, most of it ESP-IDF's sleep code and HAL staying in flash: DIRAM
+   155,807 bytes used against 160,375 (`.text` 77,715, `.bss` 54,976,
+   `.data` 23,116). IRAM is full, 16,383 of 16,384 bytes. Both IDFs print the
+   same eight warnings over the CYD's sources, with the same GCC
+   (esp-14.2.0_20241119). Upstream's four S3 builds carry one warning of
+   the fork's, `s_tlock_held` defined but not used: `touch_port_ft3168.c`
+   declares it outside its 320 x 240 block (from before 0.4.4; the code is
+   the same). The two P4 images were not built at 0.4.4's sync.
 
 7. **Back up the CYD's NVS (the tank's save) and its `storage` (MY
    TANKS's shelves, since 0.3.9.3) before flashing it:**

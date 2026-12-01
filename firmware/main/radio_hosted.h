@@ -39,9 +39,20 @@ void radio_unlock(void);
    again left it unable to start, ESP_ERR_WIFI_NOT_INIT: the link worked once per boot, and
    never after a `radio scan`.) ESP-NOW itself goes up and down in the C6's relay. */
 bool radio_hosted_wifi(void);
+/* (0.4.4) the station for the network port (net_port_esp.c): the same Wi-Fi with its network interface, made before the
+   start (radio_hosted.c says why). Never while the link is up (common/home_net.h); idempotent, kept for the boot. */
+bool radio_hosted_sta(void);
+/* (0.4.4, common/home_net.h) the C6 for a station, from the flash (no bring-up): HN_C6_MAY / _PENDING / _NEVER, the
+   record mapped into c */
+#include "home_net.h"
+int radio_hosted_c6_flash(home_net_c6_t *c);
+/* (0.4.4) the radio's one owner, the link or the station (HN_LINK / HN_STATION): false = the other has it */
+bool radio_hosted_claim(uint8_t who);
+void radio_hosted_release(uint8_t who);
+uint8_t radio_hosted_owner(void);           /* (0.4.4) who has the radio now: HN_FREE / LINK / STATION / HANDOVER (home_net.h) */
 /* send the C6's relay a message and wait for its NR_MSG_STATE (link_port_hosted.c); false = no relay answered */
 bool radio_hosted_ask(uint32_t msg, const void *data, size_t len, nr_state_t *out, int wait_ms);
-void radio_hosted_cmd(tank_t *t, int argc, char **argv);   /* director: radio | radio mem | radio scan | radio c6 [update] */
+void radio_hosted_cmd(tank_t *t, int argc, char **argv);   /* director: radio | radio mem | radio report | radio c6 [update] */
 
 /* the C6 image staged in the P4's flash, a 64-byte header (c6_stage.h, v2 since the one install) then the image (at most
  * 1.5 MB), on BOTH big screens in the

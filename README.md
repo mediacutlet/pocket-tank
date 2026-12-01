@@ -49,7 +49,7 @@ no toolchain needed. Come hang out with other keepers on the
 **[Pocket Tank Discord](https://pocketank.com/discord)**: show off your tank,
 get help, and share ideas for what comes next.
 
-The current release is **v0.4.1** (alpha); the settings page shows the one
+The current release is **v0.4.4** (alpha); the settings page shows the one
 on your tank. What changed in each release:
 **[pocketank.com/updates](https://pocketank.com/updates/)**.
 
@@ -391,6 +391,14 @@ light off (double-tap the glass) and its candle lights the water, the sand,
 the grass and whatever swims by, and anything in front of it, the castle
 too, throws a shadow across the sand. Finally a good reason to turn the
 tank light off.
+
+**A festive tree for December.** New in 0.4.4, 75 sand dollars, in the
+shop's DECORATIONS area through December; one you have bought stays yours.
+A plump little fir in a clay pot, with a gold star and six round lights
+that twinkle. Turn the tank light off and the lights glow, lighting up the
+water, the sand and the pieces around the tree. The seahorse can perch
+around the base of the star, like a topper. BEHIND or IN FRONT of the
+grass.
 
 **The bubble volcano.** The tenth thing in the shop (190). A cone of
 stacked boulders as wide as the castle, with a pool of lava at the top

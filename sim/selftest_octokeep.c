@@ -8,7 +8,7 @@
  *      (tank_tick_sleep); it stops at the adult
  *   C  A FIND PAYS: its coin up, a tap on it counts one (oc_found) and the ledger pays SD_OCTO_FIND once, never twice; the
  *      card's COLLECT takes the next one the same
- *   D  THE SAVE: 2304 bytes; its growth, its finds, the paid count and its favorite den survive a save and a load, and it
+ *   D  THE SAVE: 2320 bytes (0.4.4: the tree past it); its growth, its finds, the paid count and its favorite den survive a save and a load, and it
  *      is back in the water; a tank that owns none saves zeros there
  *   E  an OLDER save (2288 bytes, no octopus bytes) loads with none; the creator's bytes 2216..2279 are kept as they were by a save
  *   F  a ROLLBACK: an older build masks its bit off sd_unlocks and saves so, keeping the bytes past its own - back on this
@@ -25,7 +25,7 @@
 #ifdef TANK_P4
 #define SIM_SAVE_BYTES 3336   /* the big screens' save: the fish tail past 2560 (--selftest-ten) */
 #else
-#define SIM_SAVE_BYTES 2304
+#define SIM_SAVE_BYTES 2320
 #endif
 #include "tank.h"
 #include "advisor.h"
@@ -178,10 +178,10 @@ int selftest_octo_keep(void) {
         remove(sav); tank_init(&U, 77); progression_boot(&U); progression_setup_done(&U); progression_save(&U);   /* (a new tank of its own: never the one just saved) */
         const long nu = file_bytes(sav, b1, sizeof b1); int nz = 0; for (int i = 2288; i < 2304; i++) nz += b1[i] != 0;
         if (nu != SIM_SAVE_BYTES || nz) OK_FAIL("D: a tank with none saved %ld B with %d of its bytes not zero", nu, nz);
-        printf("ok: octo-keep D: 2304 B; growth %u, %u finds and its den %d saved and loaded, back in the water; none owned saves zeros\n", (unsigned)keep_g, (unsigned)keep_f, keep_fav);
+        printf("ok: octo-keep D: %d B; growth %u, %u finds and its den %d saved and loaded, back in the water; none owned saves zeros\n", SIM_SAVE_BYTES, (unsigned)keep_g, (unsigned)keep_f, keep_fav);
     }
     {   /* E: the saves of the builds before this one - a paragon build's (2216 B), one with the fish creator's (2280 B: its values at
-           2216..2279 are live fields here, not kept bytes), castle-glow's (2288 B): each loads with no octopus, and saves back 2304 B
+           2216..2279 are live fields here, not kept bytes), castle-glow's (2288 B): each loads with no octopus, and saves back 2320 B
            with no octopus bytes - and the save written by THIS build of such a tank, loaded again, gives the same bytes before 2288 */
         static const long LEN[3] = { 2216, 2280, 2288 };
         for (int w = 0; w < 3; w++) {
@@ -200,7 +200,7 @@ int selftest_octo_keep(void) {
             for (int i = 2200; i < 2288; i++) moved += b0[i] != b2_[i];
             if (n2 != SIM_SAVE_BYTES || moved) OK_FAIL("E: a %ld-byte tank saved twice: %d of bytes 2200..2287 changed between the two", LEN[w], moved);
         }
-        printf("ok: octo-keep E: a 2216, a 2280 and a 2288-byte save load with none and save back 2304 B, no octopus bytes, 2200..2287 steady\n");
+        printf("ok: octo-keep E: a 2216, a 2280 and a 2288-byte save load with none and save back 2320 B, no octopus bytes, 2200..2287 steady\n");
     }
     {   /* F */
         tank_init(&T, 4343); progression_boot(&T); progression_setup_done(&T);
@@ -478,7 +478,7 @@ int selftest_octo_keep(void) {
     }
     {   /* P: ITS NAME AND ITS PICTURE (Strato 11-22, the 1.8: "the octopus needs to be nameable. when tapping on it and revealing its
            card, its legs get cut off. we dont need to show a live animated view of what its doing.. a still image is enough")
-           a  a name set (the wheel's tidy: letters, lowercase, 7) is on its card's title, in 8 bytes at 2296 of a 2304-byte save, back
+           a  a name set (the wheel's tidy: letters, lowercase, 7) is on its card's title, in 8 bytes at 2296 of a 2320-byte save, back
               after a load, and still there after a rollback's save masked its bit; a tank that owns none saves no name
            b  its card has NAME beside SHELVE, both inside the card, sharing no pixel with each other or with COLLECT
            c  its portrait (the name wheel's box) is WHOLE at every size: nothing drawn outside the box, and the same pixels as the
@@ -544,7 +544,7 @@ int selftest_octo_keep(void) {
             if (moved) OK_FAIL("P d: its card's picture changed in %d of %d px between rest, a walk and a find: not a still", moved, art);
             tank_octopus_collect(&T); T.light_override = false;
         }
-        printf("ok: octo-keep P: named 'inky' on its card, 8 bytes at 2296 of 2304, kept through a load and a rollback; NAME beside SHELVE, clear of COLLECT; its portrait whole in its box at three sizes; its card's picture a still\n");
+        printf("ok: octo-keep P: named 'inky' on its card, 8 bytes at 2296 of 2320, kept through a load and a rollback; NAME beside SHELVE, clear of COLLECT; its portrait whole in its box at three sizes; its card's picture a still\n");
     }
     {   /* Q: BOUNDED WORK (11-22, the 1.8 "looks like a slide show", then froze for seconds: the castle's arch shade asked octo_covers for
            every pixel, and each ask REBUILT the octopus's whole picture - 34 ms to nearly a second a frame. Nothing in the suite measured

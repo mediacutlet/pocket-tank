@@ -63,7 +63,7 @@ int selftest_ten(void) {
 #ifdef TANK_P4
         TCHECK(len == 3336, "a big screen's save is %ld bytes, not 3336 (0.4.3: the tail's paragon words and body values)", len);
 #else
-        TCHECK(len == 2304, "a pocket tank's save is %ld bytes, not 2304 (0.4.3's)", len);
+        TCHECK(len == 2320, "a pocket tank's save is %ld bytes, not 2320 (0.4.4's: the festive tree)", len);
 #endif
         tank_init(&B, 3); progression_boot(&B);
         TCHECK(B.n_fish == POP_CAP && B.uid == K.uid, "came back %d fish, tank %08x (was %d, %08x)", B.n_fish, B.uid, K.n_fish, K.uid);

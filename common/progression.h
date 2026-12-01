@@ -119,6 +119,8 @@ void progression_carry_take(const tank_t *t, progression_carry_t *c);
 void progression_carry_give(tank_t *t, const progression_carry_t *c);
 /* a stored save's saved_unix rewritten in place (the shelf: the wake then lives the time on the shelf) */
 bool progression_blob_set_saved_unix(void *blob, size_t len, int64_t unix);
+/* (0.4.4) a stored save's stamp, 0 = not a save of ours (main.c's clock check reads the save before anything loads) */
+int64_t progression_blob_saved_unix(const void *blob, size_t len);
 /* a stored save's pieces: its sd_unlocks (0 for a blob that is not a save) - the shelf's REMOVE values them */
 uint32_t progression_blob_unlocks(const void *blob, size_t len);
 int progression_blob_breed_paid(const void *blob, size_t len);
@@ -396,6 +398,7 @@ const char *const *progression_fry_tip(int kind);
 #define SD_PRICE_PUMPKIN 75       /* 0.3.6, Strato 2026-10-17: the seasonal lantern, "affordable" */
 #define SD_PRICE_VOLCANO 190      /* 0.3.9: Strato 2026-10-24 (it was the castle's 150 until he named one) */
 #define SD_PRICE_CRAB 140         /* 0.3.9: the strawberry crab - Strato 2026-10-24 */
+#define SD_PRICE_TREE 75          /* 0.4.4: the festive tree - Strato 11-25: "75, like the pumpkin" */
 #define SD_PRICE_OCTOPUS 300      /* 0.4.3: THE OCTOPUS - Strato 11-22: "300 for octopus please" (the dearest critter) */
 #define SD_OCTO_FIND 5             /* a sand dollar the octopus dug up and the keeper took (Strato 11-21: 5 a find) */
 #define SD_PRICE_BREED 1000        /* 0.4.2 SELECTIVE BREEDING: the unlock (Strato 11-07: late game, worth a lot) */
@@ -452,6 +455,10 @@ bool progression_buy(tank_t *t, int item);
  * the shop keeps its row for the keeper who has one. */
 #define SD_PUMPKIN_IN_SHOP 0                   /* 0.4.0 (11-03): out of the shop, as promised for the first update in November */
 bool progression_pumpkin_offered(const tank_t *t);
+/* the festive tree (0.4.4): the second seasonal piece, sold while SD_TREE_IN_SHOP - the pumpkin's rule: no date check, a board
+ * keeps selling it until a release sets the flag to 0, and a tree bought stays, with its shop row */
+#define SD_TREE_IN_SHOP 1
+bool progression_tree_offered(const tank_t *t);
 /* the sale back (2026-09-24, Strato): a placeable piece sells for SD_SELL_PCT
  * of its price (the snail is a permanent resident), goes back to the shop at
  * full price and to its factory state; false = not owned or not for sale.
@@ -492,7 +499,7 @@ bool progression_unshelve(tank_t *t, int item);
  * piece has its own lock; it rides the shelf and goes with a sale. Saved at
  * once. false = not owned, not placeable, or already as asked. */
 bool progression_lock(tank_t *t, int item, bool on);
-#define SD_DECOR_BITS (SD_ITEM_PLANT | SD_ITEM_CASTLE | SD_ITEM_CORAL | SD_ITEM_CLUSTER | SD_ITEM_PUMPKIN | SD_ITEM_VOLCANO)   /* the placeable six */
+#define SD_DECOR_BITS (SD_ITEM_PLANT | SD_ITEM_CASTLE | SD_ITEM_CORAL | SD_ITEM_CLUSTER | SD_ITEM_PUMPKIN | SD_ITEM_VOLCANO | SD_ITEM_TREE)   /* the placeable seven */
 /* a fish sold (2026-10-01, Strato: a SELL button on the milestones page's
  * fish card - "the more mature a fish is, the more sand dollars it is
  * worth. once a fish is sold it opens up a slot for a new fry"). The price
@@ -583,6 +590,16 @@ const char *const *progression_sd_earn_lines(void);
 bool progression_evo_sparkle(const tank_t *t, int idx);   /* in its last hour before EVO_AGE (drawn; its card says SOMETHING IS HAPPENING) */
 bool progression_evo_keep(tank_t *t, int idx, int place);  /* the keeper kept the part in place 0..2: it is a paragon */
 void progression_evo_shown(tank_t *t, int idx);            /* the reveal's spin has played: the three are shown open from now on */
+/* DECLINED (0.4.4, Strato 11-25 / 11-28): NONE on CHOOSE ONE, then HOLD - none of the three. It waits EVO_DECLINE_MIN_S to
+   EVO_DECLINE_MAX_S of tank-awake time (fish_t.evo_wait; sleep does not count), not READY and not sparkling but in its last
+   EVO_SPARKLE_S; then it is offered again, a fresh roll of three that leaves out the three it declined (0.4.4 audit r1 DW-2,
+   Strato 11-30: fish_t.evo_declined, saved in the fish row's evo_spare; a passport has no room for it, so a fish given or
+   moved while it waits comes back to a plain roll). The family's part is not put back after NONE (it was among the three
+   declined in most cases, and the parents' parts are not kept on the fish). */
+#define EVO_DECLINE_MIN_S  (4.0 * 3600)
+#define EVO_DECLINE_MAX_S  (72.0 * 3600)
+bool   progression_evo_decline(tank_t *t, int idx);   /* false: not READY, next door or in the doorway (nothing changes) */
+double progression_evo_wait_s(const tank_t *t, int idx);   /* the awake seconds left on its wait (0: none) */
 /* trait drift: one full unit (0.11 of the 0..1 trait) per this many hours of
  * sustained pressure */
 #define DRIFT_HOURS      2.0f

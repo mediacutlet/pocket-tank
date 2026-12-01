@@ -10,6 +10,7 @@
 #include "sdgift.h"
 #include "swap.h"
 #include "tank_events.h"
+#include "notice.h"
 
 static float clampf_(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 static float glass_x(int e) { return e == LINK_LEFT ? tank_glass_x0(DOOR_Y) : tank_glass_x1(DOOR_Y); }
@@ -586,6 +587,7 @@ bool tank_link_event(tank_t *t, link_t *L, const link_ev_t *e) {
         for (int j = 0; j < t->n_fish; j++) if (!t->fish[j].away) t->fish[j].curiosity = clampf_(t->fish[j].curiosity + TANK_LINK_CURIOUS, 0, 10);
         gift_book_t *g = gift_of(t);                     /* a gift we were in the middle of with that tank */
         if (g && L) gift_resume(L, g, e->peer);
+        if (L) notice_old_partner(t, e->peer, link_peer_release(L, e->peer));   /* (0.4.4) its tank is an older release: OLDER VERSION */
         if (L && sdg_out_pending(&t->sdg) && t->sdg.out.peer == e->peer)   /* sand dollars still on their way to it (0.4.2): again */
             link_sd_send(L, e->peer, t->sdg.out.nonce, t->sdg.out.amount);
         return false; }

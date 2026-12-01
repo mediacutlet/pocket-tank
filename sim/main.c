@@ -66,6 +66,8 @@
  *   ./fishsim --pumpkin <prefix>     the pumpkin lantern (0.3.6) by day and by night, BEHIND and IN FRONT, the
  *                                    candle's flicker, and its cost with / without (PT_PUMPKIN=<x> ./fishsim
  *                                    grants one in the windowed tank)
+ *   ./fishsim --tree <prefix>       the festive tree (0.4.4): beside the stage 1 castle, BEHIND and IN FRONT of a bed,
+ *                                    day and night, the lights' twinkle, its size and cost
  *   ./fishsim --crab <prefix>        the strawberry crab (0.3.9): two reels at 10 frames a second (forage; roosts + the climb) + stills
  *   ./fishsim --volcano <prefix>     the bubble volcano (0.3.9) by day and by night, BEHIND and IN FRONT, the lava and
  *                                    the bubbles, its pages, and its cost with / without
@@ -90,8 +92,8 @@
 #define SIM_SAVE_BYTES 3336   /* a save's length on this board: the big screens' carries the fish tail past 2560 (--selftest-ten) */
 #define SIM_SAVE_BYTES_S "3336"
 #else
-#define SIM_SAVE_BYTES 2304
-#define SIM_SAVE_BYTES_S "2304"
+#define SIM_SAVE_BYTES 2320
+#define SIM_SAVE_BYTES_S "2320"
 #endif
 #include "render.h"
 #include "gl_upagain.h"
@@ -122,12 +124,14 @@ int selftest_give(void);   /* selftest_link.c: fish handed over for good (phase 
 int selftest_swap(void);   /* selftest_swap.c: FISH SWAP (0.4.3) - the note, the soak, two tanks through the cards */
 int selftest_link_lk(void);   /* selftest_link.c: a late GIVEN past RECEIVED (LK-2), a modified neighbor's fry and passports (LK-1): 0.4.2 audit */
 int selftest_coll_pages(void);          /* selftest_coll.c: the visitor collection's pages (0.4) */
+int selftest_clock_mode12(void);        /* selftest_clock_mode12.c: a 12-hour clock chip after a soft restart (0.4.4 audit CK-1) */
 int selftest_clock_gate(void);          /* selftest_clock_gate.c: the boot's TIME CHECK gate, a host model of the boot (0.4.1) */
 int selftest_rtc_judge(void);           /* selftest_rtc_judge.c: the boot's read of the clock chip (0.4.3, common/rtc_judge.h) */
 int selftest_board_probe(void);        /* selftest_board_probe.c: the firmware's board decision (board_probe.h), the ES7210 at 0x40..0x43 (0.4.2) */
 int selftest_old_keys(void);           /* selftest_old_keys.c: 0.4.1's Wi-Fi keys while an update is not confirmed (net_old_keys.h, 0.4.2 audit r2 PW2-1) */
 int selftest_charge_reason(void);      /* selftest_charge_reason.c: why the AXP2101's charger is stopped (axp2101_reason.h, 0.4.2) */
-int selftest_blackbox(void);          /* selftest_blackbox.c: THE BLACK BOX's flash ring and the I2C bus guard's rule (0.4.3, the watch going dark) */
+int selftest_blackbox(void);          /* selftest_blackbox.c: THE BLACK BOX's flash ring (0.4.3, the watch going dark) */
+int selftest_i2cguard(void);          /* selftest_i2cguard.c: THE I2C BUS GUARD's rule, the watch's night replayed (0.4.4) */
 int selftest_touch_port(void);          /* selftest_touch.c: the firmware's touch port on the host - firm presses, slow closes, double taps, MY TANKS over link mode (0.4.1) */
 int coll_shot(const char *prefix);
 #include "sdgift.h"
@@ -1033,7 +1037,11 @@ static int selftest_pop(void) {
         setup_touch(&tank, bx + 40, by, false);
         if (setup_page() != SETUP_PG_BUBBLES) { printf("FAIL: the drag's release acted as a tap\n"); return 1; }
         tank_set_bubble_x(&tank, 5);
+#ifdef TANK_P4                                                       /* (the big screens: by the left glass too, never on the reef: 0.4.4) */
+        if (fabsf(tank.bubble_x - tank.reef_x) < 50 || tank.bubble_x < TANK_FX0 + 30) { printf("FAIL: the column sits on the reef or in the glass (%.0f)\n", tank.bubble_x); return 1; }
+#else
         if (tank.bubble_x < tank.reef_x + 50) { printf("FAIL: the column sits on the reef (%.0f)\n", tank.bubble_x); return 1; }
+#endif
         tank_set_bubble_x(&tank, 900);
         if (tank.bubble_x > TANK_FX1 - 30) { printf("FAIL: the column sits in the glass (%.0f)\n", tank.bubble_x); return 1; }   /* (the floor's end: the glass itself in the rectangle) */
         tank_set_bubble_x(&tank, bx + 40);
@@ -1623,7 +1631,7 @@ static int selftest_shelf_safe(void) {
     if (!only || only == 6) {
         if (shelf_two()) return 1;
         {   static uint8_t sv[4200]; size_t got = 0;
-            if (!persist_port_load(sv, sizeof sv, &got) || got > 3000) SFAIL("long save: %zu B", got);
+            if (!persist_port_load(sv, sizeof sv, &got) || got > SIM_SAVE_BYTES + 680) SFAIL("long save: %zu B", got);
             memset(sv + got, 0x5a, 4000 - got);
             persist_port_save(sv, 4000);
             shelf_reboot();
@@ -2382,9 +2390,16 @@ static int selftest_sleep(void) {
             if (tank.night) { printf("FAIL: a triple tap toggled the light\n"); return 1; }
             r = SET_TAP_AT(SETP_NEXT_X, light_y);                             /* one step on: AUTO, after the shortest time */
             if (r != SET_TAP_LIGHT || v != 1 || !tank.light_auto || tank.light_manual_off || tank.light_idle_s != 5) { printf("FAIL: LIGHTS OUT's first step -> %d/%d, %d s\n", r, v, tank.light_idle_s); return 1; }
-            tank_touch_tap(&tank, 200, 200); tank_touch_tap(&tank, 200, 200);   /* in AUTO a double-tap is nothing */
+            /* in AUTO a double-tap on a lit tank puts it out at once, the idle rule's own dark (0.4.4, abumaia; sim
+               --selftest-light-tap has the rest). The triple tap above left the fish spooked, and a spooked tank's taps keep
+               them spooked instead: the spook wears off first, the tank handled meanwhile so AUTO's 5 s keeps it lit */
+            for (int i = 0; i < 8 * 60 && tank.startled; i++) { tank_handled(&tank); tank_tick(&tank, 1.0f / 60.0f, advisor_rules); }
+            if (tank.startled || tank.night) { printf("FAIL: the spook did not wear off (startled %d, night %d)\n", tank.startled, tank.night); return 1; }
+            tank_touch_tap(&tank, 200, 200); tank_touch_tap(&tank, 200, 200);
             for (int i = 0; i < 60; i++) tank_tick(&tank, 1.0f / 60.0f, advisor_rules);
-            if (tank.night || tank.light_manual_off) { printf("FAIL: a double-tap in AUTO touched the light\n"); return 1; }
+            if (!tank.night || tank.light_manual_off) { printf("FAIL: a double-tap in AUTO did not put the light out (night %d, manual_off %d)\n", tank.night, tank.light_manual_off); return 1; }
+            tank_touch_tap(&tank, 200, 200); tank_tick(&tank, 1.0f / 60.0f, advisor_rules);   /* ... and a touch lights it again */
+            if (tank.night) { printf("FAIL: a tap did not light the AUTO tank after its double-tap\n"); return 1; }
             r = SET_TAP_AT(SETP_NEXT_X, light_y);                             /* 5 -> 15 */
             if (r != SET_TAP_IDLE || v != 15 || tank.light_idle_s != 15) { printf("FAIL: the next choice -> %d, %d s\n", r, tank.light_idle_s); return 1; }
             { static const int want[] = { 30, 60, 180, 300, 600, 1800 };   /* Strato's list, to its end */
@@ -2765,8 +2780,8 @@ static int selftest_genes(void) {
 #ifndef _MSC_VER
 #include <dirent.h>
 static const size_t SAVE_CUTS[] = { 448, 1112, 1304, 1408, 1432, 1440, 1456, 1480, 1608, 1616, 1624, 1640, 1656, 1664, 1672, 1680, 1688, 1760, 1840, 1864, 1880, 1896, 1904, 1912, 1920, 1928, 1936, 1944, 1952, 1960, 1964, 1968, 1972, 1976, 2008, 2104, 2176, 2200, 2216, 2280 };
-#define SAVE_NOW 2304 /* (0.4.3: THE CASTLE'S STAGE, 2280, and its seven pad bytes, past the eighty kept at 2200 for the paragon and the creator) */                    /* today's sizeof(save_t): OWED CARDS, 0.4.2 (2176..2199); ITS STORY, 0.4.2 (2104..2175); sand dollar gifts, 0.4.2 (2016..2103); SELECTIVE BREEDING's pair, 0.4.2 (2004..2015); the critters' names, 0.4.2 (1972..2003); the background, 0.4.1 (1956..1959); the seahorse's whole seconds, 0.4 (1952..1955); the world it was laid out in, 0.3.9.3 (1940..1951; the crab's saved wait at 1936, the crab at 1924, the LOCK at 1920, the volcano's tail at 1912, the shelf at 1908) */
-#define SAVE_FIELDS 2304                 /* (0.4.2: OWED CARDS, 2176..2199; ITS STORY, 2104..2175; sand dollar gifts 2016..2103; SELECTIVE BREEDING's pair, 2004..2015; the critters' names, 1972..2003; 0.4.1 round 2: the shelf's markers, 1960..1971) where today's fields end and a newer build's tail begins (save_t.newer_tail) */
+#define SAVE_NOW 2320 /* (0.4.4: THE FESTIVE TREE, 2308..2319, past the octopus's mound kept at 2304..2307; 0.4.3: THE CASTLE'S STAGE, 2280, and its seven pad bytes, past the eighty kept at 2200 for the paragon and the creator) */                    /* today's sizeof(save_t): OWED CARDS, 0.4.2 (2176..2199); ITS STORY, 0.4.2 (2104..2175); sand dollar gifts, 0.4.2 (2016..2103); SELECTIVE BREEDING's pair, 0.4.2 (2004..2015); the critters' names, 0.4.2 (1972..2003); the background, 0.4.1 (1956..1959); the seahorse's whole seconds, 0.4 (1952..1955); the world it was laid out in, 0.3.9.3 (1940..1951; the crab's saved wait at 1936, the crab at 1924, the LOCK at 1920, the volcano's tail at 1912, the shelf at 1908) */
+#define SAVE_FIELDS 2320                 /* (0.4.2: OWED CARDS, 2176..2199; ITS STORY, 2104..2175; sand dollar gifts 2016..2103; SELECTIVE BREEDING's pair, 2004..2015; the critters' names, 1972..2003; 0.4.1 round 2: the shelf's markers, 1960..1971) where today's fields end and a newer build's tail begins (save_t.newer_tail) */
 #define SAVE_032 1688                    /* 0.3.2's save: an older build's head */
 static uint32_t sv_u32(const uint8_t *e, size_t off) { uint32_t v; memcpy(&v, e + off, 4); return v; }
 static float    sv_f32(const uint8_t *e, size_t off) { float v; memcpy(&v, e + off, 4); return v; }
@@ -2783,7 +2798,7 @@ static int saves_check(const char *what, const uint8_t *e, float bubble_default)
         if (lw && f1 > f0 && !(lw == TANK_W && lh == TANK_H && f0 == TANK_FX0 && f1 == TANK_FX1)) {
             memcpy(em, e, sizeof em);
             const float k = (float)TANK_FW / (f1 - f0);
-            static const int SPOTS[] = { 1404, 24, 1604, 1616, 1624, 1640, 1892, 1912, 1676, 1924 };
+            static const int SPOTS[] = { 1404, 24, 1604, 1616, 1624, 1640, 1892, 1912, 2308, 1676, 1924 };
             for (size_t i = 0; i < sizeof SPOTS / sizeof SPOTS[0]; i++) {
                 float x; memcpy(&x, em + SPOTS[i], 4);
                 if (x > 0) { x = fmaxf(1, TANK_FX0 + (x - f0) * k); memcpy(em + SPOTS[i], &x, 4); }
@@ -2860,7 +2875,7 @@ static int saves_check(const char *what, const uint8_t *e, float bubble_default)
     }
     if (tank.light_idle_s != (idle ? idle : LIGHT_IDLE_S) || tank.light_auto != (e[1478] != 0)) SV_FAIL("light settings %d s auto %d", tank.light_idle_s, tank.light_auto);
     if (tank.sd_balance != (int32_t)sv_u32(e, 1480) || tank.sd_earned != (int32_t)sv_u32(e, 1484) ||
-        tank.sd_unlocks != (sv_u32(e, 1488) & (SD_ITEM_ALL_BITS | SD_BG_BITS))) SV_FAIL("sand dollars %d (earned %d), unlocks %02x", tank.sd_balance, tank.sd_earned, tank.sd_unlocks);
+        tank.sd_unlocks != ((sv_u32(e, 1488) & (SD_ITEM_ALL_BITS | SD_BG_BITS)) | ((e[2314] & 1) ? SD_ITEM_TREE : 0))) SV_FAIL("sand dollars %d (earned %d), unlocks %02x", tank.sd_balance, tank.sd_earned, tank.sd_unlocks);
     /* 0.4.1's fields: the background (1956), the plant BEHIND THE SEAGRASS (1609), the receipts (1687), a fry born next door (1861) */
     if (tank.bg_now != (e[1956] < BG_N ? e[1956] : BG_OPEN)) SV_FAIL("background %d (file %d)", tank.bg_now, e[1956]);
     if (tank_plant_under(&tank) != (e[1609] == 1)) SV_FAIL("plant under %d (file %d)", tank_plant_under(&tank), e[1609]);
@@ -2910,9 +2925,15 @@ static int saves_check(const char *what, const uint8_t *e, float bubble_default)
         float vx = sv_f32(e, 1912);
         if (tank.decor_rank[5] != e[1917] || (vx > 0 && fabsf(tank_decor_x(&tank, 9) - vx) > 200.0f) || (vx <= 0 && fabsf(tank_decor_x(&tank, 9) - VOLCANO_X_DEFAULT) > 0.01f)
             || tank_decor_z(&tank, 9) != (e[1916] == DECOR_Z_FRONT + 1 ? DECOR_Z_FRONT : DECOR_Z_BACK)) SV_FAIL("volcano at %.0f depth %d rank %d", tank_decor_x(&tank, 9), tank_decor_z(&tank, 9), tank.decor_rank[5]);
+    }
+    {                                                   /* THE FESTIVE TREE (0.4.4, 2308..2319): x, depth + 1, its rank, what is had - zeros in every older save: none */
+        float tx = sv_f32(e, 2308);
+        if (tank.decor_rank[6] != e[2313] || (tx > 0 && fabsf(tank_decor_x(&tank, 12) - tx) > 200.0f) || (tx <= 0 && fabsf(tank_decor_x(&tank, 12) - TREE_X_DEFAULT) > 0.01f)
+            || tank_decor_z(&tank, 12) != (e[2312] == DECOR_Z_FRONT + 1 ? DECOR_Z_FRONT : DECOR_Z_BACK)) SV_FAIL("tree at %.0f depth %d rank %d", tank_decor_x(&tank, 12), tank_decor_z(&tank, 12), tank.decor_rank[6]);
+        if (((tank.sd_unlocks & SD_ITEM_TREE) != 0) != ((e[2314] & 1) || (sv_u32(e, 1488) & SD_ITEM_TREE))) SV_FAIL("the tree owned %d (file: had %02x)", (tank.sd_unlocks & SD_ITEM_TREE) != 0, e[2314]);
     }   /* (0.3.6, 1900) */
-    if (tank.sd_shelved != (sv_u32(e, 1908) & tank.sd_unlocks & (SD_DECOR_BITS | SD_CRIT_BITS))) SV_FAIL("the shelf %02x (file %02x)", tank.sd_shelved, sv_u32(e, 1908));   /* (0.3.9, 1908: owned placeable bits only; the critters too, 0.4.2) */
-    if (tank.sd_locked != (sv_u32(e, 1920) & tank.sd_unlocks & SD_DECOR_BITS)) SV_FAIL("the locks %02x (file %02x)", tank.sd_locked, sv_u32(e, 1920));     /* (0.3.9, 1920: the same bits) */
+    if (tank.sd_shelved != ((sv_u32(e, 1908) | ((e[2314] & 3) == 3 ? SD_ITEM_TREE : 0)) & tank.sd_unlocks & (SD_DECOR_BITS | SD_CRIT_BITS))) SV_FAIL("the shelf %02x (file %02x)", tank.sd_shelved, sv_u32(e, 1908));   /* (0.3.9, 1908: owned placeable bits only; the critters too, 0.4.2) */
+    if (tank.sd_locked != ((sv_u32(e, 1920) | ((e[2314] & 5) == 5 ? SD_ITEM_TREE : 0)) & tank.sd_unlocks & SD_DECOR_BITS)) SV_FAIL("the locks %02x (file %02x)", tank.sd_locked, sv_u32(e, 1920));     /* (0.3.9, 1920: the same bits) */
     {                                                   /* the pumpkin lantern's spot (0.3.6, 1892): x (0 = the default), depth + 1 (0 = BEHIND) */
         float px = sv_f32(e, 1892); uint8_t pz = e[1896];
         float want_x = px > 0 ? px : PUMPKIN_X_DEFAULT;
@@ -4680,7 +4701,14 @@ static int16_t *s_bank;
 static bool s_loop_on;               /* bubbles_loop running (the setup's bubble page) */
 static int  s_prev_sel = -1;
 static void audio_cb(void *ud, Uint8 *stream, int len) { (void)ud; audio_render((int16_t *)stream, len / 2); }
+/* THE IDLE SOAK's sound count (PT_SOAK_S, below): every cue, and the codec ups the board would make - a cue after more
+   than the audio port's 5 s idle (firmware/main/audio_port_es8311.c s_idle_us) brings the ES8311 up again */
+static long g_soak_cue_n[SND_COUNT], g_soak_cues, g_soak_ups; static uint32_t g_soak_last_cue;
 static void snd(int cue, int pitch_q8) {
+    { const uint32_t now = SDL_GetTicks();
+      if (cue >= 0 && cue < SND_COUNT) g_soak_cue_n[cue]++;
+      g_soak_cues++; if (!g_soak_last_cue || now - g_soak_last_cue > 5000u) g_soak_ups++;
+      g_soak_last_cue = now; }
     if (!s_adev) return;
     SDL_LockAudioDevice(s_adev); audio_play(cue, pitch_q8, SDL_GetTicks()); SDL_UnlockAudioDevice(s_adev);
 }
@@ -6490,6 +6518,13 @@ static int selftest_card2x(void) {
 #endif
 }
 #include "linknote_test.inc"   /* THE LINK DID NOT START (0.4.3): --selftest-linknote, --linknote-shot */
+#include "homefix_test.inc"    /* the big screens' keeper faults (0.4.4): --selftest-smother-height */
+#ifdef TANK_TAB5
+#define WL_ROW_H_PROBE 50
+#else
+#define WL_ROW_H_PROBE 56
+#endif
+#include "keeperfps_test.inc"   /* --keeper-fps-probe (0.4.4): the keeper page's frames on the big screens */
 /* --notice-shot <prefix> (0.4.3, the big screens): every kind of notice card over the tank, one picture each */
 static int notice_shot(const char *prefix) {
     static uint16_t fb[TANK_W * TANK_H], scene[TANK_W * TANK_H]; char path[512];
@@ -6535,6 +6570,8 @@ static int bigshop_shot(const char *prefix) {
     tank.castle_stage = 1;
     BS("15_lab_for_sale", SHP_AREA_CRITTERS, SHOP_ROW_LAB, false);
     tank.sd_unlocks |= SD_ITEM_LAB; BS("16_lab_owned", SHP_AREA_CRITTERS, SHOP_ROW_LAB, false);
+    BS("19_tree_for_sale", SHP_AREA_DECOR, 12, false);                  /* THE FESTIVE TREE (0.4.4): its row, icon and card */
+    progression_buy(&tank, 12); BS("20_tree_in_tank", SHP_AREA_DECOR, 12, false);
     tank.sd_balance = 12;
     BS("17_lab_short", SHP_AREA_CRITTERS, SHOP_ROW_LAB, false);
     BS("18_castle_short", SHP_AREA_DECOR, 2, false);
@@ -6684,6 +6721,123 @@ static int selftest_bigset(void) {
         render_settings_touch(&tank, (float)x, (float)y, true, &v); r = render_settings_touch(&tank, (float)x, (float)y, false, &v);
         if (r != WANT[i] && !(i == 3 && r == SET_TAP_TO_VISITORS)) SF("the rail's button %d answered %d", i, r); }
     printf("selftest-bigset: OK - the sliders (drag, let go, cut, the ends), LIGHTS OUT end to end, AUTO FEED, VIGNETTE, UPDATES, LINK, a slid press, the rail\n");
+    #undef SF
+    #undef STAP
+    return 0;
+}
+#endif
+#if PT_SWITCH_OFF
+/* --switch-off-shot <prefix> (0.4.4, the Tab5): the settings page with its SWITCH OFF row, the two pages over it, and the
+   locked glass's note - <prefix>_{settings,ask,cable,lock_hint}.ppm */
+static int switch_off_shot(const char *prefix) {
+    static uint16_t fb[TANK_W * TANK_H];
+    char path[512];
+    tank_init(&tank, 2024); tank_new_population(&tank);
+    render_settings_home(); render_switch_off_open(false);
+    render_frame_begin(); render_settings(&tank, fb, TANK_W, 60, 40); snprintf(path, sizeof path, "%s_settings.ppm", prefix); write_ppm(path, fb);
+    render_switch_off_power(1); render_switch_off_open(true);
+    render_frame_begin(); render_settings(&tank, fb, TANK_W, 60, 40); snprintf(path, sizeof path, "%s_ask.ppm", prefix); write_ppm(path, fb);
+    render_switch_off_power(0);
+    render_frame_begin(); render_settings(&tank, fb, TANK_W, 60, 40); snprintf(path, sizeof path, "%s_cable.ppm", prefix); write_ppm(path, fb);
+    render_switch_off_open(false);
+    for (int f = 0; f < 3; f++) { render_frame_begin(); render_tank(&tank, fb, TANK_W); }
+    render_touch_lock_hint(fb, TANK_W); snprintf(path, sizeof path, "%s_lock_hint.ppm", prefix); write_ppm(path, fb);
+    printf("switch-off-shot: %s_{settings,ask,cable,lock_hint}.ppm (%dx%d)\n", prefix, TANK_W, TANK_H);
+    return 0;
+}
+/* --selftest-switch-off (0.4.4, the Tab5): the settings page's SWITCH OFF row opens its page at once; on battery the page
+   asks SWITCH OFF? and its action is SWITCH OFF; anything else (the cable in, the meter hidden) is THE CABLE IS IN and its
+   action DARK GLASS - never SWITCH OFF, also when the cable goes in under a page already up; NO closes it; the page takes
+   every tap on the glass but its two buttons; a page left up when the settings page went away is gone at its return; the
+   page drawn is the page answered (the kept page redraws whole when it changes); the locked note says the side button */
+static int selftest_switch_off(void) {
+    #define SF(...) do { printf("FAIL: selftest-switch-off: " __VA_ARGS__); printf("\n"); return 1; } while (0)
+    #define STAP(what_) (render_big_settings_where(what_, 0, &x, &y), render_settings_touch(&tank, (float)x, (float)y, true, &v), render_settings_touch(&tank, (float)x, (float)y, false, &v))
+    static uint16_t fb[TANK_W * TANK_H], fb2[TANK_W * TANK_H];
+    int v = 0, r, x, y;
+    tank_init(&tank, 2024); tank_new_population(&tank);
+    render_settings_home(); render_settings_cancel(); render_settings_from_updates_off(); render_switch_off_open(false);
+    render_switch_off_power(0);                               /* (the gauge's first word: nothing yet - a cable page) */
+    render_frame_begin(); render_settings(&tank, fb, TANK_W, 60, 40);
+    if (render_switch_off_page() != SWO_PG_NONE) SF("a page up before any tap");
+    /* the row: on battery */
+    render_switch_off_power(1);
+    r = STAP(BIGSET_SWITCH_OFF); if (r != SET_TAP_SWO_PAGE || v != 1) SF("the SWITCH OFF row: %d %d (want the page up)", r, v);
+    if (render_switch_off_page() != SWO_PG_ASK) SF("on battery the page is %d, not SWITCH OFF?", render_switch_off_page());
+    r = STAP(BIGSET_UPDATES); if (r != SET_TAP_NONE) SF("UPDATES under the page answered %d", r);
+    x = 132; y = 32 + 32; render_settings_touch(&tank, (float)x, (float)y, true, &v); r = render_settings_touch(&tank, (float)x, (float)y, false, &v);
+    if (r != SET_TAP_NONE) SF("the rail under the page answered %d", r);
+    render_big_settings_where(BIGSET_BRIGHT, 30, &x, &y); render_settings_touch(&tank, (float)x, (float)y, true, &v); r = render_settings_touch(&tank, (float)x, (float)y, false, &v);
+    if (r != SET_TAP_NONE) SF("the brightness slider under the page answered %d", r);
+    if (render_switch_off_page() != SWO_PG_ASK) SF("a tap off the buttons closed the page");
+    r = STAP(BIGSET_SWO_NO); if (r != SET_TAP_SWO_PAGE || v != 0 || render_switch_off_page() != SWO_PG_NONE) SF("NO: %d %d, page %d", r, v, render_switch_off_page());
+    r = STAP(BIGSET_UPDATES); if (r != SET_TAP_UPDATES) SF("UPDATES after NO: %d", r);
+    r = STAP(BIGSET_SWITCH_OFF); r = STAP(BIGSET_SWO_YES);
+    if (r != SET_TAP_SWITCH_OFF) SF("SWITCH OFF on battery answered %d", r);
+    /* THE PRESS DECIDES (review 11-29): the gauge turns the page while a finger is on its action - the button pressed is not the
+       one let go of: nothing, both ways (never a DARK GLASS pressed that lets the power go) */
+    render_big_settings_where(BIGSET_SWO_YES, 0, &x, &y);
+    render_settings_touch(&tank, (float)x, (float)y, true, &v); render_switch_off_power(0);
+    r = render_settings_touch(&tank, (float)x, (float)y, false, &v);
+    if (r != SET_TAP_NONE) SF("SWITCH OFF pressed, the cable in before the lift: answered %d (want nothing)", r);
+    if (render_switch_off_page() != SWO_PG_CABLE) SF("after the mid-press cable the page is %d", render_switch_off_page());
+    render_settings_touch(&tank, (float)x, (float)y, true, &v); render_switch_off_power(1);
+    r = render_settings_touch(&tank, (float)x, (float)y, false, &v);
+    if (r != SET_TAP_NONE) SF("DARK GLASS pressed, the cable out before the lift: answered %d (want nothing)", r);
+    if (render_switch_off_page() != SWO_PG_ASK) SF("after the mid-press unplug the page is %d", render_switch_off_page());
+    /* THE PLATFORM'S OWN READING (render_switch_off_answer, main.c at SET_TAP_SWITCH_OFF): a reading now that is not ON BATTERY
+       refuses - the page stays up and says THE CABLE IS IN at once, its action DARK GLASS */
+    r = STAP(BIGSET_SWO_YES); if (r != SET_TAP_SWITCH_OFF) SF("SWITCH OFF before the refusal test: %d", r);
+    if (render_switch_off_answer(false)) SF("a fresh reading on the cable did not refuse the power-off");
+    if (render_switch_off_page() != SWO_PG_CABLE) SF("refused: the page is %d (want THE CABLE IS IN, still up)", render_switch_off_page());
+    r = STAP(BIGSET_SWO_YES); if (r != SET_TAP_DARK_GLASS) SF("refused, then the action: %d (want DARK GLASS)", r);
+    render_switch_off_power(1); STAP(BIGSET_SWITCH_OFF); r = STAP(BIGSET_SWO_YES);
+    if (r != SET_TAP_SWITCH_OFF || !render_switch_off_answer(true)) SF("a fresh reading on battery: %d, refused anyway", r);
+    /* the cable goes in under the page already up: its words and its action change with it */
+    render_switch_off_power(0);
+    if (render_switch_off_page() != SWO_PG_CABLE) SF("the cable in under SWITCH OFF?: page %d", render_switch_off_page());
+    r = STAP(BIGSET_SWO_YES); if (r != SET_TAP_DARK_GLASS) SF("the cable in: the action answered %d (want DARK GLASS, never SWITCH OFF)", r);
+    if (render_switch_off_page() != SWO_PG_NONE) SF("DARK GLASS left its page up");
+    /* the row with the cable in (or the meter hidden: the same 0) */
+    for (int k = 0; k < 4; k++) {
+        r = STAP(BIGSET_SWITCH_OFF); if (r != SET_TAP_SWO_PAGE || render_switch_off_page() != SWO_PG_CABLE) SF("the row on the cable: %d, page %d", r, render_switch_off_page());
+        r = STAP(k & 1 ? BIGSET_SWO_NO : BIGSET_SWO_YES);
+        if (k & 1) { if (r != SET_TAP_SWO_PAGE) SF("NO on the cable page: %d", r); }
+        else if (r != SET_TAP_DARK_GLASS) SF("the cable page's action answered %d (want DARK GLASS, never SWITCH OFF)", r); }
+    if (render_switch_off_page() != SWO_PG_NONE) SF("the page still up after NO");
+    /* drawn as answered: the page changes the picture, and the kept page draws whole for it */
+    render_frame_begin(); render_settings(&tank, fb, TANK_W, 60, 40);
+    render_switch_off_power(1); STAP(BIGSET_SWITCH_OFF);
+    render_frame_begin(); render_settings(&tank, fb2, TANK_W, 60, 40);
+    { int d = 0; for (int i = 0; i < TANK_W * TANK_H; i++) d += fb[i] != fb2[i]; if (d < TANK_W * TANK_H / 2) SF("the page up changed only %d px (the page dims the whole glass)", d); }
+    render_frame_begin(); render_settings(&tank, fb, TANK_W, 60, 40);
+    render_switch_off_power(0);
+    render_frame_begin(); render_settings(&tank, fb2, TANK_W, 60, 40);
+    { int d = 0; for (int i = 0; i < TANK_W * TANK_H; i++) d += fb[i] != fb2[i]; if (d == 0) SF("the cable in: the page's picture did not change"); }
+    /* away from the settings page: the page gone at its return */
+    render_frame_begin(); render_frame_begin(); render_frame_begin();
+    render_settings(&tank, fb, TANK_W, 60, 40);
+    if (render_switch_off_page() != SWO_PG_NONE) SF("a page left up while the settings page was away was still up at its return");
+    r = STAP(BIGSET_LINK); if (r != SET_TAP_LINK) SF("LINK after the page: %d", r);
+    /* the locked glass's note: TAP THE SIDE BUTTON TO UNLOCK (its second line reaches further than PRESS BOOT TWICE TO UNLOCK) */
+    memset(fb, 0, sizeof fb); render_touch_lock_hint(fb, TANK_W);
+    {   const int y0 = TANK_H * 62 / 100 + 29; int right = -1;
+        for (int j = y0; j < y0 + 8; j++) for (int i = 0; i < TANK_W; i++) { const uint16_t p = FB_SWAP16(fb[j * TANK_W + i]); if (((p >> 5) & 63) > 40 && i > right) right = i; }
+        const int w = 14 + 16 + 12 + 178 + 14, l2x = (TANK_W - w) / 2 + 42;
+        if (right < l2x + 29 * 6 - 8) SF("the locked note's second line ends at %d (want TAP THE SIDE BUTTON TO UNLOCK, to about %d)", right, l2x + 29 * 6 - 1); }
+    /* the padlock's note on the Tab5 (Strato 11-29): TAP THE SIDE BUTTON / TO UNLOCK. - its widest teal line (inside the box's teal
+       edge) is TAP THE SIDE BUTTON's 226 px, where DOUBLE TAP BOOT's is 178 */
+    memset(fb, 0, sizeof fb); render_shelf_lock_note(fb, TANK_W);
+    {   int L = TANK_W, R = -1, T = TANK_H, B = -1, span = 0;
+        #define TEALISH(p_) ((((p_) >> 11) & 31) >= 16 && (((p_) >> 11) & 31) <= 23 && (((p_) >> 5) & 63) >= 48)
+        for (int i = 0; i < TANK_W * TANK_H; i++) { const uint16_t p = FB_SWAP16(fb[i]); if (TEALISH(p)) { if (i % TANK_W < L) L = i % TANK_W; if (i % TANK_W > R) R = i % TANK_W; if (i / TANK_W < T) T = i / TANK_W; if (i / TANK_W > B) B = i / TANK_W; } }
+        for (int j = T + 3; j < B - 2; j++) { int a = TANK_W, b = -1;   /* (inside the box's two teal edges, all four sides) */
+            for (int i = L + 3; i < R - 2; i++) { const uint16_t p = FB_SWAP16(fb[j * TANK_W + i]); if (TEALISH(p)) { if (i < a) a = i; b = i; } }
+            if (b - a > span) span = b - a; }
+        #undef TEALISH
+        if (span < 215) SF("the padlock's note: its widest teal line is %d px (want TAP THE SIDE BUTTON, about 226)", span + 1); }
+    render_switch_off_power(0);
+    printf("selftest-switch-off: OK - the row opens its page at once; on battery SWITCH OFF? answers SWITCH OFF; the cable in (also under a page already up) THE CABLE IS IN answers DARK GLASS only; NO; nothing under the page answers; drawn as answered; gone after the page was away; a gauge turn mid-press is no tap; a fresh reading off battery refuses to the cable page; the locked note; the padlock note\n");
     #undef SF
     #undef STAP
     return 0;
@@ -7389,6 +7543,44 @@ static int breed_shot(const char *prefix) {
         }
     }
     printf("breed-shot: wrote %d (%s_*.ppm), %d fish\n", n, prefix, tank.n_fish);
+    return 0;
+}
+/* --have-shot <prefix> (0.4.4, the shop's YOU HAVE lines): the six places a keeper short of sand dollars reads what it has -
+   SELECTIVE BREEDING's modal, the fry's, a background's, a piece's UPGRADE, a piece's own, and the breeding card's PAIR -
+   each with 37 SD. <prefix>_have_<name>.ppm */
+static int have_shot(const char *prefix) {
+    static uint16_t fb[TANK_W * TANK_H], scene[TANK_W * TANK_H];
+    char path[512];
+    shelf_wipe(); shelf_reboot();
+    tank_init(&tank, 2026); tank_new_population(&tank); tank_ensure_ids(&tank);
+    for (int i = 0; i < 4 * 60; i++) tank_tick(&tank, 1.0f / 60.0f, advisor_rules);
+    render_set_scene_cache(scene); render_set_vignette_cache(vig_buf); render_set_card_cache(card_buf); render_set_modal_cache(give_buf, gift_buf); render_set_dirty_mask(dirty_buf);
+    for (int i = 0; i < tank.n_fish; i++) tank.fish[i].stage = STAGE_ADULT;
+    tank.tank_ms_bits |= TMS_FIRST_SALE;                                   /* (the fry's row shows once a fish has been sold) */
+    tank.sd_unlocks |= SD_ITEM_CASTLE; tank_castle_place(&tank); tank.castle_stage = 1;
+    const int BAL = 37;
+    #define HS_WRITE(name) do { snprintf(path, sizeof path, "%s_have_%s.ppm", prefix, name); write_ppm(path, fb); } while (0)
+    static const struct { int code; const char *name; int upgrade; } M[] = {
+        { SHOP_ROW_BREED, "breed_modal", 0 }, { SHOP_ROW_FRY, "fry_modal", 0 }, { SHOP_ROW_BG + BG_RUINS, "bg_modal", 0 },
+        { 2, "castle_upgrade", 1 }, { 3, "coral_modal", 0 } };
+    for (unsigned k = 0; k < sizeof M / sizeof *M; k++) {
+        int ar, pg, rw;
+        tank.sd_balance = BAL;
+        if (!render_shop_find(&tank, M[k].code, &ar, &pg, &rw)) { printf("have-shot: no row %d\n", M[k].code); return 1; }
+        render_shop_leave();
+        { int fx, fy; render_shop_foot_box(1 + ar, &fx, &fy); render_shop_tap(&tank, PAGE_X + fx + MSP_FOOT_SQ / 2, PAGE_Y + fy + MSP_FOOT_SQ / 2); }
+        for (int q = 0; q < pg; q++) render_shop_tap(&tank, PAGE_X + SHP_ARROW_X1 + SHP_ARROW_W / 2, PAGE_Y + SHP_ARROW_Y + SHP_ARROW_H / 2);
+        render_shop(&tank, fb, TANK_W); tank.clock += 5;
+        render_shop_tap(&tank, PAGE_X + (M[k].upgrade ? SHP_BTN_X + SHP_BTN_W / 2 : 100), PAGE_Y + SHP_ROW_Y0 + 20 + SHP_ROW_DY * rw); tank.clock += 0.7;
+        render_shop(&tank, fb, TANK_W); HS_WRITE(M[k].name);
+        render_shop_leave();
+    }
+    tank.sd_unlocks |= SD_ITEM_BREED; tank.sd_balance = BAL;                /* the breeding card's PAIR THEM, short */
+    tank_set_tool(&tank, TOOL_BREED); render_breed_tool_up(&tank); render_breed_pick(&tank, 0); render_breed_pick(&tank, 1);
+    render_tank(&tank, fb, TANK_W); render_tank(&tank, fb, TANK_W); render_tool_chip(&tank, -1, fb, TANK_W); render_breed_card(&tank, fb, TANK_W); HS_WRITE("pair_card");
+    render_breed_close(); tank_set_tool(&tank, TOOL_HAND);
+    #undef HS_WRITE
+    printf("have-shot: wrote %s_have_*.ppm\n", prefix);
     return 0;
 }
 /* --toolbox-shot <prefix> (0.4.2, THE TOOLBOX AS TILES, proof for Strato): the stat card's toolbox linked before SELECTIVE
@@ -9176,6 +9368,99 @@ static int castle_icons(const char *prefix) {
     return 0;
 }
 
+/* --tree-pumpkin <prefix> (0.4.4): the festive tree and the pumpkin side by side, both BEHIND, the grass cut down - by day, with
+   the light off, and with the light off each alone (the night light is one a frame: the pumpkin's with both, the tree's alone).
+   <prefix>_{both_day,both_night,tree_night,pumpkin_night}.ppm; prints whose night light each frame had */
+static int tree_pumpkin_shot(const char *prefix) {
+    static uint16_t fb[TANK_W * TANK_H];
+    char path[512];
+    tank_init(&tank, 2024); tank_new_population(&tank);
+    for (int i = 0; i < MAX_FOOD; i++) tank.food[i].alive = false;
+    memset(tank.algae, 0, sizeof tank.algae);
+    tank.sd_unlocks |= SD_ITEM_PUMPKIN | SD_ITEM_TREE; tank_pumpkin_place(&tank); tank_tree_place(&tank);
+    tank_decor_set(&tank, 8, TANK_FX0 + TANK_FW * 0.30f, DECOR_Z_BACK); tank_decor_set(&tank, 12, TANK_FX0 + TANK_FW * 0.64f, DECOR_Z_BACK);
+    for (int b = 0; b < tank_veg_beds(&tank); b++) tank_veg_set(&tank, b, 0.02f);
+    render_set_scene_cache(scene_buf); render_set_vignette_cache(vig_buf); render_set_card_cache(card_buf); render_set_modal_cache(give_buf, gift_buf);
+    render_set_dirty_mask(dirty_buf);
+    static const struct { const char *name; uint32_t has; bool night; } C[4] = {
+        { "both_day", SD_ITEM_PUMPKIN | SD_ITEM_TREE, false }, { "both_night", SD_ITEM_PUMPKIN | SD_ITEM_TREE, true },
+        { "tree_night", SD_ITEM_TREE, true }, { "pumpkin_night", SD_ITEM_PUMPKIN, true } };
+    for (int k = 0; k < 4; k++) {
+        tank.sd_unlocks = (tank.sd_unlocks & ~(uint32_t)(SD_ITEM_PUMPKIN | SD_ITEM_TREE)) | C[k].has;
+        tank.night = C[k].night; tank.light_override = true; tank.light_on = !C[k].night;
+        for (int f = 0; f < 20; f++) {
+            for (int i = 0; i < tank.n_fish; i++) { tank.fish[i].x = TANK_FX0 + 40 + 60 * i; tank.fish[i].y = 50; }
+            tank.clock = 1.0f; render_tank(&tank, fb, TANK_W);
+        }
+        snprintf(path, sizeof path, "%s_%s.ppm", prefix, C[k].name); write_ppm(path, fb);
+        { int it[2]; const int n = render_night_lights(it);
+          printf("tree-pumpkin: %s - the night lights: %s%s%s\n", C[k].name, n ? (it[0] == 8 ? "the pumpkin's" : "the tree's") : "none", n > 1 ? " and " : "", n > 1 ? (it[1] == 8 ? "the pumpkin's" : "the tree's") : ""); }
+    }
+    return 0;
+}
+/* --tree-shop <prefix> (0.4.4): the festive tree in the shop - its row on the decorations' page for sale (no pumpkin) and owned
+   beside an owned pumpkin, its pop-up for sale and owned, and its placement page with the depth tiles:
+   <prefix>_{page_sale,page_owned,modal_sale,modal_owned,place}.ppm */
+static int tree_shop_shot(const char *prefix) {
+    static uint16_t fb[TANK_W * TANK_H];
+    char path[512];
+    tank_init(&tank, 2024); tank_new_population(&tank);
+    for (int i = 0; i < MAX_FOOD; i++) tank.food[i].alive = false;
+    tank.sd_balance = 240; tank.sd_unlocks |= SD_ITEM_CASTLE | SD_ITEM_SNAIL; tank.castle_stage = 1;
+    tank_castle_place(&tank); tank_snail_place(&tank);
+    render_set_scene_cache(scene_buf); render_set_vignette_cache(vig_buf); render_set_card_cache(card_buf); render_set_modal_cache(give_buf, gift_buf);
+    render_set_dirty_mask(dirty_buf);
+    tank.night = false; render_tank(&tank, fb, TANK_W);
+    for (int owned = 0; owned < 2; owned++) {
+        if (owned) { tank.sd_unlocks |= SD_ITEM_PUMPKIN; tank_pumpkin_place(&tank); progression_buy(&tank, 12); }
+        int area, page, row = 0;
+        render_shop_leave();
+        if (!render_shop_find(&tank, 12, &area, &page, &row)) { printf("tree-shop: FAIL - no row for the tree\n"); return 1; }
+        render_shop(&tank, fb, TANK_W);
+        for (int k = 0; k < page; k++) { render_shop_tap(&tank, PAGE_X + SHP_ARROW_X1 + SHP_ARROW_W / 2, PAGE_Y + SHP_ARROW_Y + SHP_ARROW_H / 2); render_shop(&tank, fb, TANK_W); }   /* (its page) */
+        snprintf(path, sizeof path, "%s_page_%s.ppm", prefix, owned ? "owned" : "sale"); write_ppm(path, fb);
+        tank.clock += 1.0;
+        render_shop_tap(&tank, PAGE_X + 100, PAGE_Y + SHP_ROW_Y0 + row * SHP_ROW_DY + 20); tank.clock += 1.0; render_shop(&tank, fb, TANK_W);
+        snprintf(path, sizeof path, "%s_modal_%s.ppm", prefix, owned ? "owned" : "sale"); write_ppm(path, fb);
+        printf("tree-shop: %s - area %d page %d row %d, balance %d\n", owned ? "owned" : "for sale", area, page, row, tank.sd_balance);
+        render_shop_leave();
+    }
+    setup_begin_place(&tank, 12);
+    render_tank(&tank, fb, TANK_W); render_setup(&tank, fb, TANK_W, 1.0f);
+    snprintf(path, sizeof path, "%s_place.ppm", prefix); write_ppm(path, fb);
+    setup_cancel(&tank);
+    tank_decor_set(&tank, 8, tank_decor_x(&tank, 12) + 60, DECOR_Z_BACK); tank_decor_raise(&tank, 12);   /* the pumpkin's page, the tree its neighbor above: the order line names it */
+    setup_begin_place(&tank, 8);
+    render_tank(&tank, fb, TANK_W); render_setup(&tank, fb, TANK_W, 1.0f);
+    snprintf(path, sizeof path, "%s_place_pumpkin.ppm", prefix); write_ppm(path, fb);
+    setup_cancel(&tank);
+    tank_decor_raise(&tank, 8);                                           /* ... and ranked over it: IN FRONT OF THE FESTIVE TREE, the longest line */
+    setup_begin_place(&tank, 8);
+    render_tank(&tank, fb, TANK_W); render_setup(&tank, fb, TANK_W, 1.0f);
+    snprintf(path, sizeof path, "%s_place_pumpkin_over.ppm", prefix); write_ppm(path, fb);
+    setup_cancel(&tank);
+    return 0;
+}
+/* --tree-icon <prefix> (0.4.4): the festive tree alone, by day, IN FRONT, its lights held full on and no glint, every pixel that
+   is not the tree's keyed magenta - what tools/tree_icon.py scales down into assets/icons/shop_tree.png (the shop's row and pop-up) */
+static int tree_icon(const char *prefix) {
+    static uint16_t scene[TANK_W * TANK_H], A[TANK_W * TANK_H];
+    tank_init(&tank, 77); tank_new_population(&tank); tank.n_fish = 0;
+    for (int i = 0; i < MAX_FOOD; i++) tank.food[i].alive = false;
+    tank.night = false; tank.light_override = true; tank.light_on = true; memset(tank.algae, 0, sizeof tank.algae);
+    tank.sd_unlocks |= SD_ITEM_TREE; tank_tree_place(&tank);
+    const float X = (TANK_FX0 + TANK_FX1) / 2.0f;
+    tank_decor_set(&tank, 12, X, DECOR_Z_FRONT); tank.bubble_x = TANK_FX1 - 20; tank.clock = 1.0f;
+    render_set_scene_cache(scene); render_set_vignette_cache(vig_buf); render_set_card_cache(card_buf); render_set_modal_cache(give_buf, gift_buf); render_set_dirty_mask(dirty_buf);
+    render_set_vignette(false); render_debug_tree_level(1.0f);
+    render_tank(&tank, A, TANK_W); render_tank(&tank, A, TANK_W);
+    for (int y = 0; y < TANK_H; y++) for (int x = 0; x < TANK_W; x++) if (!render_decor_covers(12, x, y)) A[y * TANK_W + x] = FB_SWAP16(0xF81F);
+    char path[300]; snprintf(path, sizeof path, "%s_tree.ppm", prefix); write_ppm(path, A);
+    printf("tree-icon: %s cx %d fy %d\n", path, (int)X, (int)tank_decor_fy(&tank, 12));
+    render_set_vignette(true); render_debug_tree_level(-1);
+    return 0;
+}
+
 /* --selftest-den [prefix] (0.4.3, release-0.4.3.md items 16 and 18; in make check): THE CASTLE IN THREE STAGES, WITH A SOLID BACK.
  *   A  THE LEAF OVER THE CRAB (item 16, Bananna's tank): a castle BEHIND, the crab roosting in its den, a tall sword plant
  *      standing where the den is. The plant ranked UNDER the castle: no leaf is drawn in the den, the crab is there whole
@@ -9444,7 +9729,7 @@ static int selftest_den(const char *prefix) {
                       progression_save(&tank);
                       f = fopen(sav, "rb"); size_t rn = f ? fread(r, 1, sizeof r, f) : 0; if (f) fclose(f);
                       int lost = 0; for (int i = 2216; i < 2280; i++) lost += rn >= 2280 && r[i] != o[i];
-                      if (rn != SIM_SAVE_BYTES || lost || r[2280] != 2) DEN_FAIL("H: a %zu-byte save saved back %zu B, %d of bytes 2216..2279 changed, stage byte %d (want 2304, 0, 2)", LEN[w], rn, lost, rn > 2280 ? r[2280] : -1);
+                      if (rn != SIM_SAVE_BYTES || lost || r[2280] != 2) DEN_FAIL("H: a %zu-byte save saved back %zu B, %d of bytes 2216..2279 changed, stage byte %d (want " SIM_SAVE_BYTES_S ", 0, 2)", LEN[w], rn, lost, rn > 2280 ? r[2280] : -1);
                       tank_init(&tank, 9); progression_wake(&tank, 0);
                       if (tank.castle_stage != 2) DEN_FAIL("H: the %zu-byte tank loads back at stage %d (want 2)", LEN[w], tank.castle_stage);
                       f = fopen(sav, "wb"); fwrite(b, 1, 2200, f); fclose(f);
@@ -9493,7 +9778,7 @@ static int selftest_den(const char *prefix) {
         if (!progression_buy(&tank, 2) || tank.castle_stage != 1 || tank.sd_balance != 10) DEN_FAIL("F: bought again it is not the starter at 100 (stage %d, balance %d)", tank.castle_stage, tank.sd_balance);
         remove(sav);
         if (fails == f0) printf("den: F: 100 / 150 / 300, each refused a sand dollar short; SELL pays 20 / 50 / 110 and takes the whole castle; the lock, the shelf and the margin ride an upgrade; the row's UPGRADE and its own pop-up\n"
-                                "den: G: the stage in the save (2304 B, byte 2280) and back; a 2200-byte castle, no stage said, a damaged stage: the starter\nden: H: a paragon build's save (2216 B) and a creator build's (2280 B) load; bytes 2200..2279 saved back as they were, the stage past them\n");
+                                "den: G: the stage in the save (2320 B, byte 2280) and back; a 2200-byte castle, no stage said, a damaged stage: the starter\nden: H: a paragon build's save (2216 B) and a creator build's (2280 B) load; bytes 2200..2279 saved back as they were, the stage past them\n");
     }
     render_debug_den_open(false);
     #undef DEN_FAIL
@@ -13418,6 +13703,9 @@ static int bigum_shot(const char *prefix) {
     BM_ADV(2);
     setenv("POCKET_TANK_FAKE_UPDATE", "none", 1); update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1); MSHOT("up_to_date");
     setenv("POCKET_TANK_FAKE_UPDATE", "fail", 1); update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1); MSHOT("no_answer");
+    setenv("POCKET_TANK_FAKE_UPDATE", "later", 1); update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1); MSHOT("network_saved");   /* (0.4.4) */
+    setenv("POCKET_TANK_FAKE_UPDATE", "radioupdate", 1); update_begin_add(50, false); for (int i = 0; i < 4; i++) BM_ADV(1); MSHOT("chip_not_yet");   /* (0.4.4) */
+    update_show_wait(); MSHOT("one_moment");
     unsetenv("POCKET_TANK_FAKE_UPDATE");
     net_port_creds_forget(); net_port_creds_set("TheReefDownstairs-Guest-2.4-EXT", "wrongpass1");   /* three actions, and a long name */
     { static const char *const SEE[1] = { "TheReefDownstairs-Guest-2.4-EXT" }; net_sim_see(SEE, 1); }
@@ -13499,6 +13787,214 @@ static int selftest_bigum(void) {
     bigum_tap(BIGUM_MID); net_port_creds_forget();
     printf("selftest-bigum: PASS (%d rows a page, 21 keys, Hunter2! typed and kept, UPDATE held, the messages' buttons)\n", rows);
     return 0;
+}
+
+/* --selftest-home-wifi (0.4.4, docs/home-wifi-0.4.4.md): THE BIG SCREENS' WI-FI. The rules the firmware's radio build
+   decides by (common/home_net.h - net_port_esp.c, radio_hosted.c, link_port_hosted.c and main.c call these and only
+   these): the radio's one owner, claimed by LINK and by the station, each refused while the other holds it; the
+   station's off failing closed while its worker is busy, and the worker finishing it; the C6 cases (a new install, a
+   write on probation, the console's mark, a stage given up on, an older record, the factory firmware); the time's
+   answer; the boot's gate. Then update mode on a big screen: NOT YET for the update check and for a radio chip still to
+   be updated, three lines and BACK TO TANK, the third line where the pane has room; and the wait page. */
+#include "home_net.h"
+#include "wifi_nets.h"
+#include "clock_gate.h"
+static int selftest_home_wifi(void) {
+    #define HWF(...) do { printf("FAIL: selftest-home-wifi: " __VA_ARGS__); printf("\n"); return 1; } while (0)
+    /* THE OWNER: the link up -> the station refused; the station up -> LINK refused; each free again once given back */
+    { uint8_t o = HN_FREE;
+      if (!home_net_claim(&o, HN_LINK) || !home_net_claim(&o, HN_LINK)) HWF("LINK could not claim a free radio (or claim it twice)");
+      if (home_net_claim(&o, HN_STATION)) HWF("the station claimed the radio while the link had it");
+      home_net_release(&o, HN_STATION); if (o != HN_LINK) HWF("the station gave back the link's claim");
+      home_net_release(&o, HN_LINK); if (o != HN_FREE) HWF("the link's goodbye left the radio claimed");
+      if (!home_net_claim(&o, HN_STATION)) HWF("the station could not claim a free radio");
+      if (home_net_claim(&o, HN_LINK)) HWF("LINK claimed the radio while the station had it");
+      home_net_release(&o, HN_STATION); if (!home_net_claim(&o, HN_LINK)) HWF("LINK refused after the station let go");
+      /* (0.4.4, the integration review's 1) the C6's update: a third owner, and nothing of it while the station has the radio */
+      o = HN_FREE;
+      if (!home_net_claim(&o, HN_STATION) || home_net_claim(&o, HN_HANDOVER)) HWF("the C6's update claimed the radio from the station");
+      if (home_net_ho_may(o)) HWF("the C6's check or its go allowed while the station has the radio");
+      home_net_release(&o, HN_STATION);
+      if (!home_net_ho_may(o) || !home_net_claim(&o, HN_HANDOVER)) HWF("the C6's update refused a free radio");
+      if (home_net_claim(&o, HN_STATION)) HWF("the station started under the C6's write");
+      if (home_net_claim(&o, HN_LINK)) HWF("LINK started under the C6's write");
+      if (!home_net_ho_may(o)) HWF("the C6's update blocked by itself");
+      home_net_release(&o, HN_LINK); if (o != HN_HANDOVER) HWF("LINK let go of the C6's claim");
+      home_net_release(&o, HN_HANDOVER); if (o != HN_FREE || !home_net_claim(&o, HN_STATION)) HWF("after the write: not free");
+      o = HN_LINK; if (!home_net_ho_may(o)) HWF("the link up stops the C6's update (its own rules decide that)"); }
+    /* THE OFF, FAIL CLOSED: the worker busy past the wait keeps everything; the next op and the time check refuse; the
+       link stays refused; the worker back finishes it; then all is free */
+    { home_net_sta_t st = { .up = true, .wbusy = true }; uint8_t o = HN_STATION;
+      if (home_net_off_now(&st)) HWF("the off finished under a busy worker");
+      if (!st.owed || !st.up) HWF("a busy worker's off did not keep the station (owed %d, up %d)", st.owed, st.up);
+      if (home_net_may_start(&st)) HWF("a new op may start while an off is owed");
+      if (home_net_claim(&o, HN_LINK)) HWF("LINK claimed the radio while the station's off was owed");
+      if (!home_net_worker_done(&st)) HWF("the worker came back and did not finish the owed off");
+      home_net_finished(&st); home_net_release(&o, HN_STATION);
+      if (st.up || st.owed || !home_net_may_start(&st) || !home_net_claim(&o, HN_LINK)) HWF("after the owed off: not free");
+      home_net_sta_t q = { .up = true };
+      if (!home_net_off_now(&q) || q.owed) HWF("an idle worker's off did not finish at once");
+      home_net_sta_t w = { .wbusy = true };
+      if (home_net_may_start(&w)) HWF("a second op may start beside a busy worker"); }
+    /* THE C6 (from the flash, then its hosted version) */
+    { struct { const char *what; home_net_c6_t c; int flash; bool said; uint32_t major; int hosted; } K[] = {
+        { "a new install, the factory firmware",        { 0 }, HN_C6_MAY, false, 0, HN_C6_PENDING },
+        { "a new install, factory said 1.x",           { 0 }, HN_C6_MAY, true, 1, HN_C6_PENDING },
+        { "no record, our relay in it (NVS erased)",    { 0 }, HN_C6_MAY, true, 3, HN_C6_MAY },
+        { "an older record layout, our relay",         { 0 }, HN_C6_MAY, true, 3, HN_C6_MAY },
+        { "confirmed",                                  { .rec = 1, .ok = 1 }, HN_C6_MAY, true, 3, HN_C6_MAY },
+        { "written, not yet heard",                     { .rec = 1, .wrote = 1, .greet = 1 }, HN_C6_PENDING, true, 3, HN_C6_MAY },
+        { "seen on probation",                          { .rec = 1, .seen = 1 }, HN_C6_PENDING, true, 3, HN_C6_MAY },
+        { "a greeting owed",                            { .rec = 1, .greet = 1 }, HN_C6_PENDING, true, 3, HN_C6_MAY },
+        { "the escape chain",                           { .rec = 1, .esc = 1 }, HN_C6_PENDING, true, 3, HN_C6_MAY },
+        { "a check left open",                          { .rec = 1, .phase = 1 }, HN_C6_PENDING, true, 3, HN_C6_MAY },
+        { "the console's update mark",                  { .rec = 1, .ok = 1, .bench = 1 }, HN_C6_PENDING, true, 3, HN_C6_MAY },
+        { "given up on, our older relay in it",         { .rec = 1, .never = 1 }, HN_C6_MAY, true, 3, HN_C6_MAY },
+        { "given up on, the factory firmware",          { .rec = 1, .never = 1 }, HN_C6_MAY, false, 0, HN_C6_NEVER },
+        { "not yet checked, the factory firmware",      { .rec = 1 }, HN_C6_MAY, true, 1, HN_C6_PENDING } };
+      for (size_t i = 0; i < sizeof K / sizeof *K; i++) {
+          if (home_net_c6_flash(&K[i].c) != K[i].flash) HWF("the C6, %s: from the flash %d, want %d", K[i].what, home_net_c6_flash(&K[i].c), K[i].flash);
+          if (home_net_c6_hosted(&K[i].c, K[i].said, K[i].major) != K[i].hosted) HWF("the C6, %s: after the bring-up %d, want %d", K[i].what,
+                                                                                      home_net_c6_hosted(&K[i].c, K[i].said, K[i].major), K[i].hosted);
+      }
+      if (home_net_boot_may(false, HN_C6_MAY) || home_net_boot_may(true, HN_C6_PENDING) || home_net_boot_may(true, HN_C6_NEVER) || !home_net_boot_may(true, HN_C6_MAY))
+          HWF("the boot's time check gate"); }
+    /* THE TIME'S ANSWER */
+    { uint8_t r[48]; int64_t u = 0; const int64_t ceil = HOME_NET_CEILING("Nov 27 2026");
+      #define NTP_AT(unix_) do { memset(r, 0, sizeof r); r[0] = 0x24; r[1] = 2; const uint32_t ss = (uint32_t)((int64_t)(unix_) + 2208988800LL); \
+                                 r[40] = ss >> 24; r[41] = ss >> 16; r[42] = ss >> 8; r[43] = ss; } while (0)
+      if (ceil < 2429913600LL - 2 * 86400 || ceil > 2429913600LL + 2 * 86400) HWF("the ceiling for 2026 is %lld (want about 2047-01-01, 2429913600)", (long long)ceil);
+      NTP_AT(1795000000); if (!home_net_ntp_reply(r, 48, ceil, &u) || u != 1795000000) HWF("a good answer was not taken (%lld)", (long long)u);
+      if (home_net_ntp_reply(r, 47, ceil, &u)) HWF("a short answer was taken");
+      r[1] = 0; if (home_net_ntp_reply(r, 48, ceil, &u)) HWF("a refusal (stratum 0) was taken");
+      NTP_AT(1795000000); r[0] = 0xE4; if (home_net_ntp_reply(r, 48, ceil, &u)) HWF("an unsynchronised server (LI 3) was taken");
+      NTP_AT(1795000000); r[0] = 0x23; if (home_net_ntp_reply(r, 48, ceil, &u)) HWF("a client's packet (mode 3) was taken");
+      NTP_AT(1600000000); if (home_net_ntp_reply(r, 48, ceil, &u)) HWF("a time from 2020 was taken");
+      NTP_AT(ceil + 10); if (home_net_ntp_reply(r, 48, ceil, &u)) HWF("a time past the ceiling was taken");
+      NTP_AT(1795000000); r[0] = 0x64; if (!home_net_ntp_reply(r, 48, ceil, &u)) HWF("a leap-second warning (LI 1) refused a good time");
+      #undef NTP_AT
+    }
+    /* A CLOCK THAT CANNOT BE RIGHT (the Tab5 seeded 17 years ahead): the first sync onto real time never gives up on it.
+       Real now: 2026-11-27; the build's year 2026. Ahead and behind by years, a day, a minute: only years are doubtful,
+       and a doubtful clock's three failed mornings still ask (clock_gate.h's own gate) */
+    { const int64_t now = 1795737600LL, Y = 365LL * 86400;   /* 2026-11-27 00:00 UTC */
+      struct { const char *what; int64_t off; bool doubtful; } C[] = {
+          { "17 years ahead", 17 * Y, true }, { "3 years ahead", 3 * Y, true }, { "a day ahead", 86400, false }, { "a minute ahead", 60, false },
+          { "a minute behind", -60, false }, { "a day behind", -86400, false }, { "17 years behind", -17 * Y, true }, { "2 years behind", -2 * Y, true } };
+      for (size_t i = 0; i < sizeof C / sizeof *C; i++) {
+          const bool d = home_net_clock_doubtful(now + C[i].off, 2026);
+          if (d != C[i].doubtful) HWF("a clock %s: doubtful %d, want %d", C[i].what, d, C[i].doubtful);
+          const clock_gate_in_t g = { .rtc = true, .real = false, .set = true, .ok_before = false, .lag = CLOCK_LAG_UNKNOWN,
+                                      .gave = home_net_gave(NET_FIRST_TRIES, d), .missed = 0 };
+          const clock_gate_t v = clock_gate(&g);
+          if (v != (C[i].doubtful ? CLOCK_ASK : CLOCK_SKIP_GAVE_UP))
+              HWF("a clock %s after %d failed first syncs: the gate says %d, want %s", C[i].what, NET_FIRST_TRIES, (int)v, C[i].doubtful ? "ASK" : "GAVE UP (the pocket boards' rule)");
+          const clock_gate_in_t g0 = { .rtc = true, .real = false, .set = true, .lag = CLOCK_LAG_UNKNOWN, .gave = home_net_gave(0, d) };
+          if (clock_gate(&g0) != CLOCK_ASK) HWF("a clock %s, never synced: the gate does not ask", C[i].what);
+      }
+      if (HOME_NET_YEAR("Nov 27 2026") != 2026) HWF("the build's year from __DATE__"); }
+    /* update mode: CHECK FOR UPDATES with a saved network in range -> joined -> NOT YET */
+    extern void net_sim_see(const char *const *names, int n);
+    int x, y;
+    net_sim_see(NULL, -1); net_port_creds_forget(); net_port_creds_set("Fishbowl", "abcdefgh"); setenv("POCKET_TANK_FAKE_UPDATE", "later", 1);
+    update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1);
+    unsetenv("POCKET_TANK_FAKE_UPDATE");
+    if (update_page() != UPD_PG_MESSAGE || strcmp(update_message_title(), "NETWORK SAVED")) HWF("no NETWORK SAVED (page %d, %s)", update_page(), update_message_title());
+    if (strcmp(update_message_line1(), "THIS TANK CAN SAVE A NETWORK")) HWF("NETWORK SAVED's first line: %s", update_message_line1());
+    if (!net_port_nets()->n || strcmp(net_port_nets()->net[0].ssid, "Fishbowl")) HWF("the network is not kept");
+    update_big_where(BIGUM_MID, &x, &y);
+    if (strcmp(update_hit_name(update_hit((float)x, (float)y)), "BACK TO TANK")) HWF("NETWORK SAVED's button is not BACK TO TANK");
+    update_big_where(BIGUM_A_L, &x, &y);
+    if (strcmp(update_hit_name(update_hit((float)x, (float)y)), "none")) HWF("NETWORK SAVED offers %s (TRY AGAIN would only say it again)", update_hit_name(update_hit((float)x, (float)y)));
+    /* the third and fourth lines: drawn between the second and the buttons - held against NO RADIO, the same pane with two */
+    static uint16_t fa[TANK_W * TANK_H], fb2[TANK_W * TANK_H];
+    render_update(fa, TANK_W, 0.3f);
+    update_big_where(BIGUM_MID, &x, &y);
+    const int my = y - 180 - 28;                               /* WM_MY: the middle button's row B is WM_MY + 180, 56 tall */
+    setenv("POCKET_TANK_FAKE_UPDATE", "radio", 1); update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1); unsetenv("POCKET_TANK_FAKE_UPDATE");
+    if (strcmp(update_message_title(), "NO RADIO")) HWF("no NO RADIO to hold it against (%s)", update_message_title());
+    render_update(fb2, TANK_W, 0.3f);
+    int d3 = 0, d4 = 0, d_low = 0;
+    for (int yy = 0; yy < TANK_H; yy++) for (int xx = 0; xx < TANK_W; xx++) if (fa[yy * TANK_W + xx] != fb2[yy * TANK_W + xx]) {
+        if (yy >= my - 68 && yy < my - 47) d3++;
+        else if (yy >= my - 34 && yy < my - 13) d4++;
+        else if (yy >= my - 13) d_low++;
+    }
+    if (d3 < 200) HWF("the third line is not drawn (%d px differ in its row)", d3);
+    if (d4 < 100) HWF("the fourth line is not drawn (%d px differ in its row)", d4);
+    if (d_low) HWF("NETWORK SAVED differs from NO RADIO in %d px below its fourth line (the buttons' rows)", d_low);
+    update_big_where(BIGUM_MID, &x, &y); update_touch((float)x, (float)y, true); update_touch((float)x, (float)y, false);
+    if (update_outcome() != UPD_BACK) HWF("BACK TO TANK did not leave");
+    /* the radio chip still to be updated: its own NOT YET, the scan refused (ADD A NETWORK) */
+    setenv("POCKET_TANK_FAKE_UPDATE", "radioupdate", 1); update_begin_add(50, false); for (int i = 0; i < 4; i++) BM_ADV(1); unsetenv("POCKET_TANK_FAKE_UPDATE");
+    if (update_page() != UPD_PG_MESSAGE || strcmp(update_message_title(), "NOT YET") || strcmp(update_message_line1(), "THE RADIO CHIP NEEDS ITS UPDATE."))
+        HWF("a radio chip still to be updated: page %d, %s / %s", update_page(), update_message_title(), update_message_line1());
+    update_big_where(BIGUM_MID, &x, &y);
+    if (strcmp(update_hit_name(update_hit((float)x, (float)y)), "BACK TO TANK")) HWF("the chip's NOT YET has no BACK TO TANK");
+    /* the wait page while update mode lets go of the Wi-Fi */
+    update_show_wait();
+    if (update_page() != UPD_PG_BUSY || strcmp(update_message_title(), "ONE MOMENT")) HWF("the wait page (page %d, %s)", update_page(), update_message_title());
+    net_port_creds_forget();
+    /* (0.4.4, Strato 11-28) THE EARLY GIVE-UP: the boot's look as do_connect_n runs it (home_net_try_more), each try's answer
+       played: N = not found, R = refused / silent (seen), J = joined. quick = the first look's tries (2: the learned channel,
+       then one sweep), attempts 3, boot_sweep: the long look's sweeps for a network not seen */
+    { struct { const char *what, *answers; int quick; bool sweep; int tries; } L[] = {
+          { "nobody there, the early give-up",          "NNNNNNNNN", 2, true,  2 },
+          { "nobody there, the long look (doubtful)",   "NNNNNNNNN", 0, true,  9 },   /* (to the deadline: here the answers run out) */
+          { "seen in the first look, then refused",     "RRRRRR",    2, true,  3 },   /* (its tries as before) */
+          { "seen at once, then lost",                  "RNNNNNNNN", 2, true,  9 },   /* (seen: the look in full, swept for to the deadline) */
+          { "not seen, then seen at the second try",    "NRRRRR",    2, true,  3 },
+          { "found at the second try",                  "NJ",        2, true,  2 },
+          { "the pocket boards' plain look (no sweep)", "NNNNN",     0, false, 3 } };
+      for (size_t i = 0; i < sizeof L / sizeof L[0]; i++) {
+          bool seen = false, nf = false; int t = 0;
+          for (int a = 0; L[i].answers[a] && home_net_try_more(a, 3, seen, nf, L[i].quick, L[i].sweep); a++) {
+              t++; const char c = L[i].answers[a];
+              if (c == 'J') break;
+              nf = c == 'N'; if (c != 'N') seen = true;
+          }
+          if (t != L[i].tries) HWF("the look, %s: %d tries, want %d", L[i].what, t, L[i].tries);
+      }
+      /* several saved: nobody (else) in range after a scan stops at once on the early look, scans again on the long one */
+      if (!home_net_scan_stop(false, true, 20000, 1500, 4000)) HWF("several saved, early: a second scan with nobody in range");
+      if (home_net_scan_stop(false, false, 20000, 1500, 4000)) HWF("several saved, the long look: stopped with 20 s left");
+      if (!home_net_scan_stop(false, false, 5000, 1500, 4000)) HWF("several saved, the long look: a scan begun with 5 s left");
+      /* the long look: a set clock that cannot be right only (the Tab5's 2044); unset (the 10.1 after a power cut) or right: early */
+      const int y = 2026;
+      if (!home_net_long_look(true, home_net_year_start(2044), y)) HWF("a clock at 2044 did not get the long look");
+      if (home_net_long_look(true, home_net_year_start(2026) + 86400 * 300, y)) HWF("a right clock got the long look");
+      if (home_net_long_look(false, 0, y)) HWF("an unset clock got the long look (it resumes at the save)");
+      /* the page's lines: while it looks, on the network, and every ending */
+      char ln[48];
+      home_net_look_line(ln, sizeof ln, 1, "Stratos iPhone", false); if (strcmp(ln, "LOOKING FOR STRATOS IPHONE")) HWF("looking: %s", ln);
+      home_net_look_line(ln, sizeof ln, 1, "Stratos iPhone", true);  if (strcmp(ln, "CHECKING THE TIME")) HWF("joined: %s", ln);
+      home_net_look_line(ln, sizeof ln, 2, "Home", false);           if (strcmp(ln, "CHECKING THE TIME")) HWF("several saved: %s", ln);
+      home_net_look_line(ln, sizeof ln, 1, "caf\xc3\xa9_net", false);   if (strcmp(ln, "CHECKING THE TIME")) HWF("a name the font cannot draw: %s", ln);
+      home_net_look_line(ln, sizeof ln, 1, "A VERY LONG NETWORK NAME HERE", false); if (strcmp(ln, "CHECKING THE TIME")) HWF("a name too long: %s", ln);
+      struct { bool got, radio, joined, seen; const char *line; } E[] = {
+          { true, false, true, true, NULL }, { false, false, false, false, "NO NETWORK FOUND" }, { false, false, false, true, "COULD NOT JOIN THE NETWORK" },
+          { false, false, true, true, "NO TIME FROM THE INTERNET" }, { false, true, false, false, "THE RADIO DID NOT ANSWER" } };
+      for (size_t i = 0; i < sizeof E / sizeof E[0]; i++) {
+          const char *w = home_net_end_line(home_net_end(E[i].got, E[i].radio, E[i].joined, E[i].seen));
+          if ((w == NULL) != (E[i].line == NULL) || (w && strcmp(w, E[i].line))) HWF("ending %d: %s, want %s", (int)i, w ? w : "(none)", E[i].line ? E[i].line : "(none)");
+      }
+      /* drawn: the line changes and nothing else on the page (one layout for the whole wait) */
+      static uint16_t pa[TANK_W * TANK_H], pb[TANK_W * TANK_H];
+      render_clock_sync_line(pa, TANK_W, 0.5, "LOOKING FOR STRATOS IPHONE");
+      render_clock_sync_line(pb, TANK_W, 0.5, "NO NETWORK FOUND");
+      const int line_y = TANK_H / 2 - 24 + 40 + 48;            /* render_loading's line row */
+      int dl = 0, dout = 0;
+      for (int yy = 0; yy < TANK_H; yy++) for (int xx = 0; xx < TANK_W; xx++) if (pa[yy * TANK_W + xx] != pb[yy * TANK_W + xx]) { if (yy >= line_y && yy < line_y + 14) dl++; else dout++; }
+      if (dl < 100 || dout) HWF("the page's line: %d px in its row, %d elsewhere", dl, dout);
+      const char *shots = getenv("PT_HW_SHOTS");
+      if (shots) {
+          static const char *const SL[] = { "LOOKING FOR STRATOS IPHONE", "CHECKING THE TIME", "NO NETWORK FOUND", "COULD NOT JOIN THE NETWORK", "NO TIME FROM THE INTERNET", "THE RADIO DID NOT ANSWER" };
+          static const char *const SN[] = { "1_looking", "2_checking", "3_no_network_found", "4_could_not_join", "5_no_time", "6_radio" };
+          for (int i = 0; i < 6; i++) { char path[512]; render_clock_sync_line(pa, TANK_W, 0.5, SL[i]); snprintf(path, sizeof path, "%s/clock_%s.ppm", shots, SN[i]); write_ppm(path, pa); }
+      } }
+    printf("selftest-home-wifi: PASS (the owner both ways, the off failing closed, 14 C6 cases, the time's answer, the boot's gate, a clock years off never given up on, NETWORK SAVED and the chip's NOT YET, the wait page, the early give-up in 7 looks + several saved, the clock page's lines and endings)\n");
+    return 0;
+    #undef HWF
 }
 #endif
 /* --jelly3-shot <prefix> (0.4.3, UP TO THREE JELLY TANKS, one a theme - ART FOR APPROVAL): THE LIBRARY's jelly row with none,
@@ -14175,6 +14671,10 @@ static int evo_page_shot(const char *prefix) {
     return 0;
 }
 
+#include "sps_shots.inc"   /* --selftest-notice-flow (was --sps-notice-flow), --sps-notices, --sps-perch (0.4.4 audit r1, SPS) */
+#include "decline_test.inc"   /* DECLINED (0.4.4): --decline-page, --selftest-decline */
+#include "pe_test.inc"   /* --selftest-pe: the tree farmed, a waiting fish's value, the tree across a save; the re-offer and the wait across boots measured (0.4.4 audit r1, PE) */
+#include "pe2_test.inc"   /* --selftest-pe2: the decline wait's carry at its edges, every paragon three's code, the re-offer's exclusion (0.4.4 audit r2, PE: E and R; F and M measure with PE2_MEASURE=1) */
 #include "stretch_test.inc"
 #include "evo_kept_test.inc"
 #include "sparkle_test.inc"   /* --selftest-sparkle: THE HOUR BEFORE's stars stay in the water through a turn (0.4.3) */
@@ -14443,6 +14943,7 @@ static void veg_ragged(tank_t *t, int b, float g) {
 /* --pumpkin-light <prefix> (0.3.9.3, Bananna on the pendant: "item placement can block light from pumpkin"):
  * at night the lantern BEHIND at the left, the volcano and a coral right of it at each depth -
  * <prefix>_pkl_<v><c>.ppm (v / c: B behind, F in front); prints the floor's light right of the lantern */
+#include "pk_compare_shot.inc"   /* --pk-compare-shot <prefix> (0.4.4): a lone pumpkin in fixed scenes, for 0.4.3 vs now */
 static int pumpkin_light(const char *prefix) {
     tank_init(&tank, 2024);
     tank_new_population(&tank);
@@ -15659,6 +16160,305 @@ static int selftest_seahorse_post(const char *prefix) {
     return fails ? 1 : 0;
 }
 
+/* --tree-lights <prefix> (0.4.4): the tree alone in the open, every light held at full brightness, by day and with the
+ * light off (<prefix>_lights_{day,night}.ppm) - the ornaments' shapes, cell by cell */
+static int tree_lights_shot(const char *prefix) {
+    render_debug_tree_level(1.0f);
+    tank_init(&tank, 2024); tank_new_population(&tank); tank.n_fish = 0;
+    for (int i = 0; i < MAX_FOOD; i++) tank.food[i].alive = false;
+    memset(tank.algae, 0, sizeof tank.algae);
+    tank.sd_unlocks |= SD_ITEM_TREE; tank_tree_place(&tank);
+    for (int b = 0; b < tank_veg_beds(&tank); b++) tank_veg_set(&tank, b, 0.02f);
+    tank_decor_set(&tank, 12, TANK_FX0 + TANK_FW * 0.34f + 126, DECOR_Z_BACK);
+    static uint16_t fb[TANK_W * TANK_H];
+    render_set_scene_cache(scene_buf); render_set_vignette_cache(vig_buf); render_set_card_cache(card_buf); render_set_modal_cache(give_buf, gift_buf);
+    render_set_dirty_mask(dirty_buf);
+    char path[512];
+    for (int night = 0; night < 2; night++) {
+        tank.night = night;
+        for (int k = 0; k < 20; k++) { tank.clock = 1.0f; render_tank(&tank, fb, TANK_W); }   /* (the clock held: no glint) */
+        snprintf(path, sizeof path, "%s_lights_%s.ppm", prefix, night ? "night" : "day"); write_ppm(path, fb);
+    }
+    render_debug_tree_level(-1);
+    return 0;
+}
+/* --tree <prefix> (0.4.4): the festive tree (item 12). Writes <prefix>_castle_{day,night}.ppm (beside the stage 1 castle, both
+ * BEHIND), <prefix>_{back,front}_{day,night}.ppm (on a grass bed, BEHIND and IN FRONT of it), <prefix>_twinkle_{day,night}_NN.ppm
+ * (40 frames 0.25 s apart) and prints the sizes, the per-frame redraw and the host timing */
+static int tree_shot(const char *prefix) {
+    tank_init(&tank, 2024);
+    tank_new_population(&tank);
+    static const int PRESET[3] = { 0, 3, 1 };
+    for (int i = 0; i < 3; i++) tank_make_fish(&tank, i, PRESET[i], 0.6f, 0.6f, STAGE_ADULT);
+    tank.n_fish = 3;
+    for (int i = 0; i < 3; i++) { tank.fish[i].eaten = 60; progression_set_age(&tank, i, STAGE_ADULT_AGE + 1); tank.fish[i].hunger = 2; tank.fish[i].stress = 1; tank.fish[i].energy = 8; }
+    tank.sd_unlocks |= SD_ITEM_CASTLE | SD_ITEM_TREE;
+    tank.castle_stage = 1;
+    tank_castle_place(&tank); tank_tree_place(&tank);
+    veg_ragged(&tank, 0, 0.66f); veg_ragged(&tank, 1, 0.54f); veg_ragged(&tank, 2, 0.74f);
+    for (int i = 0; i < 20 * 60; i++) tank_tick(&tank, 1.0f / 60.0f, advisor_rules);
+    memset(tank.algae, 0, sizeof tank.algae);
+    for (int i = 0; i < MAX_FOOD; i++) tank.food[i].alive = false;
+    static uint16_t fb[TANK_W * TANK_H];
+    render_set_scene_cache(scene_buf); render_set_vignette_cache(vig_buf); render_set_card_cache(card_buf); render_set_modal_cache(give_buf, gift_buf);
+    render_set_dirty_mask(dirty_buf);
+    char path[512];
+    /* the fish kept up and out of the way: the pictures are of the tree */
+    #define TREE_PARK() do { for (int i = 0; i < 3; i++) { tank.fish[i].x = TANK_FX0 + (0.18f + 0.32f * i) * TANK_FW; tank.fish[i].y = TANK_BOT - TANK_FW * (0.62f + 0.07f * (i & 1)); \
+        tank_glass_clamp(&tank.fish[i].x, &tank.fish[i].y, 30); tank.fish[i].heading = i == 1 ? 3.10f : 0.05f; tank_fish_face(&tank.fish[i]); } } while (0)
+    #define TREE_FRAMES(n) do { for (int k_ = 0; k_ < (n); k_++) { TREE_PARK(); tank.clock += 1.0f / 60.0f; render_tank(&tank, fb, TANK_W); } } while (0)
+    /* beside the stage 1 castle, both BEHIND, the castle on the left */
+    const float ccx = TANK_FX0 + TANK_FW * 0.34f, tcx = ccx + 68 + 36 + 22;
+    tank_decor_set(&tank, 2, ccx, DECOR_Z_BACK); tank_decor_set(&tank, 12, tcx, DECOR_Z_BACK);
+    for (int b = 0; b < 3; b++) tank_veg_set(&tank, b, 0.02f);          /* the grass cut down: the two side by side, nothing over them */
+    tank.night = false; TREE_FRAMES(30);
+    {   /* the heights over the sand, from the pieces' masks */
+        int ctop = TANK_H, ttop = TANK_H, tbot = -1, tl = TANK_W, tr = -1;
+        for (int y = 0; y < TANK_H; y++) for (int x = 0; x < TANK_W; x++) {
+            if (render_decor_covers(2, x, y) && y < ctop) ctop = y;
+            if (render_decor_covers(12, x, y)) { if (y < ttop) ttop = y; if (y > tbot) tbot = y; if (x < tl) tl = x; if (x > tr) tr = x; }
+        }
+        const int back_line = TANK_BOT - 16;
+        int all, frame; all = render_tree_px(&frame, NULL);
+        printf("tree: %d x %d px as placed (star to pot foot, %d px drawn), x %d..%d; top at y %d = %d px over the back line (y %d)\n", tr - tl + 1, tbot - ttop + 1, all, tl, tr, ttop, back_line - ttop, back_line);
+        printf("tree: the stage 1 castle's top at y %d = %d px over the back line: the tree is %d px taller\n", ctop, back_line - ctop, ctop - ttop);
+        printf("tree: %d px redrawn a frame at most (the lights, their glow rings, the star; + the glint's 13)\n", frame);
+    }
+    snprintf(path, sizeof path, "%s_castle_day.ppm", prefix); write_ppm(path, fb);
+    tank.night = true; TREE_FRAMES(30);
+    snprintf(path, sizeof path, "%s_castle_night.ppm", prefix); write_ppm(path, fb);
+    {   /* the cost: the same frames without the tree, then with it BEHIND and IN FRONT, by day and by night (host us, tick + frame) */
+        double us[2][3]; int pxn[2][3] = { { 0 } };
+        for (int night = 0; night < 2; night++)
+            for (int with = 0; with < 3; with++) {
+                tank_t keep = tank;
+                tank.night = night; tank.light_override = true; tank.light_on = !night;   /* (tank_tick keeps night from the light) */
+                if (!with) tank.sd_unlocks &= ~SD_ITEM_TREE;
+                else tank_decor_set(&tank, 12, tcx, with == 1 ? DECOR_Z_BACK : DECOR_Z_FRONT);
+                render_tank(&tank, fb, TANK_W); render_tank(&tank, fb, TANK_W);
+                double t0 = now_us();
+                for (int k = 0; k < 600; k++) { tank_tick(&tank, 1.0f / 60.0f, advisor_rules); render_tank(&tank, fb, TANK_W); }
+                us[night][with] = (now_us() - t0) / 600;
+                if (with) render_tree_px(NULL, &pxn[night][with]);
+                tank = keep;
+            }
+        printf("tree: tick+frame us (host)  day %.0f -> BEHIND %.0f / IN FRONT %.0f   night %.0f -> BEHIND %.0f / IN FRONT %.0f\n",
+               us[0][0], us[0][1], us[0][2], us[1][0], us[1][1], us[1][2]);
+        printf("tree: px the lights redrew in the last frame  day BEHIND %d / IN FRONT %d   night BEHIND %d / IN FRONT %d\n", pxn[0][1], pxn[0][2], pxn[1][1], pxn[1][2]);
+    }
+    {   /* both lit pieces, the light off: the pumpkin alone, then the pumpkin and the tree (one night light: the pumpkin's); and a bake */
+        double us2[2], bake[2];
+        for (int with = 0; with < 2; with++) {
+            tank_t keep = tank;
+            tank.night = true; tank.light_override = true; tank.light_on = false;
+            tank.sd_unlocks |= SD_ITEM_PUMPKIN; tank_pumpkin_place(&tank); tank_decor_set(&tank, 8, tcx - 110, DECOR_Z_BACK);
+            if (!with) tank.sd_unlocks &= ~SD_ITEM_TREE; else tank_decor_set(&tank, 12, tcx, DECOR_Z_BACK);
+            render_tank(&tank, fb, TANK_W); render_tank(&tank, fb, TANK_W);
+            double t0 = now_us();
+            for (int k = 0; k < 600; k++) { tank_tick(&tank, 1.0f / 60.0f, advisor_rules); render_tank(&tank, fb, TANK_W); }
+            us2[with] = (now_us() - t0) / 600;
+            double b0 = 0;                                        /* a bake: the scene rebuilt (a piece moved a pixel), five times */
+            for (int k = 0; k < 5; k++) { tank_decor_set(&tank, 8, tcx - 110 + (k & 1), DECOR_Z_BACK); double t1 = now_us(); render_tank(&tank, fb, TANK_W); b0 += now_us() - t1; render_tank(&tank, fb, TANK_W); }
+            bake[with] = b0 / 5;
+            tank = keep;
+        }
+        printf("tree: the light off, the pumpkin in the water - tick+frame us (host) %.0f without the tree, %.0f with it (both lit: the pumpkin's and the tree's); a bake (the frame that rebuilds the scene) %.0f -> %.0f us\n", us2[0], us2[1], bake[0], bake[1]);
+    }
+    veg_ragged(&tank, 0, 0.66f); veg_ragged(&tank, 1, 0.54f); veg_ragged(&tank, 2, 0.74f);
+    /* on a grass bed, BEHIND it and IN FRONT of it (the castle moved off to the left) */
+    tank_decor_set(&tank, 2, TANK_FX0 + 30, DECOR_Z_BACK);
+    tank.sd_unlocks &= ~SD_ITEM_CASTLE;
+    {
+        float x0, x1; tank_veg_bed(&tank, 1, &x0, &x1, NULL, NULL);
+        const float bx = (x0 + x1) * 0.5f;
+        for (int z = 0; z < 2; z++) {
+            tank_decor_set(&tank, 12, bx, z ? DECOR_Z_FRONT : DECOR_Z_BACK);
+            for (int night = 0; night < 2; night++) {
+                tank.night = night; TREE_FRAMES(30);
+                snprintf(path, sizeof path, "%s_%s_%s.ppm", prefix, z ? "front" : "back", night ? "night" : "day"); write_ppm(path, fb);
+            }
+        }
+        /* the twinkle: 40 frames a quarter second apart, by day and by night, in the open (the grass cut down) where the castle stood */
+        tank_decor_set(&tank, 12, tcx, DECOR_Z_BACK);
+        for (int b = 0; b < 3; b++) tank_veg_set(&tank, b, 0.02f);
+        for (int night = 0; night < 2; night++) {
+            tank.night = night;
+            for (int k = 0; k < 40; k++) {
+                for (int s = 0; s < 15; s++) { TREE_PARK(); tank.clock += 1.0f / 60.0f; render_tank(&tank, fb, TANK_W); }
+                snprintf(path, sizeof path, "%s_twinkle_%s_%02d.ppm", prefix, night ? "night" : "day", k); write_ppm(path, fb);
+            }
+        }
+        printf("tree: on bed 1 at x %.0f (the bed %.0f..%.0f); the window %d x %d\n", bx, x0, x1, TANK_W, TANK_H);
+    }
+    #undef TREE_PARK
+    #undef TREE_FRAMES
+    return 0;
+}
+/* --night-quality <prefix> (0.4.4, THE NIGHT LIGHTS at each GRAPHICS level): the pumpkin and the festive tree both lit among the grass,
+   the light off, the grass loop baked between frames as the boards bake it: <prefix>_<low|medium|high>.ppm */
+static void *nq_alloc64(size_t n) { void *p = NULL; return posix_memalign(&p, 64, n) ? NULL : p; }
+static int night_quality_shot(const char *prefix) {
+    static uint16_t fb[TANK_W * TANK_H];
+    char path[512];
+    static const int LV[3] = { RENDER_GFX_LOW, RENDER_GFX_MEDIUM, RENDER_GFX_HIGH }; static const char *LN[3] = { "low", "medium", "high" };
+    for (int q = 0; q < 3; q++) {
+        tank_init(&tank, 2024); tank_new_population(&tank);
+        for (int i = 0; i < MAX_FOOD; i++) tank.food[i].alive = false; memset(tank.algae, 0, sizeof tank.algae);
+        tank.sd_unlocks |= SD_ITEM_PUMPKIN | SD_ITEM_TREE; tank_pumpkin_place(&tank); tank_tree_place(&tank);
+        float x0, x1; tank_veg_bed(&tank, 2, &x0, &x1, NULL, NULL);
+        tank_decor_set(&tank, 8, TANK_FX0 + TANK_FW * 0.15f, DECOR_Z_BACK); tank_decor_set(&tank, 12, (x0 + x1) * 0.5f, DECOR_Z_BACK);
+        veg_ragged(&tank, 0, 0.6f); veg_ragged(&tank, 1, 0.5f); veg_ragged(&tank, 2, 0.6f);
+        tank.night = true; tank.light_override = true; tank.light_on = false;
+        render_set_scene_cache(scene_buf); render_set_vignette_cache(vig_buf); render_set_card_cache(card_buf); render_set_modal_cache(give_buf, gift_buf); render_set_dirty_mask(dirty_buf);
+        render_set_gfx_level(LV[q]); render_grass_loop_on(false); render_set_grass_loop(nq_alloc64, free, 3u << 20); render_grass_loop_lock(0); render_set_grass_loop_task(true); render_grass_loop_on(true);
+        for (int f = 0; f < 400; f++) {
+            tank_tick(&tank, 0.04f, advisor_rules); tank.clock = 1.0f;
+            for (int i = 0; i < tank.n_fish; i++) { tank.fish[i].x = TANK_FX0 + 30 + 40 * i; tank.fish[i].y = 40; }
+            render_tank(&tank, fb, TANK_W); render_grass_loop_bake_more(&tank, 4);
+        }
+        render_tank(&tank, fb, TANK_W);
+        snprintf(path, sizeof path, "%s_%s.ppm", prefix, LN[q]); write_ppm(path, fb);
+        render_grass_loop_on(false); render_set_grass_loop_task(false); render_set_gfx_level(RENDER_GFX_HIGH);
+    }
+    return 0;
+}
+/* --night-checks <prefix> (0.4.4, THE NIGHT LIGHTS): what the lantern's light kept, with both lit pieces - the light off:
+   <prefix>_castle<1..3>: the castle IN FRONT at each stage over the pumpkin BEHIND (its shadow, the den), a coral IN FRONT before the tree
+   (backlit), the sand's casts; _front: both IN FRONT; _ends: at the two ends of the floor; _overlap: side by side; _pumpkin_shelved; _both_shelved */
+static int night_checks_shot(const char *prefix) {
+    static uint16_t fb[TANK_W * TANK_H];
+    char path[512];
+    static const char *NM[8] = { "castle1", "castle2", "castle3", "front", "ends", "overlap", "pumpkin_shelved", "both_shelved" };
+    render_set_scene_cache(scene_buf); render_set_vignette_cache(vig_buf); render_set_card_cache(card_buf); render_set_modal_cache(give_buf, gift_buf); render_set_dirty_mask(dirty_buf);
+    for (int c = 0; c < 8; c++) {
+        tank_init(&tank, 2024); tank_new_population(&tank);
+        for (int i = 0; i < MAX_FOOD; i++) tank.food[i].alive = false; memset(tank.algae, 0, sizeof tank.algae);
+        tank.sd_unlocks |= SD_ITEM_PUMPKIN | SD_ITEM_TREE; tank_pumpkin_place(&tank); tank_tree_place(&tank);
+        veg_ragged(&tank, 0, 0.45f); veg_ragged(&tank, 1, 0.4f); veg_ragged(&tank, 2, 0.45f);
+        const float PX = TANK_FX0 + TANK_FW * 0.32f, TX = TANK_FX0 + TANK_FW * 0.70f;
+        tank_decor_set(&tank, 8, PX, DECOR_Z_BACK); tank_decor_set(&tank, 12, TX, DECOR_Z_BACK);
+        if (c < 3) {
+            tank.sd_unlocks |= SD_ITEM_CASTLE | SD_ITEM_CORAL; tank.castle_stage = (uint8_t)(c + 1); tank_castle_place(&tank); tank_coral_place(&tank); tank.coral_growth = CORAL_FULL;
+            tank_decor_set(&tank, 2, PX - 40, DECOR_Z_FRONT); tank_decor_raise(&tank, 2);
+            tank_decor_set(&tank, 3, TX - 30, DECOR_Z_FRONT); tank_decor_raise(&tank, 3);
+        }
+        if (c == 3) { tank_decor_set(&tank, 8, PX, DECOR_Z_FRONT); tank_decor_set(&tank, 12, TX, DECOR_Z_FRONT); }
+        if (c == 4) { tank_decor_set(&tank, 8, TANK_FX0, DECOR_Z_BACK); tank_decor_set(&tank, 12, TANK_FX1, DECOR_Z_BACK); }
+        if (c == 5) tank_decor_set(&tank, 12, PX + 90, DECOR_Z_BACK);
+        if (c >= 6) tank.sd_shelved |= SD_ITEM_PUMPKIN;
+        if (c == 7) tank.sd_shelved |= SD_ITEM_TREE;
+        tank.night = true; tank.light_override = true; tank.light_on = false;
+        for (int f = 0; f < 6; f++) {
+            for (int i = 0; i < tank.n_fish; i++) { tank.fish[i].x = TANK_FX0 + 30 + 40 * i; tank.fish[i].y = 40; }
+            tank.clock = 1.0f; render_tank(&tank, fb, TANK_W);
+        }
+        snprintf(path, sizeof path, "%s_%s.ppm", prefix, NM[c]); write_ppm(path, fb);
+    }
+    return 0;
+}
+/* --night-movers <prefix> (0.4.4, THE MOVERS' TOUCH): each lit piece BEHIND in the middle of the floor, the light off, and round it a fish,
+   the shrimp, the seahorse, the snail, the crab, the urchin and the octopus (settled, matched to the sand) - lit, and with no light at
+   all: <prefix>_<pumpkin|tree>_<lit|none>.ppm */
+static int night_movers_shot(const char *prefix) {
+    static uint16_t fb[TANK_W * TANK_H];
+    char path[512];
+    render_set_scene_cache(scene_buf); render_set_vignette_cache(vig_buf); render_set_card_cache(card_buf); render_set_modal_cache(give_buf, gift_buf);
+    render_set_dirty_mask(dirty_buf);
+    for (int L = 0; L < 2; L++) {
+        const int item = L ? 12 : 8; const float X = TANK_FX0 + TANK_FW * 0.5f;
+        tank_init(&tank, 31); tank_new_population(&tank);
+        for (int i = 0; i < MAX_FOOD; i++) tank.food[i].alive = false; memset(tank.algae, 0, sizeof tank.algae);
+        tank.sd_unlocks |= (L ? SD_ITEM_TREE : SD_ITEM_PUMPKIN) | SD_ITEM_SHRIMP | SD_ITEM_SEAHORSE | SD_ITEM_SNAIL | SD_ITEM_CRAB | SD_ITEM_URCHIN | SD_ITEM_OCTOPUS;
+        if (L) tank_tree_place(&tank); else tank_pumpkin_place(&tank);
+        tank_decor_set(&tank, item, X, DECOR_Z_BACK);
+        tank_shrimp_place(&tank, 4); tank_seahorse_place(&tank); tank_snail_place(&tank); tank.cr_variant = 3; tank_crab_place(&tank); tank_urchin_place(&tank);
+        tank.oc_growth = 65535; tank_octopus_place(&tank);
+        for (int b = 0; b < tank_veg_beds(&tank); b++) tank_veg_set(&tank, b, 0.05f);
+        tank.night = true; tank.light_override = true; tank.light_on = false;
+        octopus_think(1); octopus_goto(X + 62);
+        for (int i = 0; i < 1500; i++) tank_tick(&tank, 1.0f / 30.0f, advisor_rules);   /* (it walks there, settles and matches the sand) */
+        octopus_think(0);
+        for (int off = 0; off < 2; off++) {
+            render_debug_lights_off(off);
+            for (int f = 0; f < 10; f++) {
+                tank.fish[0].x = X - 62; tank.fish[0].y = TANK_BOT - 92; tank.fish[0].heading = 0.05f;
+                for (int i = 1; i < tank.n_fish; i++) { tank.fish[i].x = TANK_FX0 + 30; tank.fish[i].y = 40; }
+                for (int i = 0; i < tank.n_fish; i++) tank_fish_face(&tank.fish[i]);
+                for (int i = 0; i < tank.shrimp_n; i++) { tank.shrimp[i].x = X + 30 + 9 * i; tank.shrimp[i].y = TANK_BOT - 120 + 5 * (i & 1); }
+                tank.sh_x = X - 34; tank.sh_y = TANK_BOT - 130;
+                tank.snail_x = X - 96; tank.cr_x = X + 112; tank.urchin_x = X - 140;
+                tank.clock = 1.0f; render_tank(&tank, fb, TANK_W);
+            }
+            snprintf(path, sizeof path, "%s_%s_%s.ppm", prefix, L ? "tree" : "pumpkin", off ? "none" : "lit"); write_ppm(path, fb);
+        }
+        render_debug_lights_off(false);
+        printf("night-movers: %s - the octopus at x %.0f, camouflage %.2f\n", L ? "tree" : "pumpkin", octopus_x(), octopus_camo());
+        tank_octopus_release(&tank);
+    }
+    return 0;
+}
+/* --night-light <prefix> (0.4.4, THE NIGHT LIGHTS - every lit piece's light, baked, and the movers' flat touch): the light off, the pumpkin
+   BEHIND left, the festive tree BEHIND right, a fish and a critter by each (the urchin by the pumpkin, the crab by the tree), the grass
+   grown - pumpkin only, tree only, both, both close together: <prefix>_<case>.ppm; then the cost of neither / pumpkin / tree / both, lit
+   and with no light at all (render_debug_lights_off: the pieces alone), over 1800 ticks and frames (host us; the lit frond span pixels
+   and the movers touched a frame); then 60 frames with a fish swimming past both (<prefix>_clip_NN.ppm) */
+static int night_light_shot(const char *prefix) {
+    static uint16_t fb[TANK_W * TANK_H];
+    char path[512];
+    const float PX = TANK_FX0 + TANK_FW * 0.28f, TX = TANK_FX0 + TANK_FW * 0.68f;
+    #define NL_SETUP() do { tank_init(&tank, 2024); tank_new_population(&tank); \
+        for (int i = 0; i < MAX_FOOD; i++) tank.food[i].alive = false; memset(tank.algae, 0, sizeof tank.algae); \
+        tank.sd_unlocks |= SD_ITEM_PUMPKIN | SD_ITEM_TREE | SD_ITEM_URCHIN | SD_ITEM_CRAB; tank_pumpkin_place(&tank); tank_tree_place(&tank); \
+        tank_urchin_place(&tank); tank.cr_variant = 3; tank_crab_place(&tank); \
+        tank_decor_set(&tank, 8, PX, DECOR_Z_BACK); tank_decor_set(&tank, 12, TX, DECOR_Z_BACK); \
+        veg_ragged(&tank, 0, 0.36f); veg_ragged(&tank, 1, 0.30f); veg_ragged(&tank, 2, 0.40f); \
+        tank.night = true; tank.light_override = true; tank.light_on = false; \
+        for (int i = 0; i < 40; i++) tank_tick(&tank, 1.0f / 30.0f, advisor_rules); } while (0)
+    static const char *CN[4] = { "pumpkin", "tree", "both", "close" };
+    static const uint32_t CB[4] = { SD_ITEM_PUMPKIN, SD_ITEM_TREE, SD_ITEM_PUMPKIN | SD_ITEM_TREE, SD_ITEM_PUMPKIN | SD_ITEM_TREE };
+    render_set_scene_cache(scene_buf); render_set_vignette_cache(vig_buf); render_set_card_cache(card_buf); render_set_modal_cache(give_buf, gift_buf);
+    render_set_dirty_mask(dirty_buf);
+    for (int cs = 0; cs < 4; cs++) {
+        NL_SETUP();
+        const float tx_ = cs == 3 ? PX + 96 : TX;                 /* (close: the two lights overlapping - the screen, no blow-out) */
+        if (cs == 3) tank_decor_set(&tank, 12, tx_, DECOR_Z_BACK);
+        tank.sd_unlocks &= ~(uint32_t)((SD_ITEM_PUMPKIN | SD_ITEM_TREE) & ~CB[cs]);
+        for (int f = 0; f < 12; f++) {
+            tank.fish[0].x = PX + 26; tank.fish[0].y = TANK_BOT - 70; tank.fish[0].heading = 3.10f;
+            tank.fish[1].x = tx_ + 34; tank.fish[1].y = TANK_BOT - 64; tank.fish[1].heading = 3.10f;
+            for (int i = 2; i < tank.n_fish; i++) { tank.fish[i].x = TANK_FX0 + TANK_FW * 0.5f; tank.fish[i].y = 50; }
+            for (int i = 0; i < tank.n_fish; i++) tank_fish_face(&tank.fish[i]);
+            tank.urchin_x = PX - 50; tank.cr_x = tx_ + 50; tank.clock = 1.0f;
+            render_tank(&tank, fb, TANK_W);
+        }
+        snprintf(path, sizeof path, "%s_%s.ppm", prefix, CN[cs]); write_ppm(path, fb);
+    }
+    printf("night-light: case      lights   us/frame   span px   movers touched   (host, 1800 ticks + frames, the tank light off)\n");
+    for (int cs = -1; cs < 3; cs++) for (int off = 0; off < 2; off++) {
+        NL_SETUP();
+        tank.sd_unlocks &= ~(uint32_t)(cs < 0 ? (SD_ITEM_PUMPKIN | SD_ITEM_TREE) : ((SD_ITEM_PUMPKIN | SD_ITEM_TREE) & ~CB[cs]));
+        render_debug_lights_off(off);
+        render_tank(&tank, fb, TANK_W); render_tank(&tank, fb, TANK_W);
+        long sp = 0, mv = 0; double t0 = now_us();
+        for (int k = 0; k < 1800; k++) {
+            tank_tick(&tank, 1.0f / 30.0f, advisor_rules); render_tank(&tank, fb, TANK_W);
+            int a, b; render_night_light_counts(&a, &b); sp += a; mv += b;
+        }
+        printf("night-light: %-8s  %s  %8.1f  %8ld  %6.2f\n", cs < 0 ? "neither" : CN[cs], off ? "none " : "lit  ", (now_us() - t0) / 1800, sp / 1800, mv / 1800.0);
+    }
+    render_debug_lights_off(false);
+    NL_SETUP();
+    for (int k = 0; k < 60; k++) {
+        tank.fish[0].x = TANK_FX0 + 20 + (TANK_FW - 40) * k / 59.0f; tank.fish[0].y = TANK_BOT - 68; tank.fish[0].heading = 0.05f;
+        for (int i = 1; i < tank.n_fish; i++) { tank.fish[i].x = TANK_FX0 + 30 + 40 * i; tank.fish[i].y = 50; }
+        for (int i = 0; i < tank.n_fish; i++) tank_fish_face(&tank.fish[i]);
+        tank.urchin_x = PX - 50; tank.cr_x = TX + 50;
+        for (int s2 = 0; s2 < 4; s2++) { tank.clock += 1.0f / 60.0f; render_tank(&tank, fb, TANK_W); }
+        snprintf(path, sizeof path, "%s_clip_%02d.ppm", prefix, k); write_ppm(path, fb);
+    }
+    #undef NL_SETUP
+    return 0;
+}
 static int pumpkin_shot(const char *prefix) {
     static const struct { int preset; stage_t stage; float x, y, h; } CAST[] = {
         { 0, STAGE_ELDER, 318, 292, 3.14159f }, { 3, STAGE_ADULT, 150, 236, 0.08f }, { 1, STAGE_ADULT, 260, 130, 3.10f } };
@@ -16833,13 +17633,13 @@ static int selftest_grasscache(void) {
 enum { SP_FISH, SP_SHRIMP, SP_SNAIL_BACK, SP_SNAIL_FRONT, SP_URCHIN_BACK, SP_URCHIN_FRONT, SP_FRONDS_EVEN, SP_FRONDS_ODD, SP_FRONDS_FRONTBED, SP_PIECE, SP_N };   /* FRONTBED: the sword plant placed IN FRONT, every frond */
 enum { SC_WALK_BACK, SC_WALK_FRONT, SC_REST_BACK, SC_DIG, SC_SHELTER, SC_ROOST, SC_HIDE, SC_CLIMB, SC_FIND, SC_N };   /* the crab's states */
 enum { SU_CRAB, SU_URCHIN, SU_SNAIL, SU_N };                                                                        /* the subjects; the urchin and the snail: state & 1 = its front lane, state 2..3 = at the piece's middle (a cave mouth, the arch, a face) */
-enum { SPC_NONE, SPC_CASTLE_BACK, SPC_CASTLE_FRONT, SPC_VOLCANO_BACK, SPC_VOLCANO_FRONT, SPC_CORAL_BACK, SPC_CORAL_FRONT, SPC_CLUSTER_BACK, SPC_CLUSTER_FRONT, SPC_PUMPKIN_BACK, SPC_PUMPKIN_FRONT, SPC_N };
+enum { SPC_NONE, SPC_CASTLE_BACK, SPC_CASTLE_FRONT, SPC_VOLCANO_BACK, SPC_VOLCANO_FRONT, SPC_CORAL_BACK, SPC_CORAL_FRONT, SPC_CLUSTER_BACK, SPC_CLUSTER_FRONT, SPC_PUMPKIN_BACK, SPC_PUMPKIN_FRONT, SPC_TREE_BACK, SPC_TREE_FRONT, SPC_N };
 static const char *const SP_NAME[SP_N] = { "fish", "shrimp", "snail back", "snail front", "urchin back", "urchin front", "even fronds", "odd fronds", "a front bed's fronds", "the piece" };
 static const char *const SC_NAME[SC_N] = { "walk back lane", "walk front lane", "rest back lane", "dig", "walking into its shelter, at the opening", "roost", "backed in", "climb", "holding a find" };
 static const char *const SU_NAME[SU_N] = { "the crab", "the urchin", "the snail" };
 static const char *const SL_NAME[4] = { "back lane", "front lane", "back lane at the middle", "front lane at the middle" };   /* the urchin's and the snail's states */
-static const char *const SPC_NAME[SPC_N] = { "no piece", "castle BEHIND", "castle IN FRONT", "volcano BEHIND", "volcano IN FRONT", "coral BEHIND", "coral IN FRONT", "cluster BEHIND", "cluster IN FRONT", "pumpkin BEHIND", "pumpkin IN FRONT" };
-static int  spc_item(int pc) { return pc == SPC_NONE ? -1 : (pc <= SPC_CASTLE_FRONT) ? 2 : (pc <= SPC_VOLCANO_FRONT) ? 9 : (pc <= SPC_CORAL_FRONT) ? 3 : (pc <= SPC_CLUSTER_FRONT) ? 4 : 8; }
+static const char *const SPC_NAME[SPC_N] = { "no piece", "castle BEHIND", "castle IN FRONT", "volcano BEHIND", "volcano IN FRONT", "coral BEHIND", "coral IN FRONT", "cluster BEHIND", "cluster IN FRONT", "pumpkin BEHIND", "pumpkin IN FRONT", "tree BEHIND", "tree IN FRONT" };
+static int  spc_item(int pc) { return pc == SPC_NONE ? -1 : (pc <= SPC_CASTLE_FRONT) ? 2 : (pc <= SPC_VOLCANO_FRONT) ? 9 : (pc <= SPC_CORAL_FRONT) ? 3 : (pc <= SPC_CLUSTER_FRONT) ? 4 : (pc <= SPC_PUMPKIN_FRONT) ? 8 : 12; }
 static bool spc_front(int pc) { return pc != SPC_NONE && (pc & 1) == 0; }
 static bool spc_shelter(int pc) { return pc >= SPC_CASTLE_BACK && pc <= SPC_VOLCANO_FRONT; }
 static int  su_states(int su) { return su == SU_CRAB ? SC_N : 4; }   /* the urchin, the snail: either lane, at the flank and at the middle (2026-10-24, the 1.8: the front volcano's lava over the urchin passing its cave - the flank alone never met the lava) */
@@ -16971,6 +17771,9 @@ static void stack_passer(int sp, float px, float py) {
     }
 }
 static int plant_under_stack(int *cells_out);   /* (with --selftest-plant-under, below) */
+static uint8_t st_pmask[TANK_W * TANK_H];   /* (selftest_stack: the piece-alone frame's silhouette) */
+#include "night_movers_test.inc"   /* --selftest-night-movers (0.4.4, the review): every animal beside a night light takes it */
+#include "sh_trap_test.inc"      /* --selftest-sh-trap, --selftest-sh-pellet-turn (0.4.4, #help 11-29): the seahorse stuck between two pieces; the pellet turn */
 static int selftest_stack(const char *prefix) {
     const size_t FB = (size_t)TANK_W * TANK_H;
     uint16_t *Fn = calloc(FB, 2), *Fn2 = calloc(FB, 2), *Fc = calloc(FB * SC_N, 2), *Fc2 = calloc(FB * SC_N, 2), *Fp = calloc(FB * SC_N * SP_N, 2), *Fb = calloc(FB * SC_N * SP_N, 2);
@@ -16986,7 +17789,7 @@ static int selftest_stack(const char *prefix) {
     for (int pc = 0; pc < SPC_N; pc++) for (int night = 0; night < 2; night++) {
         const int item = spc_item(pc);
         const bool piece_front = spc_front(pc);
-        const uint32_t pbit = item == 2 ? SD_ITEM_CASTLE : item == 9 ? SD_ITEM_VOLCANO : item == 3 ? SD_ITEM_CORAL : item == 4 ? SD_ITEM_CLUSTER : item == 8 ? SD_ITEM_PUMPKIN : 0;
+        const uint32_t pbit = item == 2 ? SD_ITEM_CASTLE : item == 9 ? SD_ITEM_VOLCANO : item == 3 ? SD_ITEM_CORAL : item == 4 ? SD_ITEM_CLUSTER : item == 8 ? SD_ITEM_PUMPKIN : item == 12 ? SD_ITEM_TREE : 0;
         tank_init(&st_base, 77); tank_new_population(&st_base);
         for (int i = 0; i < st_base.n_fish; i++) { st_base.fish[i].x = TANK_FX1 - 30; st_base.fish[i].y = 40; st_base.fish[i].hunger = 0; }
         for (int i = 0; i < MAX_FOOD; i++) st_base.food[i].alive = false;
@@ -16997,7 +17800,7 @@ static int selftest_stack(const char *prefix) {
         for (int i = 0; i < VEG_FRONDS_MAX; i++) st_base.veg_h[3][i] = 0;
         if (item >= 0) {
             st_base.sd_unlocks |= pbit;
-            if (item == 2) tank_castle_place(&st_base); else if (item == 9) tank_volcano_place(&st_base); else if (item == 3) tank_coral_place(&st_base); else if (item == 4) tank_cluster_place(&st_base); else tank_pumpkin_place(&st_base);
+            if (item == 2) tank_castle_place(&st_base); else if (item == 9) tank_volcano_place(&st_base); else if (item == 3) tank_coral_place(&st_base); else if (item == 4) tank_cluster_place(&st_base); else if (item == 12) tank_tree_place(&st_base); else tank_pumpkin_place(&st_base);
             tank_decor_set(&st_base, item, X, piece_front ? DECOR_Z_FRONT : DECOR_Z_BACK); tank_decor_raise(&st_base, item);
             tank_decor_raise(&st_base, 0);                                                        /* the plant on top of the stack: its fronds draw over a piece BEHIND (a piece ranked above the bed masks them) */
         }
@@ -17031,6 +17834,7 @@ static int selftest_stack(const char *prefix) {
             }
             if (item >= 0) {                                                                          /* the piece's cells: with the piece, no plant */
                 memcpy(&tank, &st_base, sizeof tank); tank.sd_unlocks &= ~SD_ITEM_PLANT; render_tank(&tank, Fnp, TANK_W); render_tank(&tank, Fnp, TANK_W);
+                if (item == 12 && !getenv("PT_STACK_SHADOW_OLD")) for (int i = 0; i < TANK_W * TANK_H; i++) st_pmask[i] = render_piece_covers(item, i % TANK_W, i / TANK_W);   /* the piece's own silhouette (0.4.4) */
                 for (int sc = 0; sc < NS; sc++) {
                     float qx, qy; memcpy(&tank, &st_base, sizeof tank); stack_subject(su, sc, CX(sc), item, item >= 0, piece_front, &qx, &qy); tank.sd_unlocks &= ~SD_ITEM_PLANT;
                     render_tank(&tank, Fcp + sc * FB, TANK_W); render_tank(&tank, Fcp + sc * FB, TANK_W);
@@ -17053,6 +17857,9 @@ static int selftest_stack(const char *prefix) {
                     subj_px += Fc2[sc * FB + i] != Fn2[i];                   /* the subject itself must be in its frame (with no piece to hide it): a missing actor is a failure, never "cannot meet" */
                     if (!(subj[i] != none[i] && pass[i] != none[i])) continue;
                     if ((sp == SP_FRONDS_EVEN || sp == SP_FRONDS_ODD || sp == SP_FRONDS_FRONTBED) && y >= TANK_BOT - 18) continue;   /* the bed's root shading on the sand is the scene's, under everything: only the blades count */
+                    if (sp == SP_PIECE && item == 12 && !getenv("PT_STACK_SHADOW_OLD") && !st_pmask[i]) continue;   /* (0.4.4) THE TREE's contact shadow on the sand: only the tree
+                                                                       counts - its boughs overhang open sand its shadow darkens (PT_STACK_SHADOW_OLD=1: counted, as for
+                                                                       the others). The tree's only: every other piece's cells as they were (the review of tree-044) */
                     overlap++;
                     #define RGBD(a, b) (abs((int)(((a) >> 11) & 31) - (int)(((b) >> 11) & 31)) * 2 + abs((int)(((a) >> 5) & 63) - (int)(((b) >> 5) & 63)) + abs((int)((a) & 31) - (int)((b) & 31)) * 2)
                     const uint16_t bb = FB_SWAP16(both[i]), cc = FB_SWAP16(subj[i]), pp = FB_SWAP16(pass[i]);
@@ -17065,6 +17872,7 @@ static int selftest_stack(const char *prefix) {
                 else if (overlap < 24 || subj_shows + passer_shows < 12) skipped++;   /* too few shared px, or too few decisive ones (blended edges decide nothing) */
                 else {                                                       /* the one in front shows clearly more than the other */
                     cells++;
+                    if (getenv("PT_STACK_LIST")) printf("cell: %s | %s %s | %s | %s\n", SPC_NAME[pc], SU_NAME[su], su == SU_CRAB ? SC_NAME[sc] : SL_NAME[sc], SP_NAME[sp], night ? "off" : "on");
                     if (want == 1 && !(subj_shows >= 2 * passer_shows && subj_shows >= overlap / 3)) ok = false;
                     /* in front of a piece IN FRONT the piece shows on NONE of it: its per-frame overlay (the lava, the pumpkin's face) is one patch of the
                        subject, never the majority, and the 2:1 rule let 66 lava px of 319 over the urchin at the cave mouth pass (0.3.9.1, Strato on the 1.8).
@@ -17132,6 +17940,16 @@ static int selftest_stack(const char *prefix) {
     {   int bo_cells = 0; const int bo_fails = plant_under_stack(&bo_cells);   /* THE BED ORDER (0.4.1): the leaves and the seagrass, either order, a fish at either depth over them */
         failed += bo_fails; cells += bo_cells; }
     if (failed) { printf("FAIL: stack: %d of %d cells break the contract (docs/render-stack.md)\n", failed, cells); return 1; }
+    /* THE CELLS PINNED (0.4.4, the review of tree-044): a cell whose pair stops meeting - a piece's mask broken, a passer that no longer
+       reaches - is skipped, not failed; the count is pinned per world so that shows. A change MEANT to move it moves this */
+#if defined(TANK_P4)
+    const int want_cells = 1626;
+#elif defined(TANK_WATCH) || defined(TANK_SQUARE)
+    const int want_cells = 1568;
+#else
+    const int want_cells = 1570;
+#endif
+    if (!prefix && cells != want_cells && !getenv("PT_STACK_SHADOW_OLD")) { printf("FAIL: stack: %d cells met, want %d (a pair that no longer meets is skipped: which?)\n", cells, want_cells); return 1; }
     printf("selftest-stack: %d cells of the render stack hold (the crab in %d states, the urchin and the snail in either lane, at a flank and the middle x %d pieces at either depth or none x %d passers x the light on and off; the bed order: the sword plant behind / in front of the seagrass; %d cells where the pair cannot meet skipped)\n", cells, SC_N, (SPC_N - 1) / 2, SP_N, skipped);
     return 0;
 }
@@ -17950,6 +18768,8 @@ static int snapshot(const char *prefix, int seconds) {
       render_tank(&tank, fb, TANK_W); render_notice(&tank, fb, TANK_W, NOTICE_LIGHTS_OUT, -1, 0, 0.6f);
       snprintf(path, sizeof path, "%s_notice_lights.ppm", prefix); write_ppm(path, fb);
       tank.light_manual_off = mo; tank.light_auto = la; tank.night = ni; }
+    render_tank(&tank, fb, TANK_W); render_notice(&tank, fb, TANK_W, NOTICE_OLD_PARTNER, -1, 0, 0.6f);   /* (0.4.4) linked to an older tank */
+    snprintf(path, sizeof path, "%s_notice_old_partner.ppm", prefix); write_ppm(path, fb);
     /* the battery (2026-09-24): the pill with a card in each state (clock
        0.65 = the charging sweep mid-fill), then the page on battery, charging,
        full - its numbers from a staged history */
@@ -19565,7 +20385,7 @@ static int selftest_shop(void) {
            walls; BEHIND the fish and the grass pass in front of it; the spot and
            the depth survive a save */
         {
-            if (SD_ITEM_COUNT != 12 || SD_ITEMS[2].bit != SD_ITEM_CASTLE || SD_ITEMS[2].price != SD_PRICE_CASTLE) { printf("FAIL: the castle is not the third item\n"); return 1; }
+            if (SD_ITEM_COUNT != 13 || SD_ITEMS[2].bit != SD_ITEM_CASTLE || SD_ITEMS[2].price != SD_PRICE_CASTLE) { printf("FAIL: the castle is not the third item\n"); return 1; }
             if (!tank_decor_placeable(2) || tank_decor_z_count(2) != 2 || tank_decor_z_at(2, 0) != DECOR_Z_BACK || tank_decor_z_at(2, 1) != DECOR_Z_FRONT
                 || tank_decor_z_index(2, DECOR_Z_FRONT) != 1 || tank_decor_z_index(2, DECOR_Z_BACK) != 0) { printf("FAIL: the castle's depths\n"); return 1; }
             tank.sd_balance = SD_PRICE_CASTLE - 1;
@@ -20355,10 +21175,17 @@ static int selftest_shop(void) {
           /* the tower's shoulder and open water 55 px from the light either way; the arch and the gate wall ~70-80 px from it;
              the sand under the tower (dark) and the sand in the gate's pool (lit) */
           int gain[6] = { 0, 0, 0, 0, 0, 0 };
+          for (int i = 0; i < tank.n_fish; i++) { tank.fish[i].x = TANK_FX0 + 24; tank.fish[i].y = 40; }   /* (the fish and the bubble column away from the samples: */
+          if (!getenv("PT_SHOP_CS_BUBBLE_OLD")) tank_set_bubble_x(&tank, TANK_FX1 - 12);   /* the water's, not a bubble's - on the watch the column rose through it;
+                                                                                         0.4.4: bubbles are not lit) */
           for (int k = 0; k < 2; k++) {
               render_set_pumpkin_hidden(k == 1);
               render_tank(&tank, fb, TANK_W); render_tank(&tank, fb, TANK_W);
               for (int j = 0; j < 6; j++) { int r = fb[P[j][1] * TANK_W + P[j][0]] >> 11; gain[j] += k ? -r : r; }
+              if (getenv("PT_SHOP_CS_PPM") && !k) {                 /* (the staged scene, the samples marked magenta: PT_SHOP_CS_PPM=<path>) */
+                  static uint16_t m_[TANK_W * TANK_H]; memcpy(m_, fb, sizeof m_);
+                  for (int j = 0; j < 6; j++) for (int d = -3; d <= 3; d++) { if (d) { m_[P[j][1] * TANK_W + P[j][0] + d] = FB_SWAP16(0xF81F); m_[(P[j][1] + d) * TANK_W + P[j][0]] = FB_SWAP16(0xF81F); } }
+                  write_ppm(getenv("PT_SHOP_CS_PPM"), m_); }
           }
           render_set_pumpkin_hidden(false); tank.night = false;
           int tw = gain[0], ww = gain[1], aw = gain[2], gw = gain[3], sw = gain[4], pw = gain[5];
@@ -21796,14 +22623,17 @@ static bool vo_read(int fd, void *buf, size_t n) { char *p = buf; while (n) { ss
 #if defined(__APPLE__) && defined(__aarch64__)
 /* (0.4.3 snail-octo-043: retaken for round, watch and square - a floor critter in its front lane stands on the front pieces' line now; with
    tank.c's old line these frames are the old tables' byte for byte. The rect's staging has none in its front lane: unchanged) */
+/* (0.4.4 THE NIGHT LIGHTS, variant B - docs/night-lights.md: retaken in all four worlds, after the review of tree-044 put the lone
+   lantern back to 0.4.3's but for the animals' touch and the frond spans. The scenarios with the lantern lit - night, switch,
+   trim-night, background - moved; day, trim and night-nolamp (the lantern hidden) are the old tables' byte for byte) */
 #if defined(TANK_SQUARE)                            /* MEDIUM's --gfx-hash on main (8efc9c4), the Mac's: the frames' end, between frames (0.4.3: taken again with the castle's den and lights, as GFX_GOLD) */
-static const uint32_t VO_GOLD_MED[2][GFX_HASH_N] = { { 0xb19c2254, 0x7c0f4e90, 0x799055d3, 0xcbe70ab1, 0xb6f5dce0, 0xbebad39e, 0x5899089c }, { 0xb19c2254, 0x7c0f4e90, 0x799055d3, 0xcbe70ab1, 0xf80f7fee, 0xde9fad25, 0x63f79dcf } };
+static const uint32_t VO_GOLD_MED[2][GFX_HASH_N] = { { 0xb19c2254, 0x4c9c3afc, 0x799055d3, 0x5e9c831b, 0xb6f5dce0, 0xd2a96f56, 0xfbbfa564 }, { 0xb19c2254, 0x4c9c3afc, 0x799055d3, 0x5e9c831b, 0xf80f7fee, 0x74cd2e4d, 0x3de42892 } };
 #elif defined(TANK_WATCH)
-static const uint32_t VO_GOLD_MED[2][GFX_HASH_N] = { { 0x15491f29, 0xf0820162, 0xb77822fc, 0xfb68e14d, 0xe9a88c3f, 0xf2bccd52, 0x66c97899 }, { 0x15491f29, 0xf0820162, 0xb77822fc, 0xfb68e14d, 0xde97a153, 0xda5a19c2, 0xbc185785 } };
+static const uint32_t VO_GOLD_MED[2][GFX_HASH_N] = { { 0x15491f29, 0xc498280c, 0xb77822fc, 0xfe35ecaf, 0xe9a88c3f, 0xbe08c5f3, 0x895de2c6 }, { 0x15491f29, 0xc498280c, 0xb77822fc, 0xfe35ecaf, 0xde97a153, 0xa38a1e95, 0xb46974bf } };
 #elif defined(TANK_ROUND)
-static const uint32_t VO_GOLD_MED[2][GFX_HASH_N] = { { 0x8a191591, 0x436dbeb6, 0x86bf2c56, 0xbb61e82d, 0x6ed26827, 0x37968515, 0x055a1183 }, { 0x8a191591, 0x436dbeb6, 0x86bf2c56, 0xbb61e82d, 0x66cea73b, 0x8808f3e8, 0x09c3de46 } };
+static const uint32_t VO_GOLD_MED[2][GFX_HASH_N] = { { 0x8a191591, 0x19e5d559, 0x86bf2c56, 0x65d0a439, 0x6ed26827, 0xe9f26cfe, 0xa972ba54 }, { 0x8a191591, 0x19e5d559, 0x86bf2c56, 0x65d0a439, 0x66cea73b, 0xd6276aa2, 0xb3e5355a } };
 #else
-static const uint32_t VO_GOLD_MED[2][GFX_HASH_N] = { { 0xc40a2356, 0xf18072a5, 0xe75fcb11, 0xf8d0f686, 0x4ecf615c, 0x97aef48e, 0x7152857c }, { 0xc40a2356, 0xf18072a5, 0xe75fcb11, 0xf8d0f686, 0xc8fae604, 0xc0d817c5, 0x29b115ca } };
+static const uint32_t VO_GOLD_MED[2][GFX_HASH_N] = { { 0xc40a2356, 0x15f53a56, 0xe75fcb11, 0xaf124129, 0x4ecf615c, 0xeceaa37e, 0x51ffc3af }, { 0xc40a2356, 0x15f53a56, 0xe75fcb11, 0xaf124129, 0xc8fae604, 0x519b0654, 0x98476dc6 } };
 #endif
 #endif
 static int selftest_vignette_off(void) {
@@ -21909,30 +22739,33 @@ static int gfx_hash(int argc, char **argv, int a0) { uint32_t out[GFX_HASH_N]; g
  * the same hashes, any platform. (The loop's own content after a MEDIUM day and night: --selftest-gfx-night, every moment) */
 /* (0.4.3 snail-octo-043: retaken for round, watch and square - a floor critter in its front lane stands on the front pieces' line now; with
    tank.c's old line these frames are the old tables' byte for byte. The rect's staging has none in its front lane: unchanged) */
+/* (0.4.4 THE NIGHT LIGHTS, variant B - docs/night-lights.md: retaken in all four worlds, after the review of tree-044 put the lone
+   lantern back to 0.4.3's but for the animals' touch and the frond spans. The scenarios with the lantern lit - night, switch,
+   trim-night, background - moved; day, trim and night-nolamp (the lantern hidden) are the old tables' byte for byte) */
 #if defined(TANK_SQUARE)
 static const uint32_t GFX_GOLD[4][GFX_HASH_N] = {   /* HIGH frames' end, HIGH between frames, LOW frames' end, LOW between frames */
-    { 0x294d649f, 0x5ade5fba, 0xfbcfcdaa, 0x72f62e98, 0xc7bd322d, 0x6c4f4fd7, 0xf8bec834 },
-    { 0x294d649f, 0x5ade5fba, 0xfbcfcdaa, 0x72f62e98, 0x8fc8626a, 0xa9f40fed, 0x6ebd429b },
-    { 0xa13638ea, 0x8979bf62, 0xf6e71870, 0xcce74ba8, 0x8d58b3f7, 0x8a378a87, 0x5f0a6501 },
-    { 0xa13638ea, 0x59179ee3, 0xb5129df9, 0x9e020975, 0x9ad9f6d0, 0xd69ae578, 0x85b27e22 } };
+    { 0x294d649f, 0x15cc3e4e, 0xfbcfcdaa, 0x3c36028e, 0xc7bd322d, 0x8a955cd0, 0x550b460c },
+    { 0x294d649f, 0x15cc3e4e, 0xfbcfcdaa, 0x3c36028e, 0x8fc8626a, 0x2eae8f02, 0xb24c0c08 },
+    { 0xa13638ea, 0x99c3aeae, 0xf6e71870, 0xa15d320e, 0x8d58b3f7, 0x36fe1027, 0x2ce13588 },
+    { 0xa13638ea, 0xb86c2b0b, 0xb5129df9, 0xf336bedb, 0x9ad9f6d0, 0x370aec1c, 0x70e8bc7b } };
 #elif defined(TANK_WATCH)
 static const uint32_t GFX_GOLD[4][GFX_HASH_N] = {
-    { 0xb433b951, 0x33abf1db, 0xd7d84455, 0x03e83e2f, 0x189f0305, 0x47d9543f, 0xe615e67c },
-    { 0xb433b951, 0x33abf1db, 0xd7d84455, 0x03e83e2f, 0x530da134, 0x264adfdf, 0xc202d59c },
-    { 0x03ae8a75, 0x73ed7e2b, 0x63bd0343, 0x905ac789, 0xc80fc18e, 0x06f1518c, 0x7322adb5 },
-    { 0x03ae8a75, 0xd72590ae, 0xa66b437e, 0x4926119c, 0x18899089, 0x96d57b0f, 0xc050ce1a } };
+    { 0xb433b951, 0x9549c72e, 0xd7d84455, 0xf4644f18, 0x189f0305, 0x24b17442, 0xa8018421 },
+    { 0xb433b951, 0x9549c72e, 0xd7d84455, 0xf4644f18, 0x530da134, 0xb86a1e62, 0x23ca9681 },
+    { 0x03ae8a75, 0xd04828d1, 0x63bd0343, 0x6dd7c7d2, 0xc80fc18e, 0xaf941250, 0xcd584c62 },
+    { 0x03ae8a75, 0x7c3fcf44, 0xa66b437e, 0xb0da5caf, 0x18899089, 0xf488d3f3, 0xdda8230d } };
 #elif defined(TANK_ROUND)
 static const uint32_t GFX_GOLD[4][GFX_HASH_N] = {
-    { 0x68587961, 0x5b6e173a, 0x720d3538, 0x40c19a3c, 0x968046d1, 0x3c6fc61b, 0xf17a244d },
-    { 0x68587961, 0x5b6e173a, 0x720d3538, 0x40c19a3c, 0x5af5b76d, 0x146b5759, 0x6c0fec0e },
-    { 0x57f7fe6a, 0xae037fb9, 0xa320057e, 0x4bd5849a, 0xa9660fe4, 0xe3696fa0, 0x8f3f8fda },
-    { 0x57f7fe6a, 0xe25815dc, 0x878b017f, 0xa88bb977, 0xca8f5beb, 0xc91ccbf3, 0x57f5b659 } };
+    { 0x68587961, 0x143ddebb, 0x720d3538, 0x0f18445b, 0x968046d1, 0x4221c388, 0xd000bc49 },
+    { 0x68587961, 0x143ddebb, 0x720d3538, 0x0f18445b, 0x5af5b76d, 0xf03cf7d9, 0x629698cd },
+    { 0x57f7fe6a, 0xfc05264f, 0xa320057e, 0xbc1eb639, 0xa9660fe4, 0x610e94f8, 0x693b2167 },
+    { 0x57f7fe6a, 0x05c9aa62, 0x878b017f, 0xb8573d88, 0xca8f5beb, 0x228a5677, 0xb633dc44 } };
 #else
 static const uint32_t GFX_GOLD[4][GFX_HASH_N] = {
-    { 0x6fab8b7d, 0xf39a4dc7, 0xc6293cb0, 0x4967be98, 0x99ff8189, 0xde39a0fd, 0x152f8765 },
-    { 0x6fab8b7d, 0xf39a4dc7, 0xc6293cb0, 0x4967be98, 0x52eafa6b, 0x05acc770, 0x3c045414 },
-    { 0xd7343ac8, 0x3ae03299, 0x24869ee1, 0x8f6c4203, 0x1b1942e9, 0x49459e6c, 0x2e5fba48 },
-    { 0xd7343ac8, 0x9530530c, 0x04916de4, 0xab1c7f66, 0x107818de, 0x75c4c0af, 0xcf70eb87 } };
+    { 0x6fab8b7d, 0x6833ed74, 0xc6293cb0, 0xea846709, 0x99ff8189, 0x93130596, 0xed38c6c5 },
+    { 0x6fab8b7d, 0x6833ed74, 0xc6293cb0, 0xea846709, 0x52eafa6b, 0xe26c35f3, 0x66670b08 },
+    { 0xd7343ac8, 0x1044ba89, 0x24869ee1, 0x4c8410e8, 0x1b1942e9, 0x90bff482, 0x00618c3b },
+    { 0xd7343ac8, 0x7bb8d470, 0x04916de4, 0x343d8c55, 0x107818de, 0x6f2a3281, 0xad7d8878 } };
 #endif
 static int selftest_gfx_high(void) {
     tank_debug_nod_old(true);                      /* (THE NOD: likewise, the body's pitch as it was drawn when they were recorded) */
@@ -22920,7 +23753,7 @@ static int selftest_fishmore(void) {
         {   /* a rollback moved the fish (an older build writes its own slot order, never this tail): each still finds its own by
                uid - the tail's entries swapped round here; and an entry for no fish here (one sold under the older build) is nobody's */
             static uint8_t f[4096]; FILE *fp = fopen(sav, "rb"); size_t n = fp ? fread(f, 1, sizeof f, fp) : 0; if (fp) fclose(fp);
-            if (n != 2304) FM_FAIL("data: the save is %zu B (want 2304)", n);
+            if (n != SIM_SAVE_BYTES) FM_FAIL("data: the save is %zu B (want " SIM_SAVE_BYTES_S ")", n);
             for (int part = 2104; part < 2176; part += 24) {        /* lived_s1, from_tank, story_uid: entries 0 and 2 swapped, 1 a stranger's */
                 uint8_t tmp[4]; memcpy(tmp, f + part, 4); memcpy(f + part, f + part + 8, 4); memcpy(f + part + 8, tmp, 4);
             }
@@ -23567,6 +24400,7 @@ static int selftest_split(bool thread) {
     t->sd_shelved = 0; t->castle_stage = CASTLE_STAGES;
     tank_plant_place(t); tank_snail_place(t); tank_castle_place(t); tank_coral_place(t); tank_cluster_place(t); tank_pumpkin_place(t);
     tank_volcano_place(t); tank_urchin_place(t); tank_crab_place(t); tank_seahorse_place(t); tank_shrimp_place(t, SHRIMP_MAX);
+    if (getenv("PT_SPLIT_TREE")) { t->sd_unlocks |= SD_ITEM_TREE; tank_tree_place(t); tank_decor_raise(t, 12); }   /* (0.4.4 audit STR: the tree too - both night lights on two cores; make check on the big screens) */
     static const int ITEMS[6] = { 0, 2, 3, 4, 8, 9 };
     for (int k = 0; k < 6; k++) tank_decor_set(t, ITEMS[k], TANK_W * (0.09f + 0.164f * k), DECOR_Z_FRONT);
     tank_coral_set_rgb(t, CORAL_PAL[7]); t->coral_growth = CORAL_FULL; t->cluster_growth = CLUSTER_FULL;
@@ -25349,7 +26183,7 @@ static int selftest_nest(void) {
     tank_init(&tank, 9); progression_wake(&tank, 0);
     if (tank.breed_a != ua || tank.breed_b != ub || tank.breed_paid != SD_PRICE_PAIR || !progression_breed_owned(&tank)) BFAIL("the pair after a load: %u + %u paid %d", (unsigned)tank.breed_a, (unsigned)tank.breed_b, tank.breed_paid);
     {   static uint8_t f[4096]; FILE *fp = fopen(sav, "rb"); size_t n = fp ? fread(f, 1, sizeof f, fp) : 0; if (fp) fclose(fp);
-        if (n != 2304) BFAIL("the save is %zu B (want 2304)", n);
+        if (n != SIM_SAVE_BYTES) BFAIL("the save is %zu B (want " SIM_SAVE_BYTES_S ")", n);
         if (progression_blob_breed_paid(f, n) != SD_PRICE_PAIR || progression_blob_breed_paid(f, 2008) != 0) BFAIL("a shelved save's paid pair reads %d / %d", progression_blob_breed_paid(f, n), progression_blob_breed_paid(f, 2008));
         { uint8_t keep[2]; memcpy(keep, f + 2012, 2); f[2012] = f[2013] = 0xff;      /* a damaged count: never more back than a pair */
           fp = fopen(sav, "wb"); fwrite(f, 1, n, fp); fclose(fp);
@@ -25424,7 +26258,7 @@ static int selftest_nest(void) {
     if (tank.breed_a || tank.breed_b || tank.breed_paid || tank.sd_balance != 100) BFAIL("after a reset: pair %u, balance %d (want 100)", (unsigned)tank.breed_a, tank.sd_balance);
     if (!progression_breed_owned(&tank)) BFAIL("a reset took SELECTIVE BREEDING away (it is the board's)");
     printf("selftest-nest: the unlock (1000, once, the wheel shows it), pairs paid and refunded, a growing parent waits, the pair's fry, "
-           "a sold parent refunded, one next door waits, the save (2304 B; 2008 has none; a damaged count clamped), the tap-tap-confirm with the touch rule "
+           "a sold parent refunded, one next door waits, the save (2320 B; 2008 has none; a damaged count clamped), the tap-tap-confirm with the touch rule "
            "(before the card and its TAP_W), a marked fish gone next door, the wheel's box, a reset refunded, ");
     remove(sav);
     /* ---- H. the board's unlock (Strato 11-08): bought on one tank, the tool is in every tank's toolbox ---- */
@@ -25644,8 +26478,8 @@ static int selftest_crit_names(void) {
         progression_wake(&tank, 0);
         for (int k = 0; k < CRIT_NAME_N; k++) if (strcmp(tank.crit_name[k], LO[k])) NFAIL("critter %d loaded as '%s' (want '%s')", k, tank.crit_name[k], LO[k]);
         static uint8_t f[4096]; FILE *fp = fopen(sav, "rb"); size_t n = fp ? fread(f, 1, sizeof f, fp) : 0; if (fp) fclose(fp);
-        if (n != 2304) NFAIL("the save is %zu B (want 2304: SELECTIVE BREEDING's pair, the gifts, ITS STORY, OWED CARDS, THE CASTLE'S STAGE)", n);
-        static uint8_t o[2304]; memcpy(o, f, 1976); memset(o + 1972, 0, 4);       /* 0.4.1's save: 1976 B, zeros in its padding (1972..1975) */
+        if (n != SIM_SAVE_BYTES) NFAIL("the save is %zu B (want " SIM_SAVE_BYTES_S ": SELECTIVE BREEDING's pair, the gifts, ITS STORY, OWED CARDS, THE CASTLE'S STAGE)", n);
+        static uint8_t o[2320]; memcpy(o, f, 1976); memset(o + 1972, 0, 4);       /* 0.4.1's save: 1976 B, zeros in its padding (1972..1975) */
         fp = fopen(sav, "wb"); fwrite(o, 1, 1976, fp); fclose(fp);
         tank_init(&tank, 9); progression_wake(&tank, 0);
         for (int k = 0; k < CRIT_NAME_N; k++) if (tank.crit_name[k][0]) NFAIL("an older save gave critter %d the name '%s'", k, tank.crit_name[k]);
@@ -25934,7 +26768,7 @@ static void ss_fixture_040(void) {
     ss_boot(21); progression_save(&tank);              /* (settled: what a load derives) */
     const char *sp = getenv("POCKET_TANK_SAVE");
     static uint8_t a[8192], b[8192]; size_t na = 0, nb = 0;
-    if (!ss_read_n(sp, a, &na) || na != 2304) { SS_FAIL("0.4.0 BYTES: the save is %u B (want 2304)", (unsigned)na); sim_clock_freeze(0); return; }
+    if (!ss_read_n(sp, a, &na) || na != SIM_SAVE_BYTES) { SS_FAIL("0.4.0 BYTES: the save is %u B (want " SIM_SAVE_BYTES_S ")", (unsigned)na); sim_clock_freeze(0); return; }
     na = 1960;                                         /* (0.4.0 wrote 1960 B: the shelf's markers, 1960..1971, came in 0.4.1 round 2) */
     a[1609] = 0; a[1687] = 0; a[1861] = 0; a[1956] = 0;     /* 0.4.0 wrote zeros there */
     uint32_t r040 = 0x00040000u; memcpy(a + 1664, &r040, 4);
@@ -25949,7 +26783,7 @@ static void ss_fixture_040(void) {
         if (i == 1687 && b[i] == (a[i] | SD_RCPT_KNOWN)) continue;   /* (the receipts: folded once, marked known - round 2) */
         if (diffs++ < 12) printf("seam-saves: 0.4.0 BYTES: byte %u: 0.4.0 %02x, saved back %02x\n", (unsigned)i, a[i], b[i]);
     }
-    if (nb != 2304) SS_FAIL("0.4.0 BYTES: saved back %u B (want 2304)", (unsigned)nb);
+    if (nb != SIM_SAVE_BYTES) SS_FAIL("0.4.0 BYTES: saved back %u B (want " SIM_SAVE_BYTES_S ")", (unsigned)nb);
     for (size_t i = 2176; i < 2200 && i < nb; i++) if (b[i]) { SS_FAIL("0.4.0 BYTES: byte %u of OWED CARDS is %02x (want zeros: an older save owes nothing)", (unsigned)i, b[i]); break; }   /* (0.4.2, audit PW2-2) */
     for (size_t i = 1960; i < 2104 && i < nb; i++) if (b[i]) { SS_FAIL("0.4.0 BYTES: byte %u of the new tail is %02x (want zeros: no shelf markers, no critter names, no breeding pair, no gifts)", (unsigned)i, b[i]); break; }   /* (2104..2175: ITS STORY, 0.4.2 - each fish's lived seconds from its grown age, written) */
     if (diffs) SS_FAIL("0.4.0 BYTES: %d bytes changed through a 0.4.1 load and save", diffs);
@@ -25981,7 +26815,7 @@ static int selftest_seam_saves(void) {
     sim_shelf_board(); snprintf(sav, sizeof sav, "%s", getenv("POCKET_TANK_SAVE"));
     ss_boot(41); a = ss_stage();
     { static uint8_t b[4096]; long n = ss_read(sav, b, sizeof b);
-      if (n != 2304) SS_FAIL("UPGRADE: the save is %ld bytes, not today's 2304", n);
+      if (n != SIM_SAVE_BYTES) SS_FAIL("UPGRADE: the save is %ld bytes, not today's " SIM_SAVE_BYTES_S "", n);
       n = 1960;                                        /* (as 0.4.0 wrote it: 1960 B - the shelf's markers came in 0.4.1 round 2) */
       uint32_t rel = 0x00040000u; memcpy(b + 1664, &rel, 4);
       b[1609] = 0; b[1687] = 0; b[1861] = 0; memset(b + 1956, 0, 4);
@@ -26113,6 +26947,7 @@ static void swim_breach(const tank_t *t, int swim, int visitors, const char *pat
 #include "dr3_probe.inc"     /* (round 2, the third review's probes: --selftest-dr3 [DLORSCM]) */
 #include "dr3_fall.inc"      /* (... and --selftest-dr3f/-dr3a/-dr3g/-dr3h/-dr3j) */
 #include "rv4_probe.inc"     /* (the fourth review's probes: --selftest-rv4 [ABC], -rv4d, -rv4e, -rv4s) */
+#include "sbg_stale.inc"     /* (0.4.4 audit r1 SBG: what a Tab5 key tap loses; the big KEEPER list at its fullest) */
 /* (0.4.3 audit r2, R2-L16) the stat card's EVOLVE as the board's (touch_port_ft3168.c, TP-5): the card's stamp is when the card
    up changed (sim_card_seen, every frame); a press from before it, or within TAP_W of it - the double of the tap that opened
    the card - is spent (THE TOUCH RULE, touch_gate.h). The selftest-touch-port's R2-L16 case calls these */
@@ -26122,6 +26957,10 @@ bool sim_card_tap_spent(uint32_t press_ms, uint32_t now_ms) {
     int64_t at = (int64_t)s_card_ms * 1000;
     return hold_spent_us_at(&at, (int64_t)press_ms * 1000, (int64_t)now_ms * 1000, TAP_W_US);
 }
+static void own_pumpkin_str(void) { tank.sd_unlocks |= SD_ITEM_PUMPKIN; tank_pumpkin_place(&tank); tank_decor_raise(&tank, 8); }
+#include "str_audit.inc"   /* (0.4.4 audit r1 STR: the tree and the night lights x the scene - probes, measures, --selftest-light-flip, --selftest-boot-show-lights) */
+#include "str2_audit.inc"   /* (0.4.4 audit r2 STR: --selftest-str2-boot, NL-1 in main.c's own loading order at every GRAPHICS level (STR2-1 on HIGH: AUDIT044_FINDINGS=1); --str2-posts, --str2-edge, --str2-pair probes) */
+#include "sbg2.inc"   /* (0.4.4 audit r2 SBG: --sbg2-show <0|1|2>, the big screens' boot show x the night lights; 2 is the control) */
 int main(int argc, char **argv) {
 #ifdef CONFIG_POCKET_TANK_320X240
     render_settings_set_sleep(SET_SLEEP_LIGHT);   /* (this fork) a 320x240 board's SLEEP row starts where its build does (sdkconfig.defaults.cyd and .wst) */
@@ -26141,9 +26980,11 @@ int main(int argc, char **argv) {
     for (int a = 1; a < argc; a++) if ((!strncmp(argv[a], "--selftest", 10) || strstr(argv[a], "-shot") || !strcmp(argv[a], "--square-boot"))
                                        && strcmp(argv[a], "--selftest-tiles") && strcmp(argv[a], "--selftest-linkpage") && strcmp(argv[a], "--selftest-bigshop") && strcmp(argv[a], "--bigshop-shot")
                                        && strcmp(argv[a], "--selftest-bigset") && strcmp(argv[a], "--bigset-shot")
+                                       && strcmp(argv[a], "--selftest-switch-off") && strcmp(argv[a], "--switch-off-shot")
                                        && strcmp(argv[a], "--selftest-bigshelf") && strcmp(argv[a], "--bigshelf-shot")
                                        && strcmp(argv[a], "--selftest-bigvis") && strcmp(argv[a], "--bigvis-shot")
-                                       && strcmp(argv[a], "--selftest-bigupd") && strcmp(argv[a], "--bigupd-shot") && strcmp(argv[a], "--selftest-bigum") && strcmp(argv[a], "--bigum-shot")) render_big_pocket_pages(true);
+                                       && strcmp(argv[a], "--selftest-bigupd") && strcmp(argv[a], "--bigupd-shot") && strcmp(argv[a], "--selftest-bigum") && strcmp(argv[a], "--bigum-shot")
+                                       && strcmp(argv[a], "--selftest-home-wifi")) render_big_pocket_pages(true);
 #endif
     sim_settings_boot();                                         /* GRAPHICS and the VIGNETTE (0.4.2): the device's, as the boards read NVS at boot */
     if (getenv("PT_GFX")) { const char *g = getenv("PT_GFX");   /* (PT_GFX=low|medium: the tests at that level) */
@@ -26174,6 +27015,12 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--notice-shot") == 0 && a + 1 < argc) return notice_shot(argv[a + 1]);
         if (strcmp(argv[a], "--selftest-card2x") == 0) return selftest_card2x();
         if (strcmp(argv[a], "--selftest-linknote") == 0) return selftest_linknote();
+        if (strcmp(argv[a], "--selftest-smother-height") == 0) return selftest_smother_height();
+        if (strcmp(argv[a], "--selftest-left-edge") == 0) return selftest_left_edge();
+        if (strcmp(argv[a], "--left-shot") == 0 && a + 1 < argc) return left_shot(argv[a + 1]);
+        if (strcmp(argv[a], "--smother-shot") == 0 && a + 1 < argc) return smother_shot(argv[a + 1]);
+        if (strcmp(argv[a], "--edge-probe") == 0) return edge_probe(a + 1 < argc ? atoi(argv[a + 1]) : 1);
+        if (strcmp(argv[a], "--lure-probe") == 0) return lure_probe(a + 1 < argc ? atoi(argv[a + 1]) : 1, a + 2 < argc ? atoi(argv[a + 2]) : 4);
         if (strcmp(argv[a], "--linknote-shot") == 0 && a + 1 < argc) return linknote_shot(argv[a + 1]);
         if (strcmp(argv[a], "--selftest-bigevo") == 0) return selftest_bigevo();
         if (strcmp(argv[a], "--selftest-bigreveal") == 0) return selftest_bigreveal();
@@ -26181,6 +27028,10 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--selftest-bigshop") == 0) return selftest_bigshop();
         if (strcmp(argv[a], "--bigset-shot") == 0 && a + 1 < argc) return bigset_shot(argv[a + 1]);
         if (strcmp(argv[a], "--selftest-bigset") == 0) return selftest_bigset();
+#if PT_SWITCH_OFF
+        if (strcmp(argv[a], "--selftest-switch-off") == 0) return selftest_switch_off();
+        if (strcmp(argv[a], "--switch-off-shot") == 0 && a + 1 < argc) return switch_off_shot(argv[a + 1]);
+#endif
         if (strcmp(argv[a], "--bigshelf-shot") == 0 && a + 1 < argc) return bigshelf_shot(argv[a + 1]);
         if (strcmp(argv[a], "--selftest-bigshelf") == 0) return selftest_bigshelf();
         if (strcmp(argv[a], "--bigvis-shot") == 0 && a + 1 < argc) return bigvis_shot(argv[a + 1]);
@@ -26189,6 +27040,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--selftest-bigupd") == 0) return selftest_bigupd();
         if (strcmp(argv[a], "--bigum-shot") == 0 && a + 1 < argc) return bigum_shot(argv[a + 1]);
         if (strcmp(argv[a], "--selftest-bigum") == 0) return selftest_bigum();
+        if (strcmp(argv[a], "--selftest-home-wifi") == 0) return selftest_home_wifi();
         if (getenv("PT_LOOK_ON")) tank_big_look(true);     /* (the pocket's part turn: a test's control) */
         if (getenv("PT_PACE_OFF")) tank_big_pace(false);   /* (the pocket's speeds: a test's control) */
         if (strcmp(argv[a], "--pace-report") == 0) return pace_report(false);
@@ -26234,8 +27086,18 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--selftest-nature-marks") == 0) return selftest_nature_marks();
         if (strcmp(argv[a], "--about-cost") == 0) return about_cost();
         if (strcmp(argv[a], "--breed-shot") == 0 && a + 1 < argc) return breed_shot(argv[a + 1]);
+        if (strcmp(argv[a], "--have-shot") == 0 && a + 1 < argc) return have_shot(argv[a + 1]);   /* the shop's YOU HAVE lines, short (0.4.4) */
         if (strcmp(argv[a], "--toolbox-shot") == 0 && a + 1 < argc) return toolbox_shot(argv[a + 1]);
+        if (strcmp(argv[a], "--vicon-bench") == 0) { extern int vicon_bench(void); return vicon_bench(); }   /* vicon_bench.c: the fish card's frame cost, the 1x card against the 2x (0.4.4 item 8) */
+        if (strcmp(argv[a], "--selftest-vicons") == 0) { extern int vicon_selftest(void); return vicon_selftest(); }   /* vicon_bench.c: each code-drawn icon's pixels pinned at 1x and 2x, and the warm-up (0.4.4) */
+        if (strcmp(argv[a], "--selftest-card-cover") == 0) { extern int tp_card_cover(void); return tp_card_cover(); }   /* vicon_bench.c: the bigger card's every drawn pixel answers as itself; TP-1's toolbox slop (0.4.4 audit TP) */
+        if (strcmp(argv[a], "--selftest-card2x-taps") == 0) { extern int vicon_selftest_taps(void); return vicon_selftest_taps(); }   /* vicon_bench.c: the 2x card's taps (0.4.4 review) */
+        if (strcmp(argv[a], "--selftest-card-golden") == 0) { extern int vicon_selftest_golden(void); return vicon_selftest_golden(); }   /* vicon_bench.c: the whole card, pinned (0.4.4 review) */
         if (strcmp(argv[a], "--fish-rename-dump") == 0 && a + 1 < argc) return fish_rename_dump(argv[a + 1]);
+#ifdef TANK_P4   /* (keeperfps_test.inc is included in a TANK_P4 block: the big screens only) */
+        if (strcmp(argv[a], "--keeper-fps-probe") == 0) return keeper_fps_probe(a + 1 < argc ? argv[a + 1] : NULL, false);
+        if (strcmp(argv[a], "--selftest-keeper-panes") == 0) return keeper_fps_probe(NULL, true);
+#endif
         if (strcmp(argv[a], "--keeper-shot") == 0 && a + 1 < argc) return keeper_shot(argv[a + 1]);
         if (strcmp(argv[a], "--coll-shot") == 0 && a + 1 < argc) return coll_shot(argv[a + 1]);
         if (strcmp(argv[a], "--sdgift-shot") == 0 && a + 1 < argc) return sdgift_shot(argv[a + 1]);
@@ -26243,8 +27105,11 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--selftest-coll-pages") == 0) return selftest_coll_pages();
         if (strcmp(argv[a], "--selftest-coll-lab") == 0) { extern int selftest_coll_lab(void); return selftest_coll_lab(); }
         if (strcmp(argv[a], "--coll-lab-shot") == 0 && a + 1 < argc) { extern int coll_lab_shot(const char *); return coll_lab_shot(argv[a + 1]); }
+        if (strcmp(argv[a], "--selftest-clock-mode12") == 0) return selftest_clock_mode12();
         if (strcmp(argv[a], "--selftest-clock-gate") == 0) return selftest_clock_gate();
         if (strcmp(argv[a], "--selftest-rtc-judge") == 0) return selftest_rtc_judge();
+        if (strcmp(argv[a], "--selftest-rx8130") == 0) { extern int selftest_homepower(const char *); return selftest_homepower("rx8130"); }   /* selftest_homepower.c (0.4.4) */
+        if (strcmp(argv[a], "--selftest-gauge2s") == 0) { extern int selftest_homepower(const char *); return selftest_homepower("gauge2s"); }
         if (strcmp(argv[a], "--crit-shelf-shot") == 0 && a + 1 < argc) { extern int crit_shelf_shot(const char *); return crit_shelf_shot(argv[a + 1]); }   /* selftest_critshelf.c: the shelf's pictures (0.4.2) */
         if (strcmp(argv[a], "--selftest-full-reset") == 0) { extern int selftest_full_reset(void); return selftest_full_reset(); }   /* selftest_full_reset.c (0.4.2, ERASE EVERYTHING) */
         if (strcmp(argv[a], "--reset-bench") == 0) { extern int full_reset_bench(void); return full_reset_bench(); }   /* ... what its pages cost a frame */
@@ -26267,14 +27132,21 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--selftest-wifi3") == 0) { extern int selftest_wifi3(void); return selftest_wifi3(); }   /* selftest_wifi3.c (0.4.2, three saved networks) */
         if (strcmp(argv[a], "--octopus-keep-shot") == 0 && a + 1 < argc) { extern int octopus_keep_shot(const char *); return octopus_keep_shot(argv[a + 1]); }
         if (strcmp(argv[a], "--octopus-apart") == 0 && a + 3 < argc) { extern int octopus_apart_run(int, int, int); return octopus_apart_run(atoi(argv[a + 1]), !strcmp(argv[a + 2], "on"), atoi(argv[a + 3])); }
-        if (strcmp(argv[a], "--selftest-soc") == 0) { extern int selftest_soc(void); return selftest_soc(); }   /* selftest_soc.c (0.4.3 audit SOC) */
+        if (strcmp(argv[a], "--selftest-soc") == 0) { extern int selftest_soc(void); return selftest_soc(); }
+        if (strcmp(argv[a], "--selftest-svsweep") == 0) { extern int selftest_svsweep(void); return selftest_svsweep(); }   /* selftest_svsweep.c: damaged 0.4.4 save bytes (0.4.4 audit SV; SV-2, SV-4 asserted; SV-6: AUDIT044_FINDINGS=1) */
+        if (strcmp(argv[a], "--selftest-a44-clock") == 0) { extern int selftest_a44_clock(void); return selftest_a44_clock(); }   /* selftest_audit044.c: PW-2, PW-3 (AUDIT044_FINDINGS=1) */
+        if (strcmp(argv[a], "--selftest-a44-oldcard") == 0) { extern int selftest_a44_oldcard(void); return selftest_a44_oldcard(); }   /* selftest_audit044.c: TP-5 (AUDIT044_FINDINGS=1) */
+        if (strcmp(argv[a], "--selftest-a44-linknote") == 0) { extern int selftest_a44_linknote(void); return selftest_a44_linknote(); }   /* selftest_audit044.c: LK-2 (AUDIT044_FINDINGS=1) */
+        if (strcmp(argv[a], "--selftest-tree") == 0) { extern int selftest_tree(void); return selftest_tree(); }   /* selftest_tree.c (0.4.4) */   /* selftest_soc.c (0.4.3 audit SOC) */
         if (strcmp(argv[a], "--selftest-octo-core1") == 0) { extern int selftest_octo_core1(void); return selftest_octo_core1(); }   /* selftest_octofw.c (0.4.3 audit FW-1) */
         if (strcmp(argv[a], "--selftest-octo-find") == 0) { extern int selftest_octo_find(void); return selftest_octo_find(); }   /* selftest_octofind.c (0.4.3 audit PE-1, PE-5) */
         if (strcmp(argv[a], "--selftest-octo-keep") == 0) { extern int selftest_octo_keep(void); return selftest_octo_keep(); }   /* selftest_octokeep.c (0.4.3, the octopus bought and kept) */
         if (strcmp(argv[a], "--selftest-crit-shelf") == 0) { extern int selftest_crit_shelf(void); return selftest_crit_shelf(); }   /* selftest_critshelf.c (0.4.2, the critter shelf) */
         if (strcmp(argv[a], "--selftest-pw") == 0) { extern int selftest_pw(void); return selftest_pw(); }   /* selftest_pw.c (0.4.3 audit, PW) */
+        if (strcmp(argv[a], "--selftest-light-tap") == 0) { extern int selftest_light_tap(void); return selftest_light_tap(); }   /* selftest_light_tap.c (0.4.4) */
         if (strcmp(argv[a], "--selftest-boot-light") == 0) { extern int selftest_boot_light(void); return selftest_boot_light(); }   /* selftest_boot_light.c (0.4.3) */
         if (strcmp(argv[a], "--selftest-dark-notices") == 0) { extern int selftest_dark_notices(void); return selftest_dark_notices(); }   /* selftest_dark_notices.c (0.4.2) */
+        if (strcmp(argv[a], "--selftest-clock-check") == 0) { extern int selftest_clock_check(void); return selftest_clock_check(); }   /* selftest_clock_check.c (0.4.4, C1704) */
         if (strcmp(argv[a], "--selftest-clock-rebase") == 0) { extern int selftest_clock_rebase(void); return selftest_clock_rebase(); }   /* selftest_clock_rebase.c (0.4.2 audit r2, PW2-4 / PW2-5) */
         if (strcmp(argv[a], "--selftest-night-cards") == 0) { extern int selftest_night_cards(void); return selftest_night_cards(); }   /* selftest_nightcards.c (0.4.2, OWED CARDS: audit PW2-2 + PW2-3) */
         if (strcmp(argv[a], "--selftest-night-badge") == 0) { extern int selftest_night_badge(void); return selftest_night_badge(); }   /* selftest_night_badge.c (0.4.2, PR-2) */
@@ -26282,6 +27154,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--selftest-old-keys") == 0) return selftest_old_keys();
         if (strcmp(argv[a], "--selftest-charge-reason") == 0) return selftest_charge_reason();
         if (strcmp(argv[a], "--selftest-blackbox") == 0) return selftest_blackbox();
+        if (strcmp(argv[a], "--selftest-i2cguard") == 0) return selftest_i2cguard();
         if (strcmp(argv[a], "--selftest-touch-port") == 0) return selftest_touch_port();
         if (strcmp(argv[a], "--selftest-back-overlap") == 0) { extern int selftest_back_overlap(void); return selftest_back_overlap(); }   /* selftest_touch.c: BACK over the settings foot - back from UPDATES a press where BACK was is spent for SET_UPD_BACK_S; no other page (0.4.2, Strato) */
         if (strcmp(argv[a], "--genes") == 0 && a + 1 < argc) return genes_shot(argv[a + 1]);
@@ -26289,6 +27162,10 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--eye-sheet") == 0 && a + 1 < argc) return eye_sheet(argv[a + 1]);
         if (strcmp(argv[a], "--evo-page") == 0 && a + 1 < argc) return evo_page_shot(argv[a + 1]);
         if (strcmp(argv[a], "--evo-page-hold") == 0 && a + 1 < argc) { s_ep_hold = true; return evo_page_shot(argv[a + 1]); }
+        if (strcmp(argv[a], "--sps-perch") == 0 && a + 3 < argc) return sps_perch(atoi(argv[a+1]), (float)atof(argv[a+2]), atoi(argv[a+3]));
+        if (strcmp(argv[a], "--sps-notice-flow") == 0 || strcmp(argv[a], "--selftest-notice-flow") == 0) return sps_notice_flow();   /* sps_shots.inc: LIGHTS OUT, OLDER VERSION, STAGE, READY / PARAGON through the real queue (0.4.4 audit SPS) */
+        if (strcmp(argv[a], "--sps-notices") == 0 && a + 1 < argc) return sps_notice_shot(argv[a + 1]);
+        if (strcmp(argv[a], "--decline-page") == 0 && a + 1 < argc) return decline_page_shot(argv[a + 1]);
         if (strcmp(argv[a], "--plant-order") == 0) return plant_order();
         if (strcmp(argv[a], "--place-shot") == 0 && a + 1 < argc) return place_shot(argv[a + 1]);
         if (strcmp(argv[a], "--order-shot") == 0 && a + 1 < argc) return order_shot(argv[a + 1]);
@@ -26307,6 +27184,29 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--jelly3-shot") == 0 && a + 1 < argc) return jelly3_shot(argv[a + 1]);   /* (0.4.3, up to three jelly tanks) */
         if (strcmp(argv[a], "--shelf-shot") == 0 && a + 1 < argc) return shelf_shot(argv[a + 1], a + 2 < argc ? argv[a + 2] : NULL);
         if (strcmp(argv[a], "--pumpkin") == 0 && a + 1 < argc) return pumpkin_shot(argv[a + 1]);
+        if (strcmp(argv[a], "--str-audit") == 0 && a + 1 < argc) return str_audit(argv[a + 1]);
+        if (strcmp(argv[a], "--str-cost") == 0) return str_cost();
+        if (strcmp(argv[a], "--str-visitor") == 0 && a + 1 < argc) return str_visitor(argv[a + 1]);
+        if (strcmp(argv[a], "--str-fronds") == 0 && a + 2 < argc) return str_fronds(argv[a + 1], (float)atof(argv[a + 2]));
+        if (strcmp(argv[a], "--str-topper") == 0 && a + 2 < argc) return str_topper_rate((float)atof(argv[a + 1]), atoi(argv[a + 2]));
+        if (strcmp(argv[a], "--str2-edge") == 0 && a + 1 < argc) return str2_edge(argv[a + 1]);
+        if (strcmp(argv[a], "--str2-posts") == 0 && a + 2 < argc) return str2_posts((float)atof(argv[a + 1]), atoi(argv[a + 2]), a + 3 < argc ? atoi(argv[a + 3]) : 6);
+        if (strcmp(argv[a], "--str2-pair") == 0 && a + 2 < argc) return str2_pair(argv[a + 1], atoi(argv[a + 2]));
+        if (strcmp(argv[a], "--selftest-str2-boot") == 0) return selftest_str2_boot();   /* str2_audit.inc: NL-1 at every GRAPHICS level in main.c's order (STR2-1, HIGH: AUDIT044_FINDINGS=1) */
+        if (strcmp(argv[a], "--str2-boot") == 0 && a + 3 < argc) return str2_boot(atoi(argv[a + 1]), atoi(argv[a + 2]), atoi(argv[a + 3]), a + 4 < argc ? atoi(argv[a + 4]) : 40);
+        if (strcmp(argv[a], "--str-boot") == 0 && a + 2 < argc) return str_boot(argv[a + 1], atoi(argv[a + 2]));
+        if (strcmp(argv[a], "--selftest-light-flip") == 0) return selftest_light_flip();   /* str_audit.inc: the light flipped mid-bake leaves the loop exact (0.4.4 audit STR C) */
+        if (strcmp(argv[a], "--sbg2-show") == 0 && a + 1 < argc) return sbg2_show(atoi(argv[a + 1]));
+        if (strcmp(argv[a], "--selftest-boot-show-lights") == 0) return selftest_boot_show_lights();   /* str_audit.inc: STR-1 (fixed in RC9: make check, pocket worlds) */
+        if (strcmp(argv[a], "--tree") == 0 && a + 1 < argc) return tree_shot(argv[a + 1]);
+        if (strcmp(argv[a], "--tree-icon") == 0 && a + 1 < argc) return tree_icon(argv[a + 1]);
+        if (strcmp(argv[a], "--tree-pumpkin") == 0 && a + 1 < argc) return tree_pumpkin_shot(argv[a + 1]);
+        if (strcmp(argv[a], "--night-light") == 0 && a + 1 < argc) return night_light_shot(argv[a + 1]);   /* (0.4.4: THE NIGHT LIGHTS) */
+        if (strcmp(argv[a], "--night-movers") == 0 && a + 1 < argc) return night_movers_shot(argv[a + 1]);
+        if (strcmp(argv[a], "--night-checks") == 0 && a + 1 < argc) return night_checks_shot(argv[a + 1]);
+        if (strcmp(argv[a], "--night-quality") == 0 && a + 1 < argc) return night_quality_shot(argv[a + 1]);
+        if (strcmp(argv[a], "--tree-shop") == 0 && a + 1 < argc) return tree_shop_shot(argv[a + 1]);
+        if (strcmp(argv[a], "--tree-lights") == 0 && a + 1 < argc) return tree_lights_shot(argv[a + 1]);   /* (0.4.4: its lights held full on) */
         if (strcmp(argv[a], "--pumpkin-fish-shot") == 0 && a + 1 < argc) return pumpkin_fish_shot(argv[a + 1]);
         if (strcmp(argv[a], "--pumpkin-fish-hunt") == 0 && a + 1 < argc) return pumpkin_fish_hunt(argv[a + 1]);
         if (strcmp(argv[a], "--depth-pop-hunt") == 0 && a + 1 < argc) return depth_pop_hunt(argv[a + 1]);
@@ -26316,6 +27216,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--selftest-hold-emerge") == 0) return selftest_hold_emerge(a + 1 < argc ? argv[a + 1] : NULL);
         if (strcmp(argv[a], "--selftest-seahorse-post") == 0) return selftest_seahorse_post(a + 1 < argc ? argv[a + 1] : NULL);
         if (strcmp(argv[a], "--selftest-depth-pop") == 0) return selftest_depth_pop(a + 1 < argc ? argv[a + 1] : NULL);
+        if (strcmp(argv[a], "--pk-compare-shot") == 0 && a + 1 < argc) return pk_compare_shot(argv[a + 1]);
         if (strcmp(argv[a], "--pumpkin-light") == 0 && a + 1 < argc) return pumpkin_light(argv[a + 1]);
         if (strcmp(argv[a], "--selftest-pumpkin-light") == 0) return selftest_pumpkin_light();
         if (strcmp(argv[a], "--breather-trace") == 0 || strcmp(argv[a], "--selftest-breather") == 0) return breather_trace();
@@ -26407,6 +27308,10 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--selftest-battery") == 0) return selftest_battery();
         if (strcmp(argv[a], "--selftest-restore") == 0) return selftest_restore();
         if (strcmp(argv[a], "--selftest-floor") == 0) return selftest_floor(a + 1 < argc ? argv[a + 1] : NULL);
+        if (strcmp(argv[a], "--selftest-night-movers") == 0) return selftest_night_movers();
+        if (strcmp(argv[a], "--selftest-sh-trap") == 0) return selftest_sh_trap();
+        if (strcmp(argv[a], "--selftest-sh-pellet-turn") == 0) return selftest_sh_pellet_turn();
+        if (strcmp(argv[a], "--selftest-sh-trap-more") == 0) return selftest_sh_trap_more();
         if (strcmp(argv[a], "--selftest-stack") == 0) return selftest_stack(a + 1 < argc ? argv[a + 1] : NULL);
         if (strcmp(argv[a], "--selftest-grasscache") == 0) return selftest_grasscache();
         if (strcmp(argv[a], "--selftest-saves") == 0) return selftest_saves();
@@ -26461,6 +27366,9 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--selftest-link") == 0) return selftest_link();
         if (strcmp(argv[a], "--selftest-doors") == 0) return selftest_doors();
         if (strcmp(argv[a], "--selftest-ten") == 0) return selftest_ten();
+        if (strcmp(argv[a], "--selftest-sbg-stale") == 0) return selftest_sbg_stale();   /* sbg_stale.inc: what a Tab5 key tap loses (0.4.4 audit SBG-8, prints); 2b asserted: one FIRST HOLD-APPROACH card across a key tap (SBG-4, fixed in RC9; make check on the big worlds) */
+        if (strcmp(argv[a], "--sbg-rows") == 0 && a + 3 < argc) return sbg_rows(argv[a + 1], atoi(argv[a + 2]), atoi(argv[a + 3]));
+        if (strcmp(argv[a], "--selftest-big-rows") == 0) return selftest_big_rows();   /* sbg_stale.inc: the big KEEPER list at its fullest (0.4.4 audit SBG-2: AUDIT044_FINDINGS=1) */
         if (strcmp(argv[a], "--selftest-fry-cap") == 0) return selftest_fry_cap();
         if (strcmp(argv[a], "--selftest-visitors") == 0) return selftest_visitors();
         if (strcmp(argv[a], "--selftest-r2soak") == 0) return selftest_r2link_soak();
@@ -26480,6 +27388,9 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--selftest-drift") == 0) return selftest_drift();
         if (strcmp(argv[a], "--selftest-temper") == 0) return selftest_temper();
         if (strcmp(argv[a], "--selftest-evo") == 0) return selftest_evo();
+        if (strcmp(argv[a], "--selftest-decline") == 0) return selftest_decline();
+        if (strcmp(argv[a], "--selftest-pe") == 0) return selftest_pe();
+        if (strcmp(argv[a], "--selftest-pe2") == 0) return selftest_pe2();   /* pe2_test.inc (0.4.4 audit r2, PE) */
         if (strcmp(argv[a], "--selftest-stretch") == 0) return selftest_stretch();   /* stretch_test.inc (0.4.3 item 10) */
         if (strcmp(argv[a], "--selftest-oldfish") == 0) return selftest_oldfish();   /* oldfish_test.inc (0.4.3) */
         if (strcmp(argv[a], "--selftest-evo-kept") == 0) return selftest_evo_kept();   /* evo_kept_test.inc: THE REVEAL KEPT (0.4.3) */
@@ -26635,6 +27546,32 @@ int main(int argc, char **argv) {
           if (mx != lmx || my != lmy || mpress || k[SDL_SCANCODE_H]) tank_handled(&tank);
           lmx = mx; lmy = my; }
         uint32_t now_ms = SDL_GetTicks();
+        {   /* THE IDLE SOAK (0.4.4, a keeper's tank that restarted "only while idle"): PT_SOAK_S=<s> ends the run after that
+               long; PT_SOAK_LIGHT_S=<s> flips the light (the director's override) that often; a line a
+               minute. No input: the tank is left as a keeper leaves it. SDL_VIDEODRIVER=dummy runs it with no window */
+            static uint32_t soak_t0, soak_flip, soak_rep; static int soak_s = -1, soak_light_s;
+            if (soak_s < 0) { soak_s = getenv("PT_SOAK_S") ? atoi(getenv("PT_SOAK_S")) : 0; soak_light_s = getenv("PT_SOAK_LIGHT_S") ? atoi(getenv("PT_SOAK_LIGHT_S")) : 0;
+                              soak_t0 = soak_flip = soak_rep = now_ms;
+                              if (soak_s > 0 && getenv("PT_SOAK_SHELVE")) {   /* (pieces put on the shelf for this run: a mask of SD_ITEM_* bits) */
+                                  const uint32_t m = (uint32_t)strtoul(getenv("PT_SOAK_SHELVE"), NULL, 0) & tank.sd_unlocks;
+                                  tank.sd_shelved |= m; printf("soak: shelved 0x%x (owned 0x%x)\n", m, tank.sd_unlocks); } }
+            if (soak_light_s > 0 && now_ms - soak_flip >= (uint32_t)soak_light_s * 1000u) {
+                soak_flip = now_ms; tank.light_override = true; tank.light_on = tank.night;   /* (on if it was off, off if on - the override: what the tick obeys
+                                                                                   whatever the save's LIGHTS OUT setting) */
+                printf("soak: %u s, the light %s\n", (now_ms - soak_t0) / 1000u, tank.light_on ? "ON" : "OFF");
+            }
+            if (soak_s > 0 && now_ms - soak_rep >= 60000u) {
+                soak_rep = now_ms;
+                printf("soak: %u s, tank clock %.0f s, %d fish, night %d | sound cues %ld, codec ups %ld\n", (now_ms - soak_t0) / 1000u, tank.clock, tank.n_fish,
+                       tank.night, g_soak_cues, g_soak_ups);
+                fflush(stdout);
+            }
+            if (soak_s > 0 && now_ms - soak_t0 >= (uint32_t)soak_s * 1000u) {
+                printf("soak: done after %d s | %ld sound cues, %ld codec ups = %.0f an hour\n", soak_s, g_soak_cues, g_soak_ups, g_soak_ups * 3600.0 / soak_s);
+                for (int c = 0; c < SND_COUNT; c++) if (g_soak_cue_n[c]) printf("soak:   cue %-13s %ld\n", SND_CUES[c].name, g_soak_cue_n[c]);
+                fflush(stdout); exit(0);
+            }
+        }
         sim_card_seen(selected_fish, now_ms);    /* (R2-L16) the card up changed (a tap last frame opened it): its stamp */
         /* mouse -> touch gestures (device: FT3168 does the same job)
          *   press+release < 350 ms, little movement: TAP (on a fish = select its card;
@@ -26657,6 +27594,7 @@ int main(int argc, char **argv) {
         }
         if (mpress && !mdown) {
             press_ms = now_ms; press_x = mx; press_y = my;
+            tank_touch_press(&tank);                    /* (0.4.4) as the board's touch port: the light the press found */
             for (int i = 0; i < tank.n_fish; i++) { press_fx[i] = tank.fish[i].x; press_fy[i] = tank.fish[i].y; }
         }
         if (mpress && mdown && su_press && !setup_active()) press_spent = true;   /* (0.4.3 audit r3, R3-L2, as the board: the page went between

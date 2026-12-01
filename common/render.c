@@ -133,7 +133,8 @@ typedef struct {
     uint8_t  veg_row_near[TANK_H];               /* g_veg_row_near */
     uint32_t veg_skip, veg_rim_n, veg_rim_f;     /* g_veg_skip, g_veg_rim_n, g_veg_rim_f */
     int      veg_rim_x0, span_xc, sg_top;        /* g_veg_rim_x0, g_span_xc, g_sg_top */
-    bool     veg_odd, pk_shade_all, bg_skip, bg_erase;
+    bool     veg_odd, pk_shade_all[2], bg_skip, bg_erase;   /* pk_shade_all: per night light (0.4.4: the pumpkin's and the tree's, g_lt0 and lt1) */
+    int      lt_px_span;                         /* (the sim's count of lit frond-span pixels, this core's: render_night_light_counts) */
     int      clip_x0, clip_x1;                   /* the core's columns (the whole glass but while split): every write of the pass kept inside */
 } vk_t;
 #define VK_ALL (1 << 30)                         /* (a column clip of no columns: a page's context reaches x < 0) */
@@ -155,7 +156,6 @@ static __thread vk_t *t_vk = &g_vk[0];
 #define g_span_xc      (t_vk->span_xc)
 #define g_sg_top       (t_vk->sg_top)
 #define g_veg_odd      (t_vk->veg_odd)
-#define g_pk_shade_all (t_vk->pk_shade_all)
 #define g_bg_skip      (t_vk->bg_skip)
 #define g_bg_erase     (t_vk->bg_erase)
 #define VK_REACH 32                               /* past a frond's root: more than it reaches (GL_BED_PAD 12: the sway and the half-width) */
@@ -959,11 +959,16 @@ static void px(ctx_t *c, int x, int y, uint16_t col) {
  * the float multiply + conversions were the bulk of every blended pixel's
  * cost (vegetation, algae film, light shafts, the stats card backdrop). */
 typedef struct { int r, g, b; uint16_t v; } src_t;
+static uint32_t g_mv_l;                           /* THE MOVERS' TOUCH (0.4.4): the night light on the mover being drawn, 565 increments, 0 = none (dep_draw sets it) */
 static inline src_t src_color(uint32_t rgb, float dim) {
     src_t s;
     s.r = (int)(((rgb >> 16) & 255) * dim);
     s.g = (int)(((rgb >> 8) & 255) * dim);
     s.b = (int)((rgb & 255) * dim);
+    if (g_mv_l) {
+        s.r += (int)(g_mv_l >> 11) << 3; s.g += (int)((g_mv_l >> 5) & 63) << 2; s.b += (int)(g_mv_l & 31) << 3;
+        s.r = s.r > 255 ? 255 : s.r; s.g = s.g > 255 ? 255 : s.g; s.b = s.b > 255 ? 255 : s.b;
+    }
     s.v = (uint16_t)(((s.r >> 3) << 11) | ((s.g >> 2) << 5) | (s.b >> 3));
     return s;
 }
@@ -1950,22 +1955,18 @@ static void draw_fish(ctx_t *c, const tank_t *t, const fish_t *f) {
        well as a light (the keeper sees it coming; its card says SOMETHING IS HAPPENING). Each star is left in the water
        (spk_trail, below) */
     int idx = (int)(f - t->fish);
-    if (!t->night) spk_trail(&cf, t, f, idx >= 0 && idx < t->n_fish && progression_evo_sparkle(t, idx));
-    /* THE NEW ONE (tank.h, THE DROP IN): for a while after it drops in, four-point stars twinkle round it and a ring of
-       light pulses out from it - the keeper's eye goes to the baby. (A glint ran along its body too: Strato 11-22, "that
-       line doesn't look right" - the rings and the stars are enough.) White, by shape and brightness; fading over its last
-       two seconds. One compare a fish once it has ended */
-    if (tank_new_one(t, f)) {
+    /* ... and THE NEW ONE (below, the lab's fry poured in) trails THE SAME STARS while it shines (0.4.4, Strato 11-25: "use the same
+       sparkle effect that is used for the waiting to evolve so we dont have two different sparkle effects"): one effect, one pool.
+       Its own eleven orbiting stars are gone; by night too, as they were (a drop in by night still shines) */
+    const bool new_one = tank_new_one(t, f);
+    if (!t->night || new_one) spk_trail(&cf, t, f, new_one || (!t->night && idx >= 0 && idx < t->n_fish && progression_evo_sparkle(t, idx)));
+    /* THE NEW ONE (tank.h, THE DROP IN): for a while after it drops in, it trails the stars above and a ring of light pulses
+       out from it - the keeper's eye goes to the baby. (A glint ran along its body too: Strato 11-22, "that line doesn't
+       look right" - the rings and the stars are enough.) White, by shape and brightness; fading over its last two seconds.
+       One compare a fish once it has ended */
+    if (new_one) {
         const float left = (float)(t->shine_until - t->clock), age = PLOP_SHINE_S - left, fade = left < 2 ? left * 0.5f : 1;
         const float R0 = 9 + 14 * f->size;
-        for (int i = 0; i < 11; i++) {                            /* the stars: each on its own slow orbit, twinkling at its own pace */
-            float ph = (float)fmod(age * (0.9 + 0.13 * i) + i * 0.41, 1.0), a = ph < 0.5f ? ph * 2 : (1 - ph) * 2;
-            float th = i * 0.698f + age * (i & 1 ? 0.5f : -0.4f), rr = R0 + (i % 3) * 7 + 3 * sinf(age * 1.7f + i);
-            int x = (int)(f->x + cosf(th) * rr * 1.25f), y = (int)(f->y + sinf(th) * rr * 0.8f);
-            int r = i % 3 == 0 ? 6 : i % 3 == 1 ? 4 : 3, al = (int)(255 * fminf(1, a * 1.6f) * fade);
-            for (int k = -r; k <= r; k++) { px_blend(&cf, x + k, y, 0xffffff, al * (r + 1 - abs(k)) / (r + 1)); if (k) px_blend(&cf, x, y + k, 0xffffff, al * (r + 1 - abs(k)) / (r + 1)); }
-            if (r > 2) for (int k = -1; k <= 1; k++) for (int j = -1; j <= 1; j++) px_blend(&cf, x + k, y + j, 0xffffff, al);
-        }
         {   float ph = (float)fmod(age, 1.3) / 1.3f, rr = R0 * (0.5f + 1.5f * ph);   /* the shimmer: a ring of light, out and gone, again and again */
             int al = (int)(230 * (1 - ph) * (1 - ph) * fade);
             for (int q = 0; q < 56; q++) { float th = q * 6.2832f / 56; px_blend(&cf, (int)(f->x + cosf(th) * rr * 1.2f), (int)(f->y + sinf(th) * rr * 0.85f), 0xffffff, al); }
@@ -2172,23 +2173,98 @@ static inline void px_darken(uint16_t *p, int a) {
  *     and every piece painted into the bake - the final-paint paths (the
  *     castle, the corals, the mounds) call PK_LIGHT_PX before their vignette;
  *   - every frame, what is painted live: each frond span (one light per
- *     span, as its vignette) and - in one pass over the dirty mask before
- *     the vignette sweep (pk_light_dirty) - the fish, the shrimp, the snail,
- *     the urchin, the seahorse, the food, the bubbles, the crowns.
+ *     span, as its vignette); and (0.4.4) each animal - the fish, the shrimp,
+ *     the snail, the urchin, the crab, the seahorse, the octopus - a flat
+ *     touch of the light at its centre on its colours (THE MOVERS' TOUCH,
+ *     below); the pellets, the bubbles and the crowns per pixel as the
+ *     sweep had them (THE SMALL LIVE THINGS IN THE LIGHT).
+ * Since 0.4.4 every lit piece has a light of its own (THE NIGHT LIGHTS).
  * g_pk_lx < 0 = no light (the light on, no pumpkin, a page drawing):
  * render_tank sets it for its own frame and clears it on the way out. */
 #define PK_HALO_R   176                       /* the reach along the floor, px (a castle's half width and more) */
 #define PK_HALO_RY  150                       /* and up: it spreads along the floor a little more */
 #define PK_LUT_K    (16777216 / (PK_HALO_R * PK_HALO_R))   /* d2 -> table index (256 = the edge) */
 #define PK_DY_K     (256 * PK_HALO_R * PK_HALO_R / (PK_HALO_RY * PK_HALO_RY))   /* dy^2 -> its share of d2, x256 (no divide per pixel) */
-static int g_pk_lx = -1, g_pk_ly;
+static int g_lt_last = -1, g_lt_last2 = -1;   /* the last frame's night lights: their pieces' items, -1 = none (render_night_light_item / _lights) */
+/* THE NIGHT LIGHTS (0.4.4, Strato 11-26/27: "both the pumpkin and festive tree to behave the same" - his pick of the variants, B):
+   EVERY lit piece (the pumpkin, the festive tree) has its own light, the same way. A light is a RECORD - where it is, whose (its item
+   and its place in the piece list), its shadows and casts, its colour tables - and the code reads the CURRENT one through g_L (the
+   g_pk_* names below are its fields). Record 0 is in internal RAM (as the lantern's globals were), record 1 - the second lit piece -
+   in the PSRAM scratch. Each light is BAKED: on the water and the sand (pk_halo, a screen over what is there), on every piece and mound
+   painted into the scene (PK_LIGHT_PX), on the fronds per span; two lights over one pixel are SCREENED (lt_screen: no seam, never
+   blown out). Nothing sweeps the moved pixels any more (until 0.4.4 the lantern lit every moved pixel near it each frame,
+   pk_light_dirty): a fish or a critter takes ONE flat touch of the light at its centre, MV_TINT of it, on every colour it is
+   drawn in (src_color, set by dep_draw) - nearly free */
+#define PK_CAST_MAX (VEG_BEDS_MAX * 4 + 2)
+typedef struct {
+    int lx, ly, item, k;
+    bool under, shadows, shade_all;
+    int cast_n;
+    struct { short x0, x1; signed char level; } cast[PK_CAST_MAX];
+    const uint16_t *lut, *lut_shade, *lut_half;   /* its colour tables: its item's, in g_lt_tab (pk_lut_fill) */
+} lt_t;
+/* THE COLOUR TABLES, one set per lit item (the pumpkin, the tree), each filled once (0.4.4, the review of tree-044: they were inside
+   each record, so a record swap - the first placed live - refilled them every frame, and the second's were read from PSRAM per lit
+   pixel). Internal RAM: 2 x 3 x 128 x 2 = 1,536 bytes (0.4.3's lantern had one set, 768); both records (144 bytes each) internal too -
+   with the rest, the night lights' internal RAM is ~1.1 KB more than 0.4.3's on the 1.8 (idf.py size, 11-27) */
+#define LT_ITEMS 2
+static uint16_t g_lt_tab[LT_ITEMS][3][128];
+static bool     g_lt_tab_ok[LT_ITEMS];
+static int lt_slot(int item) {                 /* a lit item's table set: the pumpkin 0, the tree 1 - a third lit piece needs its own (LT_ITEMS) */
+    switch (item) { case 8: return 0; case 12: return 1; }
+    abort();                                   /* (a lit item with no table: a programming error, never a silent borrow of another's light) */
+}
+static lt_t g_lt0 = { .lx = -1, .item = 8, .k = -1 };
+static lt_t g_lt1 = { .lx = -1, .item = 12, .k = -1 };
+#ifdef TANK_P4
+static __thread lt_t *g_L = &g_lt0;           /* (each core's own: pk_light_at moves it to the second light and back, and on the P4 both cores
+                                                 light fronds at once - THE GRASS ON TWO CORES) */
+#else
+static lt_t *g_L = &g_lt0;
+#endif
+static lt_t *lt1(void);                       /* (the second record: in the scratch, below) */
+static int  g_lt_n;                           /* this frame's lights: 0, 1 or 2 */
+static bool g_lt_off;                         /* (the sim's measure: no light at all - the pieces alone) */
+void render_debug_lights_off(bool off) { g_lt_off = off; }
+static int g_lt_mv;                           /* (the counts, this frame) the movers given the flat touch; the lit frond spans' pixels: */
+#ifdef ESP_PLATFORM
+#define LT_SPAN_COUNT(n) ((void)0)                /* (the boards: not counted - only the sim's tests read it) */
+static int g_lt_px_span;
+#elif defined(TANK_P4)
+#define LT_SPAN_COUNT(n) (t_vk->lt_px_span += (n))   /* (each core's own: THE GRASS ON TWO CORES lights fronds on both at once) */
+#define g_lt_px_span (g_vk[0].lt_px_span + g_vk[1].lt_px_span)
+#else
+#define LT_SPAN_COUNT(n) (g_lt_px_span += (n))
+static int g_lt_px_span;
+#endif
+void render_night_light_counts(int *span_px, int *movers) { *span_px = g_lt_px_span; *movers = g_lt_mv; }
+#define MV_TINT 80                            /* THE MOVERS' TOUCH: the share (%) of the light at a fish's or a critter's centre added to every colour it
+                                                 is drawn in (Strato 11-27 picked B "with fish tint"). At 100 a fish by either piece is as the lantern's
+                                                 old per-pixel light drew it (within 5 of 255 a channel); 80: "nerf the effect a bit" (Strato 11-26) */
+#define g_pk_lx (g_L->lx)
+#define g_pk_ly (g_L->ly)
+#define g_lt_item (g_L->item)
+#define g_pk_k (g_L->k)
+#define g_pk_under_castle (g_L->under)
+#define g_pk_shadows (g_L->shadows)
+#ifdef TANK_P4
+#define g_pk_shade_all (t_vk->pk_shade_all[g_L == &g_lt0 ? 0 : 1])   /* (each core's own: THE GRASS ON TWO CORES draws fronds on both at once) */
+#else
+#define g_pk_shade_all (g_L->shade_all)
+#endif
+#define g_pk_cast (g_L->cast)
+#define g_pk_cast_n (g_L->cast_n)
+#define g_pk_lut (g_L->lut)
+#define g_pk_lut_half (g_L->lut_half)
+#define g_pk_lut_shade (g_L->lut_shade)
+/* every light at once: a statement for the current record, then for the second (the record left as it was) */
+#define LT_EACH(...) do { lt_t *s_ = g_L; __VA_ARGS__; if (g_lt_n > 1) { g_L = lt1(); __VA_ARGS__; } g_L = s_; } while (0)
+#define LT_Z (g_pk_k >= 0 ? g_pc[g_pk_k].z : DECOR_Z_BACK)
 /* the light by squared distance, 128 steps: its RGB in 8 bits (the bake's
  * dithered water) and packed as 565 increments in g_pk_lut - 256 bytes of
  * internal RAM, looked up thousands of times a frame (a PSRAM table cost
  * cache misses across the whole render) */
-static uint16_t g_pk_lut[128], g_pk_lut_shade[128], g_pk_lut_half[128];   /* ... the spill where something stands in its way, and a half step at a shadow's soft edge */
 #define PK_HALF 0.55f
-static bool g_pk_lut_ok;
 /* the castle in the way (2026-10-17, Strato: "the castle should block the
  * pumpkin's glow"): with the lantern BEHIND a castle IN FRONT, the castle's
  * silhouette is a shadow - its stone takes PK_SPILL of the light (the water
@@ -2197,13 +2273,13 @@ static bool g_pk_lut_ok;
  * and a fish passing it is lit. pk_shaded says which, in the frame's
  * coordinates (defined with the castle, below). */
 #define PK_SPILL 0.22f
-static bool g_pk_under_castle;                /* the castle stands over the lantern: its silhouette's rules */
+
 /* THE PIECES (2026-10-17): the castle, the coral, the cluster and the pumpkin
  * are one list, back to front (tank_decor_order: depth, then rank); render.c
  * paints that list and nothing else decides who covers whom. Declared here,
  * defined with the pieces below. */
 static int  g_npc;                            /* this frame's pieces */
-static int  g_pk_k = -1;                      /* the lantern's index in the list, -1 = none */
+static int  g_st_k = -1;                      /* the piece pk_store is drawing for (the lantern or the tree, 0.4.4): what covers it is the pieces above IT */
 static int  g_clip_k = -1;                    /* an overlay (a crown, the candle) of piece g_clip_k is being drawn: the pieces above it cover it */
 static bool g_cst_clip;                       /* the castle is being painted again inside a box (render_tank's live pass, 0.3.9): castle_put skips the rest */
 static int  g_cst_clip_x0, g_cst_clip_y0, g_cst_clip_x1, g_cst_clip_y1;
@@ -2217,38 +2293,39 @@ static bool pc_covered_above(int k, int x, int y);
  * sand under its footprint (g_pk_cast, read by pk_shade): dark under a
  * solid piece, the spill under a grass bed (light leaks between the
  * blades), and never on the lantern's own patch of sand */
-static bool g_pk_shadows;                     /* the lantern is BEHIND and lit: pk_shade has a say */
-#ifndef TANK_P4
-static bool g_pk_shade_all;                   /* what is being drawn stands in front of the lantern */
-#endif
-#define PK_CAST_MAX (VEG_BEDS_MAX * 4 + 2)
-static struct { short x0, x1; signed char level; } g_pk_cast[PK_CAST_MAX];
-static int g_pk_cast_n;
 #define PK_FLOOR_Y (TANK_BOT - 18)            /* below this the sand begins (its top varies by a few px) */
 static int  pk_shade(int x, int y);           /* 0 = lit, 1 = half, 2 = the spill, 3 = dark */
 static void pk_rgb8(int i, int *r, int *g, int *b) {
     float d = sqrtf((i + 0.5f) / 128.0f), a = 0.88f * powf(1 - d, 1.7f);   /* a long soft tail: the neighbours catch it */
+    if (g_lt_item == 12) {                                /* the tree's (0.4.4): softer and whiter than the candle - small warm bulbs */
+        a = 0.50f * powf(1 - d, 2.0f);
+        *r = (int)(a * (176 - 60 * d)); *g = (int)(a * (138 - 10 * d)); *b = (int)(a * (78 + 20 * d)); return;
+    }
     *r = (int)(a * (196 - 84 * d)); *g = (int)(a * (116 - 4 * d)); *b = (int)(a * (34 + 22 * d));
 }
 static void pk_lut_fill(void) {
-    if (g_pk_lut_ok) return;
+    const int k_ = lt_slot(g_L->item);
+    g_L->lut = g_lt_tab[k_][0]; g_L->lut_half = g_lt_tab[k_][1]; g_L->lut_shade = g_lt_tab[k_][2];
+    if (g_lt_tab_ok[k_]) return;
+    uint16_t *lut = g_lt_tab[k_][0], *lut_half = g_lt_tab[k_][1], *lut_shade = g_lt_tab[k_][2];
     for (int i = 0; i < 128; i++) {
         int r, g, b; pk_rgb8(i, &r, &g, &b);
-        g_pk_lut[i] = (uint16_t)((r >> 3) << 11 | (g >> 2) << 5 | (b >> 3));
+        lut[i] = (uint16_t)((r >> 3) << 11 | (g >> 2) << 5 | (b >> 3));
         int hr = (int)(r * PK_HALF), hg = (int)(g * PK_HALF), hb = (int)(b * PK_HALF);
-        g_pk_lut_half[i] = (uint16_t)((hr >> 3) << 11 | (hg >> 2) << 5 | (hb >> 3));
+        lut_half[i] = (uint16_t)((hr >> 3) << 11 | (hg >> 2) << 5 | (hb >> 3));
         r = (int)(r * PK_SPILL); g = (int)(g * PK_SPILL); b = (int)(b * PK_SPILL);
-        g_pk_lut_shade[i] = (uint16_t)((r >> 3) << 11 | (g >> 2) << 5 | (b >> 3));
+        lut_shade[i] = (uint16_t)((r >> 3) << 11 | (g >> 2) << 5 | (b >> 3));
     }
-    g_pk_lut_ok = true;
+    g_lt_tab_ok[k_] = true;
 }
-static inline int pk_light_i(int x, int y) {      /* the table step at (x, y), -1 = outside the light */
+static inline int pk_light_i(int x, int y) {      /* the table step at (x, y), -1 = outside the light (or no light) */
+    if (g_pk_lx < 0) return -1;
     int dx = x - g_pk_lx, dy = y - g_pk_ly;
     if (dx <= -PK_HALO_R || dx >= PK_HALO_R || dy <= -PK_HALO_RY || dy >= PK_HALO_RY) return -1;
     int i = (dx * dx + (dy * dy * PK_DY_K >> 8)) * PK_LUT_K >> 17;
     return i < 128 ? i : -1;
 }
-static inline uint32_t pk_light_at(int x, int y) {
+static inline uint32_t pk_light_at1(int x, int y) {
     int i = pk_light_i(x, y);
     if (i < 0) return 0;
     int sh = g_pk_shadows ? pk_shade(x, y) : 0;
@@ -2259,7 +2336,59 @@ static inline uint16_t px_lit(uint16_t v, uint32_t l) {   /* a 565 colour plus t
     int r = (v >> 11) + (int)(l >> 11), g = ((v >> 5) & 63) + (int)((l >> 5) & 63), b = (v & 31) + (int)(l & 31);
     return (uint16_t)((r > 31 ? 31 : r) << 11 | (g > 63 ? 63 : g) << 5 | (b > 31 ? 31 : b));
 }
+/* two lights over one pixel: a SCREEN of the two (each channel a + b - a*b/max) - never past the brighter's twice, never a seam */
+static inline uint32_t lt_screen(uint32_t a, uint32_t b) {
+    if (!a) return b;
+    if (!b) return a;
+    int ra = a >> 11, ga = (a >> 5) & 63, ba = a & 31, rb = b >> 11, gb = (b >> 5) & 63, bb = b & 31;
+    int r = ra + rb - ra * rb / 31, g = ga + gb - ga * gb / 63, bl = ba + bb - ba * bb / 31;
+    return (uint32_t)((r << 11) | (g << 5) | bl);
+}
+static inline uint32_t lt_scale(uint32_t l, int pct) {        /* a light's 565 increments, pct % of them */
+    return (uint32_t)((((l >> 11) * pct / 100) << 11) | ((((l >> 5) & 63) * pct / 100) << 5) | ((l & 31) * pct / 100));
+}
+static inline uint32_t pk_light_at(int x, int y) {
+    uint32_t l = pk_light_at1(x, y);
+    if (g_lt_n > 1) { lt_t *s_ = g_L; g_L = lt1(); uint32_t m = g_L->lx >= 0 ? pk_light_at1(x, y) : 0; g_L = s_; l = lt_screen(l, m); }
+    return l;
+}
 #define PK_LIGHT_PX(p, x, y) do { if (g_pk_lx >= 0) { uint32_t _l = pk_light_at((x), (y)); if (_l) *(p) = FB_SWAP16(px_lit(FB_SWAP16(*(p)), _l)); } } while (0)
+/* THE SMALL LIVE THINGS IN THE LIGHT (0.4.4, the review of tree-044): the pellets, the bubbles, the airstone, the volcano's crater bubbles
+   and the coral's and the cluster's crowns
+   take the night light per pixel, as the lantern's sweep of the moved pixels gave it them until 0.4.4 (a fish or a critter takes the
+   movers' flat touch instead). Their box is kept as it was (lt_snap_begin), they are drawn, and every pixel of it that changed takes
+   the light at that pixel once (lt_snap_end) - the frame's own, a scene cache's frame only, a box a light reaches */
+#define LT_SNAP_W 48
+#define LT_SNAP_H 40
+static uint16_t *lt_snap_buf(void);            /* (the decor scratch's: defined with it, below) */
+static const uint16_t *g_ls_fb;                   /* this frame's framebuffer while a light is lit (NULL: none - pages, icons, the bare path) */
+static int  g_ls_x0, g_ls_y0, g_ls_w, g_ls_h; static bool g_ls_on;
+static bool lt_box_lit(int x0, int y0, int x1, int y1) {
+    for (int k = 0; k < g_lt_n; k++) { const lt_t *L = k ? lt1() : &g_lt0;
+        if (L->lx >= 0 && x1 > L->lx - PK_HALO_R && x0 < L->lx + PK_HALO_R && y1 > L->ly - PK_HALO_RY && y0 < L->ly + PK_HALO_RY) return true; }
+    return false;
+}
+static void lt_snap_begin(ctx_t *c, int x0, int y0, int x1, int y1) {
+    g_ls_on = false;
+    if (!g_ls_fb || c->fb != g_ls_fb || c->ox || c->oy) return;
+    x0 = x0 < 0 ? 0 : x0; y0 = y0 < 0 ? 0 : y0; x1 = x1 > TANK_W - 1 ? TANK_W - 1 : x1; y1 = y1 > TANK_H - 1 ? TANK_H - 1 : y1;
+    if (x1 - x0 + 1 > LT_SNAP_W) x1 = x0 + LT_SNAP_W - 1;
+    if (y1 - y0 + 1 > LT_SNAP_H) y1 = y0 + LT_SNAP_H - 1;
+    if (x1 < x0 || y1 < y0 || !lt_box_lit(x0, y0, x1, y1)) return;
+    g_ls_x0 = x0; g_ls_y0 = y0; g_ls_w = x1 - x0 + 1; g_ls_h = y1 - y0 + 1;
+    for (int y = 0; y < g_ls_h; y++) memcpy(&lt_snap_buf()[y * LT_SNAP_W], &c->fb[(y0 + y) * c->stride + x0], (size_t)g_ls_w * 2);
+    g_ls_on = true;
+}
+static void lt_snap_end(ctx_t *c) {
+    if (!g_ls_on) return;
+    g_ls_on = false;
+    lt_t *s_ = g_L; g_L = &g_lt0;
+    for (int y = 0; y < g_ls_h; y++) {
+        uint16_t *row = &c->fb[(g_ls_y0 + y) * c->stride + g_ls_x0]; const uint16_t *was = &lt_snap_buf()[y * LT_SNAP_W];
+        for (int x = 0; x < g_ls_w; x++) if (row[x] != was[x]) { uint32_t l = pk_light_at(g_ls_x0 + x, g_ls_y0 + y); if (l) row[x] = FB_SWAP16(px_lit(FB_SWAP16(row[x]), l)); }
+    }
+    g_L = s_;
+}
 
 /* a span that is FINAL: blended, then vignetted right here, and NOT marked
  * dirty, so the re-apply sweep never touches it (scene cache mode only) */
@@ -2315,6 +2444,7 @@ static inline void span_final(ctx_t *c, int x0, int x1, int y, const src_t *s, i
        per span and fronds are vertical, which was most of the frond cost */
     int a = g_veg_bench_dry >= 2 ? 0 : vig_alpha_span(xc, y);
     uint32_t l = g_pk_lx >= 0 ? pk_light_at(xc, y) : 0;   /* the lantern's light, one per span likewise */
+    if (l) LT_SPAN_COUNT(x1 - x0 + 1);
     if (l || a) dirty_clear_span(x0, x1, y);    /* lit here: a fish under it must not be lit again by the dirty pass; in the vignette's ring: a crab or a
                                                    fish under it must not have the sweep dim this span a second time (2026-10-24, the watch: a front
                                                    bed's fronds a deeper green over the crab backed into the castle; the matrix) */
@@ -2379,7 +2509,7 @@ static int bed_z(const tank_t *t, int b) { return tank_bed_z(t, b); }   /* BACK 
  * for it (pieces_build sets them from the tank's depths; 0 with no piece).
  * The castle's native line is the back line, the cell sprites' (the coral,
  * the cluster, the lantern) 6 px under it (sunk into the pebbles). */
-static int g_dz_castle, g_dz_coral, g_dz_cl, g_dz_pk, g_dz_vo;
+static int g_dz_castle, g_dz_coral, g_dz_cl, g_dz_pk, g_dz_vo, g_dz_tr;
 static inline int decor_dz(int z, int native_fy) { return DECOR_FY(z) - native_fy; }
 /* and its HAZE with the water: BEHIND a little more, IN FRONT a little less (the
  * same shift says which: the back line's is 0 or -6, the front line's +8 or +2) */
@@ -2446,6 +2576,7 @@ static inline void span_final2(ctx_t *c, int x0, int x1, int y, uint16_t v0, uin
     TOUCH_SPAN(c, x0, x1, y); TOUCH_SPAN(c, x0, x1, y - 1);
     int a = vig_alpha_span(xc, y);
     uint32_t l = g_pk_lx >= 0 ? pk_light_at(xc, y) : 0;
+    if (l) LT_SPAN_COUNT(2 * (x1 - x0 + 1));
     if (l || a) { dirty_clear_span(x0, x1, y); dirty_clear_span(x0, x1, y - 1); }   /* (as span_final: lit or in the ring, nothing dirty stays under a final pair) */
     uint16_t w0 = FB_SWAP16(l ? px_lit(v0, l) : v0), w1 = FB_SWAP16(l ? px_lit(v1, l) : v1);
     uint16_t *p = &CTX_PX(c, x0, y), *q = &CTX_PX(c, x0, y - 1);
@@ -2489,7 +2620,12 @@ static inline void veg_put_run(ctx_t *c, int x0, int x1, int y, const src_t *s, 
     if (g_veg_bench_dry >= 3) return;
     bg_mark(x0, x1, y);
     if (final) span_final(c, x0, x1, y, s, 255);
-    else span(c, x0, x1, y, s, 255);                 /* (not final: marked, the sweep vignettes it) */
+    else if (g_pk_lx >= 0) {                         /* (not final: marked, the sweep vignettes it) - lit here, one light per span as span_final's
+                                                        (0.4.4: the moved pixels' light sweep that lit it is gone) */
+        const uint32_t l = pk_light_at((x0 + x1) >> 1, y);
+        if (l) { src_t sl = *s; sl.v = px_lit(s->v, l); sl.r = (sl.v >> 11) << 3; sl.g = ((sl.v >> 5) & 63) << 2; sl.b = (sl.v & 31) << 3; LT_SPAN_COUNT(x1 - x0 + 1); span(c, x0, x1, y, &sl, 255); }
+        else span(c, x0, x1, y, s, 255);
+    } else span(c, x0, x1, y, s, 255);
     veg_rim_shade(c, x0, x1, y);
 }
 static inline void veg_span_runs(ctx_t *c, int x0, int x1, int y, const src_t *s, bool final);
@@ -3105,7 +3241,8 @@ static void castle_span(const cst_t *k, int lx0, int lx1, int y, int mode, float
 static void castle_torch(const cst_t *k, int lxc) {
     const int yc = CASTLE_TORCH_Y, r0 = yc - (CASTLE_FY - CASTLE_ROWS);
     const bool night = g_castle_dim < 0.99f;
-    const float dim = g_castle_dim;
+    const float dim = g_castle_dim < 0 ? 1.0f : g_castle_dim;     /* (0.4.4: -1 = not baked yet - the shape fill's pass, which keeps no colour;
+                                                                      a negative dim into rgb565 was undefined behavior, UBSan on Bananna's tank) */
     for (int y = yc + 6; y <= yc + 12; y++) {                      /* the bracket: a cup, a stem to the wall */
         const int half = y <= yc + 8 ? 4 : 1;
         for (int lx = lxc - half; lx <= lxc + half; lx++)
@@ -3348,6 +3485,13 @@ static int      g_coral_dzk = 99;
 #define PK_CW   44
 #define PK_CH   41
 #define PK_N    16
+#define TR_CELL 2                                 /* the festive tree (0.4.4 preview, below): a 2 px cell sprite like the lantern's */
+#define TR_CW   36
+#define TR_CH   45
+#define TR_W    (TR_CW * TR_CELL)
+#define TR_H    (TR_CH * TR_CELL)
+#define TR_TONES 32
+#define TR_GLOW_MAX 700                           /* its lit cells (the lights, their glow on the boughs, the star): redrawn every frame */
 #define VO_CELL 2                                 /* the bubble volcano (0.3.9, below): a 2 px cell sprite like the lantern's */
 #define VO_CW   92
 #define VO_CH   104
@@ -3368,7 +3512,7 @@ typedef struct {
     uint16_t cl_row[CL_TONES][CL_H];
     int8_t   cl_sd[CL_CH][CL_CW];
     uint8_t  cl_dp[CL_CH][(CL_CW + 7) / 8];
-    uint32_t pm[5][VO_H + 4][(CASTLE_MASK_W + 31) / 32];           /* the pieces' masks (2026-10-17): what each piece covers, by its ITEM's slot (pc_mslot:
+    uint32_t pm[6][VO_H + 4][(CASTLE_MASK_W + 31) / 32];           /* the pieces' masks (2026-10-17): what each piece covers, by its ITEM's slot (pc_mslot:
                                                                       the castle, the coral, the cluster, the pumpkin, the volcano - 0.3.9.4: by its place in
                                                                       the list before, which shifted under a baked piece when a piece ahead of it went live)
                                                                     * in the baked scene (sprite + mound); row 0 = its box's top, bit 0 its left
@@ -3400,6 +3544,11 @@ typedef struct {
     uint8_t  pk_sprite[PK_CH][PK_CW];                       /* the pumpkin lantern's tones, built once */
     uint16_t pk_row[PK_N][PK_CH * PK_CELL];                 /* its rind tones per row, hazed and dimmed */
     uint8_t  pk_body[PK_CH][PK_CW], pk_hole[PK_CH][PK_CW];  /* the build's grids (internal RAM is spoken for) */
+    lt_t     gl_lt[2];                                      /* ... and both as the last frame had them, for the grass loop's bake between frames */
+    int      gl_lt_n;
+    uint8_t  tr_sprite[TR_CH][TR_CW];                       /* the festive tree's tones (0.4.4 preview), built once */
+    uint16_t tr_row[TR_TONES][TR_H];                        /* its bough, trunk and pot tones per row, hazed and dimmed */
+    uint32_t tr_glow[TR_GLOW_MAX];                          /* its lit cells: j << 24 | i << 16 | light << 8 | kind */
     uint8_t  vo_sprite[VO_CH][VO_CW];                       /* the bubble volcano's tones (0.3.9), built once */
     uint16_t vo_row[VO_N][VO_CH * VO_CELL];                 /* its rock tones per row, hazed and dimmed */
     uint16_t vo_glow[VO_GLOW_MAX];                          /* its lava cells (j * VO_CW + i): redrawn every frame */
@@ -3415,6 +3564,8 @@ typedef struct {
                                                              * full-size paint (shelf_build); the modal doubles it */
     uint16_t crit_thumb[6][32 * 32];                        /* the critter shelf's jars (0.4.2): snail, shrimp, urchin, seahorse,
                                                              * crab at rest in theirs, 32 x 32 for the row (crit_jar_build) */
+    uint16_t lt_snap[48 * 40];                              /* THE NIGHT LIGHTS on the small live things (0.4.4): a pellet's, a bubble's or a crown's box
+                                                             * as it was before it was drawn (lt_snap_begin) */
 } decor_scratch_t;
 static decor_scratch_t *g_ds;
 static const uint8_t *g_cr_tn;                    /* the crab's grid as drawn this frame (draw_crab): crab_covers reads it */
@@ -3427,9 +3578,17 @@ static float g_pk_dim = -1;                       /* the dim its rind rows were 
 static int   g_pk_dzk = 99;                       /* and the shift (its depth) */
 size_t render_decor_scratch_size(void) { return sizeof(decor_scratch_t); }
 static float g_sng_heading;
-void   render_set_decor_scratch(void *buf) { g_ds = (decor_scratch_t *)buf; if (g_ds) memset(g_ds, 0, sizeof *g_ds); g_castle_shape = 0; g_castle_dim = -1; g_cr_tn = NULL; g_coral_q = -1; g_coral_rgb = 1; g_sng_heading = 1e9f; g_pk_built = false; g_pk_dim = -1; }
-static inline decor_scratch_t *ds(void) { if (!g_ds) g_ds = (decor_scratch_t *)calloc(1, sizeof(decor_scratch_t)); return g_ds; }
+static bool  g_tr_built;                          /* (the festive tree's sprite is in the scratch: below) */
+static float g_tr_dim;
+static void ds_lights_init(decor_scratch_t *d) {  /* a fresh scratch's light records: none lit, no table filled (0.4.4) */
+    for (int i = 0; i < 2; i++) { d->gl_lt[i].lx = -1; d->gl_lt[i].k = -1; }
+    d->gl_lt_n = 0;
+}
+void   render_set_decor_scratch(void *buf) { g_ds = (decor_scratch_t *)buf; if (g_ds) { memset(g_ds, 0, sizeof *g_ds); ds_lights_init(g_ds); } g_castle_shape = 0; g_castle_dim = -1; g_cr_tn = NULL; g_coral_q = -1; g_coral_rgb = 1; g_sng_heading = 1e9f; g_pk_built = false; g_pk_dim = -1; g_tr_built = false; g_tr_dim = -1; }
+static inline decor_scratch_t *ds(void) { if (!g_ds) { g_ds = (decor_scratch_t *)calloc(1, sizeof(decor_scratch_t)); if (g_ds) ds_lights_init(g_ds); } return g_ds; }
 static uint32_t (*castle_front(void))[224 / 32] { return ds()->castle_front; }
+static lt_t *lt1(void) { return &g_lt1; }
+static uint16_t *lt_snap_buf(void) { return ds()->lt_snap; }
 static uint32_t *castle_w(void) { return ds()->castle_w; }
 /* the bake of a piece IN FRONT records what it covers (bake_scene sets these) */
 static uint32_t *g_rec; static int g_rec_x0, g_rec_y0, g_rec_w, g_rec_rows, g_rec_wpr;
@@ -3569,6 +3728,7 @@ static void draw_crown(ctx_t *c, float ox, float oy, int n_t, float a0, float a1
     *bx0 = *by0 = 1 << 20; *bx1 = *by1 = -1;
     if (n_t < 1) return;
     uint32_t bead = mix(pale, 0xffffff, 0.55f);
+    lt_snap_begin(c, (int)(ox - len) - 2, (int)(oy - len) - 2, (int)(ox + len) + 2, (int)oy + 2);   /* (the night light on it, 0.4.4) */
     for (int k = 0; k < n_t; k++) {
         float a = n_t == 1 ? (a0 + a1) * 0.5f : a0 + (a1 - a0) * k / (n_t - 1);
         float sway = 0.22f * fast_sin(clock * 1.3f + (k + seed) * 0.9f);
@@ -3591,6 +3751,7 @@ static void draw_crown(ctx_t *c, float ox, float oy, int n_t, float a0, float a1
             lx = x; ly = y;
         }
     }
+    lt_snap_end(c);
     if (*bx1 >= *bx0) { *bx0 -= 1; *by0 -= 1; *bx1 += 1; *by1 += 1; }
 }
 static void draw_coral_crown(ctx_t *c, int cx, uint32_t rgb, float growth, float clock,
@@ -4011,6 +4172,23 @@ static int pk_shade(int x, int y) {
     }
     return lvl;
 }
+/* (0.4.4) THE CASTLE's SHADOW ON THE SAND, its side edges softened in the halo's bake (the review of tree-044: Strato's rule of 10-17
+   stands - the sand in front of a castle before the lantern is dark to the glass; only the shadow's two sides fade over a few px
+   instead of the 3 px step, so no straight-edged block on the bowl's deep floor). -1: not there - pk_shade's steps, as 0.4.3; else
+   the light's share 0..256 */
+#define PK_CS_SOFT 4
+static int pk_castle_side(int x, int y) {
+    if (!g_pk_under_castle || y <= CASTLE_FY) return -1;
+    int alx = x - g_castle_cx - g_castle_off; if (alx < 0) alx = -alx;
+    if (alx <= g_castle_hw || alx > g_castle_hw + 3 + PK_CS_SOFT) return -1;       /* under the footing: dark, as 0.4.3 (pk_shade's 3) */
+    const int m = (alx - g_castle_hw) * 256 / (4 + PK_CS_SOFT);                      /* a ramp from the footing's edge to a few px past 0.4.3's step */
+    if (alx <= g_castle_hw + 3) return m;                                            /* 0.4.3's 3 px step: the castle's alone (it returned before any cast) */
+    int lvl = 0;                                                                     /* past it, as 0.4.3: what a cast on the sand there says - the darker of the two */
+    if (y > PK_FLOOR_Y)
+        for (int k = 0; k < g_pk_cast_n && lvl < 3; k++) if (x >= g_pk_cast[k].x0 - 3 && x <= g_pk_cast[k].x1 + 3) { int l = g_pk_cast[k].level; if (l == 3 && (x < g_pk_cast[k].x0 || x > g_pk_cast[k].x1)) l = 2; if (l > lvl) lvl = l; }
+    static const int STEP[4] = { 256, (int)(256 * PK_HALF), (int)(256 * PK_SPILL), 0 };
+    return m < STEP[lvl] ? m : STEP[lvl];
+}
 /* the floor casts for this frame: a (clamped) span of sand each, in front of
  * the lantern BEHIND. A bed's is the spill, minus the lantern's own patch. */
 static void pk_cast_add(int x0, int x1, int level) {
@@ -4018,19 +4196,22 @@ static void pk_cast_add(int x0, int x1, int level) {
     g_pk_cast[g_pk_cast_n].x0 = (short)x0; g_pk_cast[g_pk_cast_n].x1 = (short)x1; g_pk_cast[g_pk_cast_n].level = (signed char)level; g_pk_cast_n++;
 }
 static void pk_casts_pieces(const tank_t *t, int px0, int px1);   /* (with the pieces, below) */
+#define PK_CAST_EDGE 5                                         /* the half step either side of the lantern's patch (0.4.3's) */
 static void pk_casts(const tank_t *t, int pkx) {
     g_pk_cast_n = 0;
-    int px0 = pkx - PUMPKIN_HALF_W, px1 = pkx + PUMPKIN_HALF_W;      /* the lantern's own patch of sand: lit, a 5 px half step either side */
-    bool grass_above = g_pk_k >= 0 && tank_decor_z(t, 8) == DECOR_Z_BACK;   /* the grass beds stand in front of a lantern BEHIND */
+    const int lhw = g_lt_item == 12 ? TREE_HALF_W : PUMPKIN_HALF_W;
+    int px0 = pkx - lhw, px1 = pkx + lhw;                          /* the lantern's own patch of sand: lit, a 5 px half step either side */
+    bool grass_above = g_pk_k >= 0 && tank_decor_z(t, g_lt_item) == DECOR_Z_BACK;   /* the grass beds stand in front of a lantern BEHIND */
     for (int b = 0; b < tank_veg_beds(t); b++) {
-        if (b == 3 ? !tank_decor_above(t, 0, 8) : !grass_above) continue;    /* (the sword plant: by its own rank) */
+        if (b == 3 ? !tank_decor_above(t, 0, g_lt_item) : !grass_above) continue;    /* (the sword plant: by its own rank) */
         float x0, x1; tank_veg_bed(t, b, &x0, &x1, NULL, NULL);
         int a = (int)x0, z = (int)x1;
-        if (z < px0 - 5 || a > px1 + 5) { pk_cast_add(a, z, 2); continue; }
-        if (a < px0 - 5) pk_cast_add(a, px0 - 6, 2);
-        pk_cast_add(px0 - 5 > a ? px0 - 5 : a, px0 - 1, 1);
-        pk_cast_add(px1 + 1, px1 + 5 < z ? px1 + 5 : z, 1);
-        if (z > px1 + 5) pk_cast_add(px1 + 6, z, 2);
+        const int e = PK_CAST_EDGE;
+        if (z < px0 - e || a > px1 + e) { pk_cast_add(a, z, 2); continue; }
+        if (a < px0 - e) pk_cast_add(a, px0 - e - 1, 2);
+        pk_cast_add(px0 - e > a ? px0 - e : a, px0 - 1, 1);
+        pk_cast_add(px1 + 1, px1 + e < z ? px1 + e : z, 1);
+        if (z > px1 + e) pk_cast_add(px1 + e + 1, z, 2);
     }
     pk_casts_pieces(t, px0, px1);
 }
@@ -4043,13 +4224,22 @@ enum { GUARD_CRAB = 1, GUARD_SNAIL = 2, GUARD_URCHIN = 4, GUARD_OCTO = 8 };
 static bool octo_covers(int x, int y);                     /* (below: the octopus prototype, as painted this frame) */
 static unsigned g_guard_who;                              /* ... which of them */
 static bool slot_covers(int x, int y);
+#ifdef TANK_P4
+static __thread const tank_t *g_crg_pin;             /* (each core's own, as t_crg) */
+static __thread bool g_pks_none_above;
+#else
+static const tank_t *g_crg_pin;
+static bool g_pks_none_above;                        /* (an overlay's own box meets no piece ranked above it: draw_tree_lights, per frame) */
+#endif
+static unsigned guard_box_who(const tank_t *t, unsigned who, int x0, int y0, int x1, int y1);   /* (with the critters, below) */
+static bool pc_box_above(int k, int x0, int y0, int x1, int y1);                                /* (with the pieces, below) */
 static inline void pk_store(ctx_t *c, int x, int y, uint16_t v, bool final) {
     if (!CTX_IN(c, x, y) || under_bg(x, y)) return;
-    if (g_pk_k >= 0 && !g_baking && pc_covered_above(g_pk_k, x, y)) return;   /* under a piece above it (the castle's stone, a coral IN FRONT, ...) - never
+    if (g_st_k >= 0 && !g_baking && !g_pks_none_above && pc_covered_above(g_st_k, x, y)) return;   /* under a piece above it (the castle's stone, a coral IN FRONT, ...) - never
                                                                     in the bake: there the pieces above are painted after it, and their masks are still the LAST bake's
                                                                     (a coral or a cluster a growth step smaller left a hole the water showed through: bake_scene) */
     if (g_guard && slot_covers(x, y)) return;                    /* a critter in the front slot before the lantern: its face stays under it */
-    if (bed_over(g_pk_k, x, y)) return;                          /* the sword plant ranked above it: its leaves stay over the face */
+    if (bed_over(g_st_k, x, y)) return;                          /* the sword plant ranked above it: its leaves stay over the face */
     if (keep_at(x, y)) return;                                   /* a fish in front of the pieces (SWIM DEPTH phase 2) */
     uint16_t *p = &CTX_PX(c, x, y);
     rec_px(x, y);
@@ -4061,6 +4251,319 @@ static inline void pk_store(ctx_t *c, int x, int y, uint16_t v, bool final) {
         if (g_dirty) g_dirty[y * DIRTY_WORDS_PER_ROW + (x >> 5)] &= ~(1u << (x & 31));
     } else dirty_px(x, y);
 }
+/* two pixels side by side, x and x + 1 on row y, the same colour: exactly pk_store(x) and pk_store(x + 1), with each mask word and the
+   vignette's alpha read once for the pair (0.4.4, the festive tree's lights: ~1,300 pixels a frame in 2 x 2 cells). A critter to guard
+   and a piece above are asked a pixel at a time, as there; the bake's record, a pair across a vignette step or the frame's edge go to pk_store */
+static inline void pk_store2(ctx_t *c, int x, int y, uint16_t v, bool final) {
+    if ((x & 7) == 7 || !final || g_rec || !CTX_IN(c, x, y) || !CTX_IN(c, x + 1, y)) {
+        pk_store(c, x, y, v, final); pk_store(c, x + 1, y, v, final); return;
+    }
+    const int wi = y * DIRTY_WORDS_PER_ROW + (x >> 5), sh = x & 31;      /* (x & 7 < 7: both pixels in one word, one vignette step) */
+    unsigned skip = (under_bg(x, y) ? 1u : 0u) | (under_bg(x + 1, y) ? 2u : 0u);
+    if (g_st_k >= 0 && !g_baking && !g_pks_none_above) skip |= (pc_covered_above(g_st_k, x, y) ? 1u : 0u) | (pc_covered_above(g_st_k, x + 1, y) ? 2u : 0u);
+    if (g_guard) skip |= (slot_covers(x, y) ? 1u : 0u) | (slot_covers(x + 1, y) ? 2u : 0u);
+    if (g_bedm_on && g_st_k >= 0 && g_st_k < 32 && (g_bed_over_k >> g_st_k & 1)) skip |= (g_bedm[wi] >> sh) & 3u;   /* bed_over */
+    if (g_keep_on) skip |= (g_keep[wi] >> sh) & 3u;                                                                  /* keep_at */
+    if (skip == 3) return;
+    if (y != g_pkv_y || (x >> 3) != g_pkv_x) { g_pkv_y = y; g_pkv_x = x >> 3; g_pkv_a = vig_alpha((x & ~7) + 4, y); }
+    uint16_t *p = &CTX_PX(c, x, y);
+    uint32_t clr = 0;
+    if (!(skip & 1)) { p[0] = FB_SWAP16(v); TOUCH_PX(c, x, y); if (g_pkv_a) px_darken(p, g_pkv_a); clr |= 1u << sh; }
+    if (!(skip & 2)) { p[1] = FB_SWAP16(v); TOUCH_PX(c, x + 1, y); if (g_pkv_a) px_darken(p + 1, g_pkv_a); clr |= 2u << sh; }
+    if (g_dirty) g_dirty[wi] &= ~clr;
+}
+/* ---- the festive tree, procedural (0.4.4, SD_ITEM_TREE, item 12: the second seasonal piece - its look approved by Strato
+ * 11-25 at tree-044 07b391bd; working-assets/christmas-tree/christmas-tree-mockup.png; docs/festive-tree.md) ----
+ * A plump little fir in a terracotta pot: three tiers of boughs, each skirt
+ * hanging over the one below (the lower tier dark in its shade), needle
+ * strokes running down and out from the trunk, light green tips on the lit
+ * edges, a gold five-point star on top, a short trunk and a pot with a lighter
+ * rim, and no outline: like every piece, each part's own tones run to its edge. Built ONCE as a tone sprite on the lantern's 2 px cell grid (TR_CW x
+ * TR_CH); light from the upper left like every piece.
+ * The ornaments are the LIGHTS: six balls, red and gold, each twinkling on its
+ * own slow rhythm (periods 2.9..5.3 s, out of step), as a change of BRIGHTNESS
+ * (0.55..1.0 of full by day, 0.40..1.0 by night) - it reads without the hue. With the tank light off they
+ * glow: their own tones, no night dim, and a soft ring of their light on the
+ * boughs round each one (2.5 cells out), plus the lantern's still night light
+ * on the tank round the tree, softer and whiter than the candle's.
+ * Per frame: the body is baked; only the lit cells - the six balls, their
+ * glow rings and the star - are redrawn (render_pumpkin_px says how many),
+ * from a list built with the sprite. The star glints now and then: a small
+ * white sparkle on its upper-left point for ~0.4 s every ~6 s. */
+enum { TR_NONE = 0, TR_OUT, TR_SHADOW, TR_DK, TR_MID, TR_LT, TR_TIP, TR_TRUNK_D, TR_TRUNK, TR_POT_O, TR_POT_D, TR_POT,
+       TR_POT_L, TR_RIM_D, TR_RIM, TR_RIM_L,
+       TR_STAR_O, TR_STAR_D, TR_STAR, TR_STAR_L, TR_STAR_HI,                 /* TR_STAR_O..: lit, redrawn every frame */
+       TR_BALL };                                                             /* TR_BALL + light * 4 + shade: a light's cells */
+#define TR_EMIT  TR_STAR_O
+#define TR_FY    (TANK_BOT - 14 + DECOR_SINK + g_dz_tr)                      /* the base, sunk into the pebbles (the lantern's line); on its depth's line */
+#define TR_AX    18.0f                                                        /* the trunk's column, in cells */
+#define TR_NL    6                                                            /* the lights */
+#define TR_LIGHT_Y (TR_FY - 42)                                               /* where the night light leaves: the middle of the boughs */
+static const uint32_t TR_RGB[TR_EMIT] = {
+    0, 0x08241f, 0x0f3a30, 0x1a5e45, 0x288a5a, 0x48ba76, 0x92e8a2,
+    0x4a2c18, 0x704426, 0x4a1c0e, 0x8c3a1c, 0xb4522c, 0xd8774a, 0x9c4426, 0xcc6a40, 0xf0a070 };
+static const uint32_t TR_STAR_RGB[5] = { 0x6a4808, 0xc88a10, 0xf0b828, 0xffde58, 0xfff6c8 };
+static const uint32_t TR_STAR_NIGHT[5] = { 0x8a6010, 0xe8a820, 0xffcc3c, 0xffe878, 0xfffbe0 };
+static const uint32_t TR_BALL_RGB[2][4] = { { 0x8a0e18, 0xe8262e, 0xff6a58, 0xffeee6 },      /* red: edge, body, lit, gleam */
+                                            { 0x8e5a06, 0xf0b018, 0xffda4c, 0xfffae0 } };    /* gold */
+static const uint32_t TR_GLOW_RGB[2] = { 0xff6a48, 0xffc848 };                                 /* each one's light on the boughs */
+/* the lights: centre (cells, x from the left, y up from the base), red 0 / gold 1, their rhythm */
+static const struct { float x, y; uint8_t gold; float period, phase; } TR_LIGHTS[TR_NL] = {
+    { TR_AX + 0.5f, 30.4f, 0, 3.7f, 0.0f },
+    { TR_AX - 5.8f, 22.8f, 1, 4.6f, 2.1f }, { TR_AX + 6.0f, 22.4f, 0, 2.9f, 4.0f },
+    { TR_AX - 10.0f, 14.6f, 0, 5.3f, 1.2f }, { TR_AX + 0.2f, 13.0f, 1, 3.3f, 5.1f }, { TR_AX + 9.8f, 14.8f, 0, 4.1f, 3.0f } };
+#define TR_BALL_R 2.35f
+/* a light's centre on its cell's centre (Strato 11-25: the bottom gold one came out a plain 4 x 4 square - its centre sat on a
+   cell corner, and the others' on other fractions, so one circle made four different shapes): on a cell's centre every ball
+   is the same 5 x 5 disc with its corners cut */
+static inline float tr_light_cx(int b) { return floorf(TR_LIGHTS[b].x) + 0.5f; }
+static inline float tr_light_cy(int b) { return floorf(TR_LIGHTS[b].y) + 0.5f; }
+#define TR_GLOW_R 1.5f                                                       /* the glow ring's reach past the ball, cells */
+/* the tiers, bottom to top: base row, apex row, half-width at the base and at the apex (cells) */
+static const float TR_TB[3] = { 9.8f, 17.6f, 25.4f }, TR_TT[3] = { 21.4f, 29.0f, 35.6f },
+                   TR_TWB[3] = { 17.2f, 14.2f, 10.8f }, TR_TWT[3] = { 4.0f, 3.0f, 1.0f };
+static bool  g_tr_built;
+static float g_tr_dim = -1;
+static int   g_tr_dzk = 99;
+static int   g_tr_cells, g_tr_glow_n;
+static int   g_tr_px_frame;                                                   /* the pixels the last frame's lights redrew */
+/* a tier's bottom edge at dx: scalloped, the sides drooping */
+static float tr_tier_bot(int k, float dx) {
+    float a = fabsf(dx) / TR_TWB[k];
+    return TR_TB[k] - 3.0f * a * a + 0.6f * fabsf(sinf(dx * 0.9f + k));
+}
+/* its half-width at row py: the slope from the apex out, toothed like a fir's boughs (each tooth widest at its foot) */
+static float tr_tier_w(int k, float py, float side) {
+    float t = (TR_TT[k] - py) / (TR_TT[k] - TR_TB[k]);
+    if (t < 0) return -1;
+    float w = TR_TWT[k] + (TR_TWB[k] - TR_TWT[k]) * powf(t > 1 ? 1 : t, 0.72f);
+    float s = py / 2.4f + (side > 0 ? 0.45f : 0.0f) + k * 0.3f;
+    s -= floorf(s);
+    return w + 1.0f * (1 - s) - 0.4f;
+}
+static int tr_tier_at(float dx, float py) {           /* the frontmost tier at a point (the upper skirts hang over the lower), -1 = none */
+    for (int k = 2; k >= 0; k--) {
+        if (py > TR_TT[k] + 0.5f || py < tr_tier_bot(k, dx)) continue;
+        if (fabsf(dx) <= tr_tier_w(k, py, dx)) return k;
+    }
+    return -1;
+}
+/* the star: inside a five-point star of outer radius R, inner r, a point up */
+static bool tr_star_in(float x, float y, float R, float r, float *facet) {
+    float th = atan2f(x, y); if (th < 0) th += TAU;
+    const float sec = TAU / 5;
+    int arm = (int)floorf(th / sec + 0.5f);
+    float phi = th - arm * sec;                           /* -sec/2 .. sec/2 round the arm's line */
+    float rho = sqrtf(x * x + y * y);
+    float a = fabsf(phi);                                  /* the edge from the tip (0, R) to the inner corner (sec/2, r) */
+    float tx = 0, ty = R, ix = r * sinf(sec / 2), iy = r * cosf(sec / 2);
+    float px = rho * sinf(a), py = rho * cosf(a);
+    float cr = (ix - tx) * (py - ty) - (iy - ty) * (px - tx);
+    float ang = arm * sec;                                 /* the arm's facet on that side: lit from the upper left */
+    float nx = sinf(ang + (phi < 0 ? -1 : 1) * 1.5708f), ny = cosf(ang + (phi < 0 ? -1 : 1) * 1.5708f);
+    *facet = -nx * 0.6f + ny * 0.8f + 0.35f * (sinf(ang) * -0.6f + cosf(ang) * 0.8f);
+    return cr <= 0;
+}
+static void tr_build(void) {
+    uint8_t (*sp)[TR_CW] = ds()->tr_sprite;
+    static const float SX = TR_AX, SY = 38.6f, SR = 5.8f, Sr = 3.1f;
+    for (int j = 0; j < TR_CH; j++)
+        for (int i = 0; i < TR_CW; i++) {
+            float px = i + 0.5f, py = (TR_CH - 1 - j) + 0.5f, dx = px - TR_AX;
+            uint8_t t = TR_NONE;
+            float facet;
+            if (tr_star_in(px - SX, py - SY, SR, Sr, &facet)) {
+                float sl = (-(px - SX) * 0.6f + (py - SY) * 0.8f) / SR;          /* lit from the upper left, a bevel down each arm */
+                t = sl + 0.25f * facet > 0.22f ? TR_STAR_L : sl + 0.25f * facet < -0.30f ? TR_STAR_D : TR_STAR;
+            }
+            else {
+                int k = tr_tier_at(dx, py);
+                if (k >= 0) {
+                    float w = tr_tier_w(k, py, dx), h = TR_TT[k] - TR_TB[k];
+                    float out = fabsf(dx) / (w > 1 ? w : 1);                    /* 0 at the trunk .. 1 at the edge: the boughs' tips catch the light */
+                    float lit = -0.70f * dx / (TR_TWB[k] + 1) + 0.45f * (py - (TR_TB[k] + h * 0.45f)) / h + 0.30f * out - 0.12f;
+                    float side = dx < 0 ? -1 : 1;
+                    float v = py + fabsf(dx) * 0.70f;                          /* the needle strokes: down and out from the trunk */
+                    float u = fabsf(dx) - py * 0.6f;
+                    int band = (int)floorf(v / 2.6f);
+                    float sv = v / 2.6f - band, su = u / 5.0f + (chash(band + 40, k * 7 + (side > 0)) & 7) * 0.13f;
+                    bool stroke = sv < 0.40f && su - floorf(su) < 0.8f;
+                    t = lit > 0.10f ? (stroke ? TR_LT : TR_MID) : lit > -0.40f ? (stroke ? TR_MID : TR_DK) : (stroke ? TR_DK : TR_SHADOW);
+                    if (out > 0.72f && stroke && lit > -0.35f) t = lit > 0.0f ? TR_TIP : TR_LT;   /* the needle tips at the edge */
+                    if (k < 2) {                                               /* in the shade of the skirt above */
+                        float ub = tr_tier_bot(k + 1, dx);
+                        if (py > ub - 3.0f && fabsf(dx) < tr_tier_w(k + 1, ub, dx) + 0.5f) t = py > ub - 1.0f ? TR_OUT : py > ub - 2.2f ? TR_SHADOW : (t == TR_TIP || t == TR_LT ? TR_MID : TR_DK);
+                    }
+                } else if (py >= 8.2f && py < 11.6f && fabsf(dx) <= 2.4f) t = dx > 0.6f ? TR_TRUNK_D : TR_TRUNK;   /* the trunk */
+                else if (py >= 6.4f && py < 8.9f && fabsf(dx) <= 8.6f) t = py >= 8.0f ? TR_RIM_L : dx < -5.8f ? TR_RIM_L : dx > 5.0f ? TR_RIM_D : TR_RIM;   /* the pot's rim */
+                else if (py >= 0 && py < 6.4f && fabsf(dx) <= 5.6f + py * 0.3f) {   /* the pot, wider at the top */
+                    float hw = 5.6f + py * 0.3f;
+                    t = py >= 5.4f ? TR_POT_D : dx < -hw + 2.2f ? TR_POT_L : dx > hw - 2.6f ? TR_POT_D : TR_POT;   /* (the rim's shadow on its top row) */
+                    if (dx < -hw + 3.5f && dx > -hw + 2.2f && py > 1.5f && py < 4.6f) t = TR_POT_L;
+                }
+            }
+            sp[j][i] = t;
+        }
+    /* no outline (Strato 11-25: "they do not have strokes around the outer edge"): like the lantern, the castle and the coral,
+       each part's own tones run to its edge */
+    /* the star's gleam: two cells at its heart, upper left */
+    sp[TR_CH - 1 - 38][16] = TR_STAR_HI; sp[TR_CH - 1 - 39][16] = TR_STAR_HI; sp[TR_CH - 1 - 39][17] = TR_STAR_HI;
+    /* the lights, over the boughs: their cells, and the list of what is redrawn a frame */
+    uint32_t *gl = ds()->tr_glow; int n = 0;
+    for (int b = 0; b < TR_NL; b++) {
+        float bx = tr_light_cx(b), by = tr_light_cy(b);
+        for (int j = 0; j < TR_CH; j++)
+            for (int i = 0; i < TR_CW; i++) {
+                float px = i + 0.5f, py = (TR_CH - 1 - j) + 0.5f, ex = px - bx, ey = py - by, d = sqrtf(ex * ex + ey * ey);
+                if (d > TR_BALL_R) continue;
+                float nx = ex / TR_BALL_R, ny = ey / TR_BALL_R, lit = -nx * 0.6f + ny * 0.8f;
+                int sh = d > TR_BALL_R - 0.75f ? (lit > -0.15f ? 1 : 0) : lit > 0.35f ? 2 : 1;
+                if (fabsf(ex + 0.85f) < 0.6f && fabsf(ey - 0.85f) < 0.6f) sh = 3;   /* the gleam, upper left */
+                sp[j][i] = (uint8_t)(TR_BALL + b * 4 + sh);
+            }
+    }
+    for (int j = 0; j < TR_CH; j++)                                     /* the lit cells: balls and the star, then the glow rings round the balls */
+        for (int i = 0; i < TR_CW; i++)
+            if (sp[j][i] >= TR_EMIT && n < TR_GLOW_MAX) gl[n++] = (uint32_t)j << 24 | (uint32_t)i << 16 | 0xff00u | sp[j][i];
+    for (int j = 0; j < TR_CH; j++)
+        for (int i = 0; i < TR_CW; i++) {
+            uint8_t t = sp[j][i];
+            if (!t || t >= TR_EMIT || t >= TR_POT_O) continue;               /* only the boughs catch the light */
+            float px = i + 0.5f, py = (TR_CH - 1 - j) + 0.5f, best = 1e9f; int bb = -1;
+            for (int b = 0; b < TR_NL; b++) {
+                float ex = px - tr_light_cx(b), ey = py - tr_light_cy(b), d = sqrtf(ex * ex + ey * ey) - TR_BALL_R;
+                if (d < best) { best = d; bb = b; }
+            }
+            if (best > TR_GLOW_R || n >= TR_GLOW_MAX) continue;
+            int q = best < 0.8f ? 3 : 2;                   /* the ring's strength: 3 next to the ball */
+            gl[n++] = (uint32_t)j << 24 | (uint32_t)i << 16 | (uint32_t)bb << 8 | (uint32_t)(0x80 | q);
+        }
+    g_tr_glow_n = n;
+    g_tr_cells = 0;
+    for (int j = 0; j < TR_CH; j++) for (int i = 0; i < TR_CW; i++) g_tr_cells += sp[j][i] != TR_NONE;
+    g_tr_built = true;
+}
+static void tr_tint_fill(float dim) {
+    if (g_tr_dim == dim && g_tr_dzk == g_dz_tr) return;
+    bool night = dim < 1.0f;
+    float haze = decor_haze(0.90f, g_dz_tr);
+    float bd = night ? (dim * 1.35f > 1 ? 1 : dim * 1.35f) : 1.0f;            /* the boughs by night: a touch lit by their own lights */
+    for (int r = 0; r < TR_H; r++) {
+        int y = TR_FY - TR_H + r;
+        uint32_t w = water_rgb(y < 0 ? 0 : y >= TANK_H ? TANK_H - 1 : y);
+        for (int k = 1; k < TR_EMIT; k++) ds()->tr_row[k][r] = rgb565(mix(w, TR_RGB[k], haze), k >= TR_POT_O ? dim : bd);
+    }
+    g_tr_dim = dim; g_tr_dzk = g_dz_tr;
+}
+/* a light's level at the clock: a slow swell, 0.45 .. 1.0, its own period and phase - lingering bright, dipping softly */
+static float g_tr_force = -1;                                   /* (the sim: every light held at this level, < 0 = their rhythm) */
+void render_debug_tree_level(float level) { g_tr_force = level; }
+#ifndef ESP_PLATFORM
+static bool g_dbg_tree_late;                                  /* (the sim: the lights drawn again after the animals - H's control) */
+void render_debug_tree_late(bool on) { g_dbg_tree_late = on; }
+#endif
+static float tr_level(int b, float clock, bool night) {
+    if (g_tr_force >= 0) return g_tr_force;
+    float s = 0.5f + 0.5f * fast_sin(clock * TAU / TR_LIGHTS[b].period + TR_LIGHTS[b].phase + 8 * TAU);
+    s = s * s * (3 - 2 * s);
+    return night ? 0.40f + 0.60f * s : 0.55f + 0.45f * s;          /* by day a bauble in the light: it never goes dull */
+}
+static inline uint16_t px565_mix(uint16_t a, uint32_t rgb, float p) {   /* a 565 tone toward a colour */
+    int r = (a >> 11) << 3, g = ((a >> 5) & 63) << 2, b = (a & 31) << 3;
+    /* (signed: rgb is unsigned, and a channel of the tone above the light's - Lagoon's and Reef Walls' boughs over the red light's green -
+       wrapped to ~4e9, times p into the top bits: the flicker round the balls, Strato 11-29; selftest-tree I) */
+    r += (int)(((int)((rgb >> 16) & 255) - r) * p); g += (int)(((int)((rgb >> 8) & 255) - g) * p); b += (int)(((int)(rgb & 255) - b) * p);
+    return (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+}
+/* the lit cells, every frame over the baked body (and in the bake, steady) */
+static void draw_tree_lights(ctx_t *c, int cx, float clock, bool night, bool steady, bool final) {
+    if (!g_tr_built) tr_build();
+    tr_tint_fill(c->dim);
+    float haze = decor_haze(0.95f, g_dz_tr);
+    uint32_t w = water_rgb(TR_FY - TR_H / 2);
+    uint16_t bv[TR_NL][4]; float lv[TR_NL];
+    for (int b = 0; b < TR_NL; b++) {
+        lv[b] = steady ? 0.8f : tr_level(b, clock, night);
+        for (int s = 0; s < 4; s++) {
+            uint32_t col = TR_BALL_RGB[TR_LIGHTS[b].gold][s];
+            float l = s == 3 ? 0.55f + 0.45f * lv[b] : lv[b];                  /* the gleam dims least */
+            if (!night) col = mix(w, col, haze);
+            bv[b][s] = rgb565(col, l);
+        }
+    }
+    uint16_t sv[5];
+    for (int s = 0; s < 5; s++) sv[s] = night ? rgb565(TR_STAR_NIGHT[s], 1.0f) : rgb565(mix(w, TR_STAR_RGB[s], haze), 1.0f);
+    const int x0 = cx - TR_W / 2, y0 = TR_FY - TR_H;
+    const uint32_t *gl = ds()->tr_glow;
+    int drawn = 0;
+    /* ONCE FOR THE TREE'S BOX, NOT A PIXEL AT A TIME (0.4.4, the watch: ~1,300 lit pixels a frame, and pk_store's front-slot guard and
+       the pieces above it asked for each took ~1.5 ms of a frame): a critter whose box misses the tree's, or no piece ranked above it
+       that reaches it, can cover none of its pixels - their tests answer false outside those boxes - so they are left out for this
+       pass, the same pixels drawn. (+4 px: the star's glint) */
+    const tank_t *const guard0 = g_guard; const unsigned who0 = g_guard_who;
+    const int bx0 = x0 - 4, by0 = y0 - 4, bx1 = x0 + TR_W + 3, by1 = TR_FY + 3;
+    if (g_guard) { g_guard_who = guard_box_who(g_guard, who0, bx0, by0, bx1, by1); if (!g_guard_who) g_guard = NULL; }
+    g_pks_none_above = g_st_k >= 0 && !pc_box_above(g_st_k, bx0, by0, bx1, by1);
+    for (int n = 0; n < g_tr_glow_n; n++) {
+        int j = gl[n] >> 24, i = (gl[n] >> 16) & 255, b = (gl[n] >> 8) & 255, k = gl[n] & 255;
+        int x = x0 + i * TR_CELL, y = y0 + j * TR_CELL;
+        if (k & 0x80) {                                                     /* a glow cell: the bough's own tone, lit toward the light */
+            if (!night) continue;
+            float p = (k & 3) * 0.11f * lv[b];
+            uint16_t v0 = px565_mix(ds()->tr_row[ds()->tr_sprite[j][i]][j * TR_CELL], TR_GLOW_RGB[TR_LIGHTS[b].gold], p);
+            uint16_t v1 = px565_mix(ds()->tr_row[ds()->tr_sprite[j][i]][j * TR_CELL + 1], TR_GLOW_RGB[TR_LIGHTS[b].gold], p);
+            pk_store2(c, x, y, v0, final); pk_store2(c, x, y + 1, v1, final);
+        } else {
+            uint16_t v = k >= TR_BALL ? bv[(k - TR_BALL) >> 2][(k - TR_BALL) & 3] : sv[k - TR_STAR_O];
+            pk_store2(c, x, y, v, final); pk_store2(c, x, y + 1, v, final);
+        }
+        drawn += 4;
+    }
+    /* the star's glint: a little four-point sparkle on its upper-left point, ~0.4 s in every ~6.3 s */
+    if (!steady) {
+        float g = clock / 6.3f; g -= floorf(g);
+        if (g < 0.065f) {
+            float a = fast_sin(g / 0.065f * 3.14159f + 8 * TAU);
+            int gx = x0 + (int)((TR_AX - 2.6f) * TR_CELL), gy = TR_FY - (int)(40.6f * TR_CELL);
+            int arm = a > 0.7f ? 3 : a > 0.3f ? 2 : 1;
+            uint16_t hi = rgb565(0xffffff, 1.0f), mid = rgb565(0xfff2c0, 1.0f);
+            pk_store(c, gx, gy, hi, final); drawn++;
+            for (int r = 1; r <= arm; r++) {
+                uint16_t v = r == 1 ? hi : mid;
+                pk_store(c, gx - r, gy, v, final); pk_store(c, gx + r, gy, v, final); pk_store(c, gx, gy - r, v, final); pk_store(c, gx, gy + r, v, final);
+                drawn += 4;
+            }
+        }
+    }
+    g_guard = guard0; g_guard_who = who0; g_pks_none_above = false; g_crg_pin = NULL;
+    g_tr_px_frame = drawn;
+}
+/* the whole tree: the body (boughs, trunk, pot) from its tinted rows, the lights, and a low mound of stones round the pot */
+static void draw_tree(ctx_t *c, int cx, bool night, float clock, bool steady, bool mound, bool final) {
+    if (!g_tr_built) tr_build();
+    tr_tint_fill(c->dim);
+    const int x0 = cx - TR_W / 2, y0 = TR_FY - TR_H;
+    for (int j = 0; j < TR_CH; j++)
+        for (int i = 0; i < TR_CW; i++) {
+            uint8_t t = ds()->tr_sprite[j][i];
+            if (!t || t >= TR_EMIT) continue;
+            for (int dy = 0; dy < TR_CELL; dy++) {
+                uint16_t v = ds()->tr_row[t][j * TR_CELL + dy];
+                for (int dx = 0; dx < TR_CELL; dx++) pk_store(c, x0 + i * TR_CELL + dx, y0 + j * TR_CELL + dy, v, final);
+            }
+        }
+    draw_tree_lights(c, cx, clock, night, steady, final);
+    if (mound) draw_floor_mound(c, cx, 18, 3, g_dz_tr, final);
+}
+int render_night_light_item(void) { return g_lt_last; }
+int render_night_lights(int items[2]) { items[0] = g_lt_last; items[1] = g_lt_last2; return (g_lt_last >= 0) + (g_lt_last2 >= 0); }
+int render_tree_px(int *frame, int *frame_last) {                   /* the sprite's pixels; the lit cells redrawn a frame (+ the glint's <= 13); the last frame's count */
+    if (!g_tr_built) tr_build();
+    if (frame) *frame = g_tr_glow_n * TR_CELL * TR_CELL;
+    if (frame_last) *frame_last = g_tr_px_frame;
+    return g_tr_cells * TR_CELL * TR_CELL;
+}
+
 /* the glowing part: the carved face's cells and the flame. Every frame,
  * over the baked body (and in the bake, at the steady level). night: the
  * candle's own tones, which ignore the night's dim */
@@ -4100,18 +4603,37 @@ static void draw_pumpkin_glow(ctx_t *c, int cx, float clock, bool night, bool st
  * carry the porthole vignette, so the light is darkened by it too, and it
  * is dithered so its falloff never bands. (The decor painted after it lights
  * itself - PK_LIGHT_PX in its final paint.) */
-static void pk_halo(uint16_t *sc) {
+static inline bool pk_halo_l(int x, int y, const uint8_t (*rgb)[3], int *lr, int *lg, int *lb) {   /* the current light's 8-bit add at (x, y) in the bake, 0.4.3's */
+    int i = pk_light_i(x, y);
+    if (i < 0) return false;
+    int inv = 256 - (g_vig ? g_vig[vig_q(x, y)] : vig_alpha(x, y));
+    if (g_pk_shadows) {                                                                  /* in a shadow */
+        const int m = pk_castle_side(x, y);
+        if (m >= 0) { if (!m) return false; inv = inv * m >> 8; }
+        else { int sh = pk_shade(x, y); if (sh == 3) return false; if (sh == 2) inv = (int)(inv * PK_SPILL); else if (sh == 1) inv = (int)(inv * PK_HALF); }
+    }
+    *lr = rgb[i][0] * inv >> 8; *lg = rgb[i][1] * inv >> 8; *lb = rgb[i][2] * inv >> 8;
+    return true;
+}
+/* (its two 384 B tables on the stack of whoever bakes: the bake task, BAKE_STACK 6144 with 1.8 KB high-water measured 11-02 on the square,
+   or the tank task inline, TANK_STACK 12288 with 4.5 KB - firmware/main/main.c; director `stacks` reads both on the glass)
+   second: this is the second light, laid over the first's: where the first lights the pixel too the two are SCREENED (the second's add
+   is scaled by what the first left: a + b - a*b), never blown out, and where the first gives nothing it is added as one light is. One
+   light alone: 0.4.3's halo exactly (the review of tree-044) */
+static void pk_halo(uint16_t *sc, bool second) {
     static const uint8_t bayer[4][4] = { {0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5} };
-    uint8_t rgb[128][3];                           /* the light in 8 bits, for the dither */
+    uint8_t rgb[128][3], rgb0[128][3];             /* the light in 8 bits, for the dither (and the first light's, under a second) */
     for (int i = 0; i < 128; i++) { int r, g, b; pk_rgb8(i, &r, &g, &b); rgb[i][0] = (uint8_t)r; rgb[i][1] = (uint8_t)g; rgb[i][2] = (uint8_t)b; }
+    if (second) { lt_t *s_ = g_L; g_L = &g_lt0; for (int i = 0; i < 128; i++) { int r, g, b; pk_rgb8(i, &r, &g, &b); rgb0[i][0] = (uint8_t)r; rgb0[i][1] = (uint8_t)g; rgb0[i][2] = (uint8_t)b; } g_L = s_; }
     for (int y = g_pk_ly - PK_HALO_RY + 1; y < g_pk_ly + PK_HALO_RY; y++)
         for (int x = g_pk_lx - PK_HALO_R + 1; x < g_pk_lx + PK_HALO_R; x++) {
             if ((unsigned)x >= (unsigned)TANK_W || (unsigned)y >= (unsigned)TANK_H) continue;
-            int i = pk_light_i(x, y);
-            if (i < 0) continue;
-            int inv = 256 - (g_vig ? g_vig[vig_q(x, y)] : vig_alpha(x, y));
-            if (g_pk_shadows) { int sh = pk_shade(x, y); if (sh == 3) continue; if (sh == 2) inv = (int)(inv * PK_SPILL); else if (sh == 1) inv = (int)(inv * PK_HALF); }   /* in a shadow */
-            int lr = rgb[i][0] * inv >> 8, lg = rgb[i][1] * inv >> 8, lb = rgb[i][2] * inv >> 8;
+            int lr, lg, lb;
+            if (!pk_halo_l(x, y, (const uint8_t (*)[3])rgb, &lr, &lg, &lb)) continue;
+            if (second) {
+                lt_t *s_ = g_L; g_L = &g_lt0; int ar, ag, ab; const bool both = pk_halo_l(x, y, (const uint8_t (*)[3])rgb0, &ar, &ag, &ab); g_L = s_;
+                if (both) { lr = lr * (255 - ar) / 255; lg = lg * (255 - ag) / 255; lb = lb * (255 - ab) / 255; }
+            }
             uint16_t *p = &sc[y * TANK_W + x];
             int d = bayer[y & 3][x & 3];
             uint16_t cur = FB_SWAP16(*p);
@@ -4122,28 +4644,6 @@ static void pk_halo(uint16_t *sc) {
             if (b5 > 31) b5 = 31;
             *p = FB_SWAP16((uint16_t)((r5 << 11) | (g6 << 5) | b5));
         }
-}
-/* every frame, before the vignette sweep: what was painted live in the
- * light's box and is still marked (fish, critters, food, bubbles, crowns)
- * takes the light; the sweep then vignettes it as before */
-static void pk_light_dirty(ctx_t *c) {
-    int y0 = g_pk_ly - PK_HALO_RY + 1, y1 = g_pk_ly + PK_HALO_RY - 1, x0 = g_pk_lx - PK_HALO_R + 1, x1 = g_pk_lx + PK_HALO_R - 1;
-    if (y0 < 0) y0 = 0;
-    if (y1 > TANK_H - 1) y1 = TANK_H - 1;
-    if (x0 < 0) x0 = 0;
-    if (x1 > TANK_W - 1) x1 = TANK_W - 1;
-    for (int y = y0; y <= y1; y++) {
-        const uint32_t *drow = g_dirty + y * DIRTY_WORDS_PER_ROW;
-        for (int w = x0 >> 5; w <= x1 >> 5; w++) {
-            uint32_t bits = drow[w];
-            while (bits) {
-                int x = (w << 5) + __builtin_ctz(bits); bits &= bits - 1;
-                if (x < x0 || x > x1) continue;
-                uint32_t l = pk_light_at(x, y);
-                if (l) { uint16_t *p = &c->fb[y * c->stride + x]; *p = FB_SWAP16(px_lit(FB_SWAP16(*p), l)); }
-            }
-        }
-    }
 }
 /* the lantern at centre x: the rind, the face (steady in the bake, the
  * candle's flicker live), and with mound the floor stones round its base
@@ -4446,9 +4946,12 @@ static void draw_volcano_bubbles(ctx_t *c, int cx, double clock, bool night, int
         if (ph > 0.84f) r *= (1 - ph) / 0.16f;
         if (r < 0.6f) continue;
         uint32_t col = ph < 0.35f ? mix(0xffd060, 0xf8862a, ph / 0.35f) : ph < 0.7f ? mix(0xf8862a, 0xe04818, (ph - 0.35f) / 0.35f) : mix(0xe04818, 0xa02810, (ph - 0.7f) / 0.3f);
+        lt_snap_begin(&ce, (int)(x - r) - 3, (int)(y - r) - 3, (int)(x + r) + 3, (int)(y + r) + 3);   /* (a night light on it, per pixel, as 0.4.3's sweep:
+                                                                         the re-check of tree-044 - the pumpkin's halo never reaches the crater, the tree's can) */
         if (night) fill_ellipse(&ce, x, y, r + 1.2f, r + 1.2f, col, 50);
         fill_ellipse(&ce, x, y, r, r, col, night ? 255 : 230);
         px_blend(&ce, (int)(x - r * 0.4f), (int)(y - r * 0.4f), 0xfff2c0, 150);
+        lt_snap_end(&ce);
     }
     *bx0 = cx - 18; *bx1 = cx + 18; *by0 = (int)py - VO_RISE - 6; *by1 = (int)py + 6;
 }
@@ -4706,9 +5209,10 @@ static void draw_snail(ctx_t *c, const tank_t *t, bool upright_pass) {
 /* does the snail on the floor (upright), as draw_snail painted it this frame (ds()->sn_tones), cover (x, y)? */
 static bool snail_covers(const tank_t *t, int x, int y) {
     if (!tank_crit_in(t, SD_ITEM_SNAIL) || t->snail_x < 0 || !tank_snail_upright(t)) return false;
-    const int ox = (int)t->snail_x, oy = (int)(t->snail_y + SNAIL_SOLE_DY);
-    const int lx = cosf(t->snail_heading) < 0 ? ox - x : x - ox, ly = y - oy;
-    if (lx < -16 || lx > 20 || ly < -18 || ly > 0) return false;
+    const int ox = (int)t->snail_x, oy = (int)(t->snail_y + SNAIL_SOLE_DY), ly = y - oy;
+    if (ly < -18 || ly > 0 || x < ox - 20 || x > ox + 20) return false;   /* its box either way round first, then its heading's cosf */
+    const int lx = cosf(t->snail_heading) < 0 ? ox - x : x - ox;
+    if (lx < -16 || lx > 20) return false;
     return ds()->sn_tones[(ly + 18) * 37 + lx + 16] != SN_NONE;
 }
 /* ---- the urchin, procedural (2026-10-02, SD_ITEM_URCHIN) ----
@@ -5512,28 +6016,75 @@ static void draw_crab_body(ctx_t *c, const tank_t *t) {
 
 /* does the crab, as draw_crab painted it this frame (g_cr_tn: the grid it drew), cover (x, y)?
    The painter's two mappings run backwards: the 1:1 blit, or the sampler's rotation / scale about its feet. */
+/* THE GUARD'S POSE (0.4.4): what crab_covers needs of the crab's pose, worked out once a pose - the front slot's guard asks it for every pixel
+   of an overlay (the festive tree's lights: ~1,300 a frame), and its floorf, its cosf and sinf and two divides a pixel (each a library call on
+   the S3) cost the watch ~1.5 ms a frame with the crab digging or resting by the tree. Per pixel now: a box test, and inside the box the same
+   mapping as before. The box is the painter's own (draw_crab, THE CRITTERS' CUTS): the grid's corners turned and scaled about the footing and
+   two pixels to spare - nothing outside it is ever the crab's - and the sand dollar's disc round its own. */
+typedef struct { float x, y, tilt, back; int find, facing, mode; bool ok;
+                 int feet, bx0, bx1, by0, by1, dx0, dx1, dy0, dy1; float ca, sa, sc, ox, oy, discy; } cr_guard_t;
+#ifdef TANK_P4
+static __thread cr_guard_t t_crg;                     /* (each core's own) */
+#else
+static cr_guard_t t_crg;
+#endif
+/* g_crg_pin: this tank's crab is in the front slot, its pose in t_crg, for the pass being drawn (draw_tree_lights) */
+static const cr_guard_t *cr_guard_pose(const tank_t *t) {
+    cr_guard_t *g = &t_crg;
+    if (g->ok && g->x == t->cr_x && g->y == t->cr_y && g->tilt == t->cr_tilt && g->back == t->cr_back && g->find == (t->cr_find > 0)
+        && g->facing == t->cr_facing && g->mode == t->cr_mode) return g;
+    g->x = t->cr_x; g->y = t->cr_y; g->tilt = t->cr_tilt; g->back = t->cr_back; g->find = t->cr_find > 0; g->facing = t->cr_facing; g->mode = t->cr_mode; g->ok = true;
+    g->feet = (int)floorf(CR_FLOOR_Y - t->cr_y);
+    g->bx0 = (int)t->cr_x - 36; g->bx1 = (int)t->cr_x + 36; g->by0 = g->feet - 36; g->by1 = g->feet + 36;
+    if (t->cr_tilt != 0 || t->cr_back > 0.001f) {
+        const float back = t->cr_back;
+        g->sc = 1.0f - 0.18f * back; const float lift = 4.0f * back;
+        g->ox = t->cr_x; g->oy = (float)(g->feet + 1) - lift; g->ca = cosf(t->cr_tilt); g->sa = sinf(t->cr_tilt);
+        float dx0 = 1e9f, dx1 = -1e9f, dy0 = 1e9f, dy1 = -1e9f;      /* (draw_crab's cut box, as it works it out) */
+        for (int q = 0; q < 4; q++) {
+            const float a = ((q & 1) ? (float)(CR_GX0 + CR_GW) : (float)CR_GX0) * g->sc, b = ((q & 2) ? 0.0f : -(float)CR_GH) * g->sc;
+            for (int m = -1; m <= 1; m += 2) {
+                const float ddx = g->ca * a * m - g->sa * b, ddy = g->sa * a * m + g->ca * b;
+                if (ddx < dx0) dx0 = ddx;
+                if (ddx > dx1) dx1 = ddx;
+                if (ddy < dy0) dy0 = ddy;
+                if (ddy > dy1) dy1 = ddy;
+            }
+        }
+        const float pad = 2.0f;
+        const int nx0 = (int)floorf(g->ox + dx0 - 0.5f - pad), nx1 = (int)ceilf(g->ox + dx1 - 0.5f + pad), ny0 = (int)floorf(g->oy + dy0 - 0.5f - pad), ny1 = (int)ceilf(g->oy + dy1 - 0.5f + pad);
+        if (nx0 > g->bx0) g->bx0 = nx0;
+        if (nx1 < g->bx1) g->bx1 = nx1;
+        if (ny0 > g->by0) g->by0 = ny0;
+        if (ny1 < g->by1) g->by1 = ny1;
+    }
+    g->discy = (float)(g->feet - CR_GH) - CR_DISC_UP;                 /* the disc's box: its centre and radius, a pixel to spare */
+    g->dx0 = (int)floorf(t->cr_x - CR_DISC_R) - 2; g->dx1 = (int)ceilf(t->cr_x + CR_DISC_R) + 2;
+    g->dy0 = (int)floorf(g->discy - CR_DISC_R) - 2; g->dy1 = (int)ceilf(g->discy + CR_DISC_R) + 2;
+    return g;
+}
 static bool crab_covers(const tank_t *t, int x, int y) {
     if (g_dpc_ok && t == g_dpc_t) return dpc_at(x, y);   /* the crab in a castle IN FRONT's arch, as draw_crab painted it this frame: the bits, not the
                                                             painter's mapping run backwards (its trig) for every lava cell and restored pixel - where a
                                                             piece above the castle clips it, that piece covers the lava and the restore anyway */
-    if (!tank_crit_in(t, SD_ITEM_CRAB) || t->cr_x < 0) return false;
-    const int feet = (int)floorf(CR_FLOOR_Y - t->cr_y);
-    if (t->cr_find > 0) {                                             /* the sand dollar over its head */
-        const float ddx = x + 0.5f - t->cr_x, ddy = y + 0.5f - ((float)(feet - CR_GH) - CR_DISC_UP);
+    const cr_guard_t *g;
+    if (t == g_crg_pin) g = &t_crg;                    /* (pinned for an overlay's pass: the pose and the crab's presence read once, guard_box_who) */
+    else { if (!tank_crit_in(t, SD_ITEM_CRAB) || t->cr_x < 0) return false; g = cr_guard_pose(t); }
+    if (g->find && x >= g->dx0 && x <= g->dx1 && y >= g->dy0 && y <= g->dy1) {   /* the sand dollar over its head */
+        const float ddx = x + 0.5f - t->cr_x, ddy = y + 0.5f - g->discy;
         if (ddx * ddx + ddy * ddy <= CR_DISC_R * CR_DISC_R) return true;
     }
-    if (x < (int)t->cr_x - 36 || x > (int)t->cr_x + 36 || y < feet - 36 || y > feet + 36) return false;
+    if (x < g->bx0 || x > g->bx1 || y < g->by0 || y > g->by1) return false;
     const int f = (t->cr_facing < 0 && t->cr_mode != CR_ROOST) ? -1 : 1;
-    const float back = t->cr_back;
+    const int feet = g->feet;
     int gx, gy;
-    if (t->cr_tilt == 0 && back <= 0.001f) {
+    if (t->cr_tilt == 0 && t->cr_back <= 0.001f) {
         const int cx = (int)floorf(t->cr_x + 0.5f);
         gx = f > 0 ? x - cx - CR_GX0 : cx - 1 - x - CR_GX0;
         gy = y - feet + CR_GH - 1;
     } else {
-        const float sc = 1.0f - 0.18f * back, lift = 4.0f * back;
-        const float ox = t->cr_x, oy = (float)(feet + 1) - lift, ca = cosf(t->cr_tilt), sa = sinf(t->cr_tilt);
-        float dx = x + 0.5f - ox, dy = y + 0.5f - oy;
+        const float sc = g->sc, ca = g->ca, sa = g->sa;
+        float dx = x + 0.5f - g->ox, dy = y + 0.5f - g->oy;
         float lx = (ca * dx + sa * dy) * f / sc, ly = (-sa * dx + ca * dy) / sc;
         gx = (int)floorf(lx) - CR_GX0; gy = (int)floorf(ly) + CR_GH;
     }
@@ -5569,6 +6120,29 @@ int render_debug_crab_pose(const tank_t *t, void *out, int cap) {   /* (tools/s3
 static bool slot_covers(int x, int y) {
     return ((g_guard_who & GUARD_CRAB) && crab_covers(g_guard, x, y)) || ((g_guard_who & GUARD_SNAIL) && snail_covers(g_guard, x, y))
         || ((g_guard_who & GUARD_URCHIN) && urchin_covers(g_guard, x, y)) || ((g_guard_who & GUARD_OCTO) && octo_covers(x, y));
+}
+/* the guarded critters (who) that may cover a pixel of the box x0..x1, y0..y1: each one's test answers false outside its own box, so one whose
+   box misses this one is dropped (draw_tree_lights). The octopus is kept as it is (its test is a box test already); so is the crab in the arch
+   (its painted bits) */
+static bool box_meets(int ax0, int ay0, int ax1, int ay1, int x0, int y0, int x1, int y1) { return ax1 >= x0 && ax0 <= x1 && ay1 >= y0 && ay0 <= y1; }
+static unsigned guard_box_who(const tank_t *t, unsigned who, int x0, int y0, int x1, int y1) {
+    unsigned out = who & GUARD_OCTO;
+    if (who & GUARD_CRAB) {
+        if (g_dpc_ok && t == g_dpc_t) out |= GUARD_CRAB;
+        else if (tank_crit_in(t, SD_ITEM_CRAB) && t->cr_x >= 0) {
+            const cr_guard_t *g = cr_guard_pose(t);
+            if (box_meets(g->bx0, g->by0, g->bx1, g->by1, x0, y0, x1, y1) || (g->find && box_meets(g->dx0, g->dy0, g->dx1, g->dy1, x0, y0, x1, y1))) { out |= GUARD_CRAB; g_crg_pin = t; }
+        }
+    }
+    if ((who & GUARD_SNAIL) && tank_crit_in(t, SD_ITEM_SNAIL) && t->snail_x >= 0 && tank_snail_upright(t)) {
+        const int ox = (int)t->snail_x, oy = (int)(t->snail_y + SNAIL_SOLE_DY);
+        if (box_meets(ox - 20, oy - 18, ox + 20, oy, x0, y0, x1, y1)) out |= GUARD_SNAIL;
+    }
+    if ((who & GUARD_URCHIN) && tank_crit_in(t, SD_ITEM_URCHIN) && t->urchin_x >= 0) {
+        const int ux = (int)floorf(t->urchin_x + 0.5f), uy = (int)(URCHIN_FLOOR_Y + t->urchin_dy);
+        if (box_meets(ux - 18, uy - 16, ux + 18, uy + (int)UR_BASE, x0, y0, x1, y1)) out |= GUARD_URCHIN;
+    }
+    return out;
 }
 
 /* ---- the seahorse (0.3.6; the prototype is working-assets/seahorse/
@@ -6284,9 +6858,9 @@ static void draw_cluster_crown(ctx_t *c, int cx, int scheme, float growth, float
  * (BEHIND: right over the scene; IN FRONT: after the grass), unmasked. The
  * castle's masks are static and centre-relative (castle_put), so it covers
  * even while dragged. */
-#define PIECES_MAX 5
+#define PIECES_MAX 6
 typedef struct {
-    int  item;                            /* 2 the castle, 3 the coral, 4 the cluster, 8 the pumpkin, 9 the volcano */
+    int  item;                            /* 2 the castle, 3 the coral, 4 the cluster, 8 the pumpkin, 9 the volcano, 12 the tree */
     int  cx, z;                           /* its centre on the floor, its depth */
     bool placing;                         /* changed on its page (dragged, re-ranked, re-depthed, recolored): drawn LIVE this frame, out of the scene */
     bool baked;                           /* in the scene this frame (its mask is this frame's) */
@@ -6307,7 +6881,10 @@ static uint32_t *g_gl_pm_old; static scene_sig_t g_gl_pm_old_sig, g_gl_pm_cur_si
 static bool g_pk_hidden;                  /* director `pumpkin off`: the frame-rate A/B */
 void render_set_pumpkin_hidden(bool hidden) { g_pk_hidden = hidden; }
 bool render_pumpkin_hidden(void) { return g_pk_hidden; }
-static float pc_half_w(int item) { return item == 2 ? CASTLE_HALF_W : item == 3 ? CORAL_HALF_W : item == 4 ? CLUSTER_HALF_W : item == 9 ? VOLCANO_HALF_W : PUMPKIN_HALF_W; }
+static bool g_tr_hidden;                  /* director `tree off` (0.4.4): the same A/B for the festive tree */
+void render_set_tree_hidden(bool hidden) { g_tr_hidden = hidden; }
+bool render_tree_hidden(void) { return g_tr_hidden; }
+static float pc_half_w(int item) { return item == 2 ? CASTLE_HALF_W : item == 3 ? CORAL_HALF_W : item == 4 ? CLUSTER_HALF_W : item == 9 ? VOLCANO_HALF_W : item == 12 ? TREE_HALF_W : PUMPKIN_HALF_W; }
 static int pc_index(int item) { for (int k = 0; k < g_npc; k++) if (g_pc[k].item == item) return k; return -1; }
 /* the solid pieces above the lantern cast on the sand (pk_casts; the castle has its own rules) */
 static void pk_casts_pieces(const tank_t *t, int px0, int px1) {
@@ -6329,10 +6906,10 @@ static uint32_t g_boot_hide;                       /* THE BOOT SHOW: pieces left
 static void pieces_build(const tank_t *t, bool cached, bool front) {
     int items[DECOR_SLOTS], n = tank_decor_order(t, items);
     g_npc = 0; g_pk_k = -1; g_castle_cx = -1;
-    g_dz_castle = g_dz_coral = g_dz_cl = g_dz_pk = g_dz_vo = 0;
+    g_dz_castle = g_dz_coral = g_dz_cl = g_dz_pk = g_dz_vo = g_dz_tr = 0;
     for (int i = 0; i < n && g_npc < PIECES_MAX; i++) {
         int item = items[i];
-        if (item == 0 || (item == 8 && g_pk_hidden) || (g_boot_hide >> item & 1)) continue;
+        if (item == 0 || (item == 8 && g_pk_hidden) || (item == 12 && g_tr_hidden) || (g_boot_hide >> item & 1)) continue;
         piece_t *p = &g_pc[g_npc];
         p->item = item; p->cx = (int)tank_decor_x(t, item); p->z = tank_decor_z(t, item);
         p->placing = setup_is_place() && setup_item() == item && setup_place_live();   /* (a page just opened leaves its piece in the scene) */
@@ -6349,6 +6926,8 @@ static void pieces_build(const tank_t *t, bool cached, bool front) {
                      p->x0 = p->cx - CL_W / 2; p->y0 = CL_FY - CL_H; p->w = CL_W; p->rows = CL_H + 4; break;
             case 9:  g_dz_vo = decor_dz(p->z, TANK_BOT - 16);
                      p->x0 = p->cx - VO_W / 2; p->y0 = VO_FY - VO_H; p->w = VO_W; p->rows = VO_H + 4; break;
+            case 12: g_dz_tr = decor_dz(p->z, TANK_BOT - 14 + DECOR_SINK);
+                     p->x0 = p->cx - TR_W / 2; p->y0 = TR_FY - TR_H; p->w = TR_W; p->rows = TR_H + 4; break;
             default: g_dz_pk = decor_dz(p->z, TANK_BOT - 14 + DECOR_SINK);
                      p->x0 = p->cx - PK_W / 2; p->y0 = PK_FY - PK_H; p->w = PK_W; p->rows = PK_H + 4; break;
         }
@@ -6360,9 +6939,12 @@ static void pieces_build(const tank_t *t, bool cached, bool front) {
         while (j > 0 && g_pc[j - 1].z > v.z) { g_pc[j] = g_pc[j - 1]; j--; }
         g_pc[j] = v;
     }
-    g_pk_k = pc_index(8);
+    g_L = &g_lt0;                         /* THE NIGHT LIGHTS: every lit piece's - the lantern's first, the tree's second (0.4.4) */
+    { const int kp = pc_index(8), kt = pc_index(12);
+      g_lt0.k = kp >= 0 ? kp : kt; g_lt0.item = kp >= 0 ? 8 : 12;
+      lt1()->k = kp >= 0 && kt >= 0 ? kt : -1; lt1()->item = 12; }
 }
-static inline int pc_mslot(int item) { return item == 2 ? 0 : item == 3 ? 1 : item == 4 ? 2 : item == 8 ? 3 : 4; }   /* a piece's mask (ds()->pm), by its item */
+static inline int pc_mslot(int item) { return item == 2 ? 0 : item == 3 ? 1 : item == 4 ? 2 : item == 8 ? 3 : item == 12 ? 5 : 4; }   /* a piece's mask (ds()->pm), by its item */
 /* piece k's silhouette at (x, y): its recorded mask (this frame's scene), or the castle's static one */
 static bool pc_covers(int k, int x, int y) {
     const piece_t *p = &g_pc[k];
@@ -6426,6 +7008,11 @@ static uint32_t pc_row_bits(int k, int x0, int n, int y) {
 }
 static bool pc_covered_above(int k, int x, int y) {
     for (int j = k + 1; j < g_npc; j++) if ((g_pc[j].baked || g_pc[j].item == 2) && pc_covers(j, x, y)) return true;
+    return false;
+}
+static bool pc_box_above(int k, int x0, int y0, int x1, int y1) {   /* may a piece above k cover any pixel of the box? (its mask's frame: whole words) */
+    for (int j = k + 1; j < g_npc; j++)
+        if ((g_pc[j].baked || g_pc[j].item == 2) && box_meets(g_pc[j].x0, g_pc[j].y0, g_pc[j].x0 + ((g_pc[j].w + 31) & ~31) - 1, g_pc[j].y0 + g_pc[j].rows - 1, x0, y0, x1, y1)) return true;
     return false;
 }
 bool render_decor_covers(int item, int x, int y) { int k = pc_index(item); return k >= 0 && pc_covers(k, x, y); }   /* (the tests) */
@@ -6523,15 +7110,16 @@ static void pc_draw(ctx_t *c, const tank_t *t, int k, bool final, bool record) {
         memset(pm, 0, sizeof ds()->pm_live);
         g_rec = &pm[0][0]; g_rec_x0 = p->x0; g_rec_y0 = p->y0; g_rec_w = p->w; g_rec_rows = p->rows; g_rec_wpr = (CASTLE_MASK_W + 31) / 32;
     }
-    g_pk_shade_all = g_pk_lx >= 0 && g_pk_k >= 0 && k > g_pk_k && p->item != 2;   /* above the lantern: backlit (the castle has its own rules: the light through its arch and windows) */
+    LT_EACH(g_pk_shade_all = g_pk_lx >= 0 && g_pk_k >= 0 && k > g_pk_k && p->item != 2);   /* above the lantern: backlit (the castle has its own rules: the light through its arch and windows) */
     switch (p->item) {
         case 2:  draw_castle(c, p->cx, 0, final); if (g_den_v || p->z == DECOR_Z_BACK || record) arch_shade(c, k, p->cx, t->night, false); break;   /* IN FRONT: the bake carries the tunnel's shade too (2026-10-23); live, arch_shade_dirty does the rest */
         case 3:  draw_coral(c, p->cx, tank_coral_rgb(t), tank_coral_growth(t), final); break;
         case 4:  draw_cluster(c, p->cx, tank_cluster_scheme(t), tank_cluster_growth(t), final); break;
         case 9:  draw_volcano(c, p->cx, t->night, final); break;
-        default: draw_pumpkin(c, p->cx, t->night, anim(t), final, true, final); break;
+        case 12: g_st_k = k; draw_tree(c, p->cx, t->night, anim(t), final, true, final); g_st_k = -1; break;
+        default: g_st_k = k; draw_pumpkin(c, p->cx, t->night, anim(t), final, true, final); g_st_k = -1; break;
     }
-    g_pk_shade_all = false;
+    LT_EACH(g_pk_shade_all = false);
     g_rec = NULL;
     if (record && !p->placing) pc_contact_shadow(c, k);
     if (record && p->placing) p->masked = true;      /* (a live piece casts no shadow; its mask: a live piece BEHIND ranked over the plant keeps its
@@ -6554,7 +7142,7 @@ static void pc_draw(ctx_t *c, const tank_t *t, int k, bool final, bool record) {
 #endif
 #define PC_VOLCANO(k) do { if (g_pc[k].baked && VO_P4X_GLOW) draw_volcano_glow(&c, g_pc[k].cx, anim(t), t->night, false, true); \
         if (VO_P4X_BUB) { int qx0, qy0, qx1, qy1; draw_volcano_bubbles(&c, g_pc[k].cx, t->clock, t->night, &qx0, &qy0, &qx1, &qy1); DYN_RECT(qx0, qy0, qx1, qy1); } } while (0)
-#define PK_LIGHT_Y (PK_FY - (int)(8.0f * PK_S * PK_CELL))   /* the face's middle: where the light leaves */
+#define PK_LIGHT_Y (g_lt_item == 12 ? TR_LIGHT_Y : PK_FY - (int)(8.0f * PK_S * PK_CELL))   /* the face's middle: where the light leaves */
 
 /* the floor's colour at (x,y), from a position hash so it is stable every
  * frame. The rectangle: a 14 px strip of speckled stones in four tones. The
@@ -6731,7 +7319,8 @@ static void bake_scene(const tank_t *t, uint16_t *sc, float dim) {
             sc[y * TANK_W + x] = FB_SWAP16((uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)));
         }
     }
-    if (g_pk_lx >= 0) pk_halo(sc);                 /* the lantern's light on the water and the floor (the decor lights itself) */
+    if (g_pk_lx >= 0) pk_halo(sc, false);          /* the lantern's light on the water and the floor (the decor lights itself) */
+    if (g_lt_n > 1) { g_L = lt1(); pk_halo(sc, true); g_L = &g_lt0; }   /* (the second light's too, screened over the first where both reach) */
     ctx_t c = ctx_full(sc, TANK_W, dim);
     if (t->night) for (int k = 0; k < g_npc; k++) if (g_pc[k].item == 9 && g_pc[k].baked) vo_halo(sc, g_pc[k].cx);   /* the volcano's embers on the water and the sand (0.3.9) */
     const bool baking = g_baking; g_baking = true;  /* (the lantern keeps off no piece above it: those are painted after it - coral-sliver, 2026-11-02) */
@@ -6892,6 +7481,7 @@ static void pc_box_of(int item, int cx, int z, int *x0, int *y0, int *x1, int *y
         case 3:  w = CORAL_W; h = CORAL_H; break;
         case 4:  w = CL_W; h = CL_H; break;
         case 9:  w = VO_W; h = VO_H; break;
+        case 12: w = TR_W; h = TR_H; break;
         default: w = PK_W; h = PK_H; break;
     }
     *x0 = cx - w / 2; *y0 = fy - h; *x1 = *x0 + w - 1 + PC_SHADOW_FAR; *y1 = *y0 + h + extra - 1 + PC_SHADOW_FAR;
@@ -7755,13 +8345,17 @@ static float g_gl_dim_last = 1; static int g_gl_pkz_last;   /* (the last frame's
    lantern lights the back grass, by state a frame sets and lets go at its end (g_pk_lx ...): a slice on core 1 between frames baked
    the fronds unlit, 6355 px off the old way, while a board baking inside its frames baked them lit). The bake takes the last frame's
    lantern, as it takes its dim; the loop's key already holds the light's place (g_sig.lx), the rest follows from the pieces */
-typedef struct { int lx, ly; bool under, shadows; } gl_pk_t;
-static gl_pk_t g_gl_pk_last = { -1, 0, false, false };
-static gl_pk_t gl_pk_set(gl_pk_t in) {          /* the lantern as `in`; the one it replaced returned */
-    const gl_pk_t was = { g_pk_lx, g_pk_ly, g_pk_under_castle, g_pk_shadows };
-    g_pk_lx = in.lx; g_pk_ly = in.ly; g_pk_under_castle = in.under; g_pk_shadows = in.shadows;
-    if (g_pk_lx >= 0) pk_lut_fill();
-    return was;
+/* (0.4.4, THE NIGHT LIGHTS: every light - both records whole, their casts and tables too, kept in the scratch at the frame's end and
+   swapped in for a bake between frames, so the second lit piece lights the loop's fronds as the first does) */
+static bool g_gl_one_light;                      /* (tests: the loop's bake keeps the first light only, as before 0.4.4 - --selftest-tree G's control) */
+void render_debug_loop_one_light(bool on) { g_gl_one_light = on; }
+static void gl_lights_keep(void) { ds()->gl_lt[0] = g_lt0; ds()->gl_lt[1] = *lt1(); ds()->gl_lt_n = g_gl_one_light && g_lt_n > 1 ? 1 : g_lt_n; }
+static void gl_lights_swap(void) {               /* the kept lights in, the frame's out (twice: back as they were) */
+    if (!g_lt_n && !ds()->gl_lt_n) return;      /* (none kept, none lit: by day nothing to swap - the review of tree-044) */
+    lt_t a = g_lt0; g_lt0 = ds()->gl_lt[0]; ds()->gl_lt[0] = a;
+    if (g_lt_n > 1 || ds()->gl_lt_n > 1) { lt_t b = *lt1(); *lt1() = ds()->gl_lt[1]; ds()->gl_lt[1] = b; }
+    int n = g_lt_n; g_lt_n = ds()->gl_lt_n; ds()->gl_lt_n = n;
+    g_L = &g_lt0;
 }
 /* the bake's recording: the grass's pixels into a band-shaped mask (dm; om: the odd fronds'), none of the frame's marks
    (the band is not the frame - and a bake outside a frame must never see a frame's marks), the sway at moment j */
@@ -7777,8 +8371,8 @@ static void gl_rec_begin(gl_rec_t *s, uint32_t *dm, uint32_t *om, int j) {
 static void gl_rec_end(const gl_rec_t *s) { g_veg_clock_force = s->force; g_bg_rec = s->rec; g_bgmask = s->bgmask; g_touched = s->touched; g_dirty = s->dirty; g_om = s->om; g_under = s->under; g_fbg_on = s->fbg; }
 static void gl_bed_draw(ctx_t *c, const tank_t *t, int b, int pkz) {   /* one back bed into a band or a box, as the bake paints it */
     g_veg_skip = veg_skip_for(t, b);
-    g_pk_shade_all = g_pk_lx >= 0 && (b == 3 ? tank_decor_above(t, 0, 8) : pkz == DECOR_Z_BACK);
-    draw_veg(c, t, b, VEG_SEED[b], -1, true); g_pk_shade_all = false;
+    LT_EACH(g_pk_shade_all = g_pk_lx >= 0 && (b == 3 ? tank_decor_above(t, 0, g_lt_item) : LT_Z == DECOR_Z_BACK));
+    draw_veg(c, t, b, VEG_SEED[b], -1, true); LT_EACH(g_pk_shade_all = false);
 }
 /* THE PATCH: box i of the window repainted at moment j into buf (its rows from buf_y0: a band's g_gl_y0, a frame's 0) - the new
    scene copied in, its grass bits off, the back grass of the moment drawn over it clipped to the box, recorded into dm (and om) */
@@ -8084,22 +8678,22 @@ bool render_grass_loop_warming(void) {
 int render_grass_loop_bake_slice(const tank_t *t) {       /* THE SECOND CORE: one slice, between frames (the frame's look must have settled: the frame itself counts
                                                               GL_SETTLE); 2 = a moment done with it, 1 = a slice, 0 = nothing to bake (the night, a page's live piece, whole) */
     if (!g_gl_on || g_gl_bypass || gl_pending(t) || g_gl_dark || gl_dark_now(t) || g_gl_parked || !g_scene || g_gl_still < GL_SETTLE || !gl_geometry(t)) return 0;
-    const gl_pk_t was = gl_pk_set(g_gl_pk_last);              /* (the last frame's lantern) */
+    gl_lights_swap();                                          /* (the last frame's lights) */
     const int r = g_gl_patch ? gl_patch_step(t, g_gl_dim_last, g_gl_pkz_last) : gl_bake_step(t, g_gl_dim_last, g_gl_pkz_last);
-    gl_pk_set(was);
+    gl_lights_swap();
     if (g_gl_replan) { g_gl_replan = false; gl_release(); g_gl_nomem = 0; }
     return r;
 }
 int render_grass_loop_bake_more(const tank_t *t, int n) {     /* up to n whole moments (bands or fine moments), every slice of each */
     if (!g_gl_on || g_gl_bypass || gl_pending(t) || g_gl_dark || gl_dark_now(t) || !g_scene || g_gl_still < GL_SETTLE || !gl_geometry(t)) return 0;
-    const gl_pk_t was = gl_pk_set(g_gl_pk_last);
+    gl_lights_swap();
     int baked = 0;
     while (baked < n && !g_gl_replan) {
         const int r = g_gl_patch ? gl_patch_step(t, g_gl_dim_last, g_gl_pkz_last) : gl_bake_step(t, g_gl_dim_last, g_gl_pkz_last);
         if (!r) break;
         if (r == 2) baked++;
     }
-    gl_pk_set(was);
+    gl_lights_swap();
     if (g_gl_replan) { g_gl_replan = false; gl_release(); g_gl_nomem = 0; }
     return baked;
 }
@@ -8191,7 +8785,13 @@ void render_boot_scene(const tank_t *t, uint16_t *dst, uint32_t hide) {
 void render_boot_scene_done(const tank_t *t) {   /* (the scene baked again, as it was: its pieces' masks with it) */
     if (!g_scene || !g_sig_ok) return;
     pieces_build(t, true, g_scene_front);
+    /* (the kept lights are the LAST tank frame's: render_tank keeps them at every frame's end, loop or none, day or night. A show
+       begun before any frame - none drawn yet - would bake with none: the boards draw a tank frame first, the gate's loading frame) */
+    gl_lights_swap();                            /* (0.4.4 audit NL-1: between frames every light is off - the frame's end - and the signature
+                                                    still holds them, so a bake here with none lost the pumpkin's and the tree's glow till
+                                                    morning after a start at night: the last frame's lights, as the loop's bakes take them) */
     bake_scene(t, g_scene, g_scene_dim < 0 ? 1.0f : g_scene_dim);
+    gl_lights_swap();
 }
 /* the grass loop's baked band nearest the clock's moment: the scene with the back grass over it, rows [*y0, TANK_H).
    NULL while none is baked */
@@ -8512,7 +9112,7 @@ static void draw_octopus(ctx_t *c) {
 typedef struct { int16_t y, x0, x1; uint16_t v; } oc_run_t;
 static OC_SURF_RAM oc_run_t g_ocr[OC_RUNS];
 static int g_ocr_n = -1;                                  /* -1: nothing kept */
-static struct { unsigned serial, pcs; int clip, cx, ox, oy, w, h, x0, y0; uint32_t stack; float dim, dd, fwd, cam; } g_ocr_key;
+static struct { unsigned serial, pcs; int clip, cx, ox, oy, w, h, x0, y0; uint32_t stack, mv; float dim, dd, fwd, cam; } g_ocr_key;
 static long g_ocr_replays;                                /* (tests: draws that were replays) */
 static bool g_ocr_off;                                   /* (tests: never replay - the A/B) */
 void render_debug_octo_cache(bool on) { g_ocr_off = !on; }
@@ -8549,7 +9149,7 @@ static void draw_octopus_in(ctx_t *c, const octo_grid_t *g) {
     {   /* the kept runs: replayed when nothing has changed */
         const int ok = !g_ocr_off && !g_oc_keep && !g_oc_px_dbg && g_ocr_n >= 0 && g_ocr_key.serial == octopus_picture_serial() && g_ocr_key.pcs == oc_pieces_print() && g_ocr_key.clip == g_oc_clip && g_ocr_key.cx == g_oc_cx
                      && g_ocr_key.stack == g_oc_stack && g_ocr_key.ox == c->ox && g_ocr_key.oy == c->oy && g_ocr_key.w == c->w && g_ocr_key.h == c->h
-                     && g_ocr_key.x0 == g->x0 && g_ocr_key.y0 == g->y0 && g_ocr_key.dim == dim && g_ocr_key.dd == dd && g_ocr_key.fwd == fwd && g_ocr_key.cam == cam;
+                     && g_ocr_key.x0 == g->x0 && g_ocr_key.y0 == g->y0 && g_ocr_key.dim == dim && g_ocr_key.dd == dd && g_ocr_key.fwd == fwd && g_ocr_key.cam == cam && g_ocr_key.mv == g_mv_l;
         if (ok) {
             src_t s1; s1.r = s1.g = s1.b = 0;
             for (int k = 0; k < g_ocr_n; k++) { s1.v = g_ocr[k].v; span(c, g_ocr[k].x0, g_ocr[k].x1, g_ocr[k].y, &s1, 255); g_oc_px += g_ocr[k].x1 - g_ocr[k].x0 + 1; }
@@ -8559,7 +9159,7 @@ static void draw_octopus_in(ctx_t *c, const octo_grid_t *g) {
         g_ocr_n = (g_oc_keep || g_oc_px_dbg) ? -1 : 0;
         g_ocr_key.serial = octopus_picture_serial(); g_ocr_key.pcs = oc_pieces_print(); g_ocr_key.clip = g_oc_clip; g_ocr_key.cx = g_oc_cx; g_ocr_key.stack = g_oc_stack;
         g_ocr_key.ox = c->ox; g_ocr_key.oy = c->oy; g_ocr_key.w = c->w; g_ocr_key.h = c->h; g_ocr_key.x0 = g->x0; g_ocr_key.y0 = g->y0;
-        g_ocr_key.dim = dim; g_ocr_key.dd = dd; g_ocr_key.fwd = fwd; g_ocr_key.cam = cam;
+        g_ocr_key.dim = dim; g_ocr_key.dd = dd; g_ocr_key.fwd = fwd; g_ocr_key.cam = cam; g_ocr_key.mv = g_mv_l;   /* (the movers' touch too, 0.4.4) */
     }
     src_t cpal[2][6];
     if (cam <= 0) g_oc_surf_ok = false;
@@ -8573,8 +9173,10 @@ static void draw_octopus_in(ctx_t *c, const octo_grid_t *g) {
                 const float u = v * 1.05f + 4.0f;                                    /* a touch lighter than the surface: findable */
                 rgb[k] = u > 255 ? 255 : (int)u;
             }
+            const uint32_t mv_ = g_mv_l; g_mv_l = 0;                               /* (the surface it matches already holds the night light: never twice, 0.4.4) */
             cpal[0][i] = src_color((uint32_t)(rgb[0] << 16 | rgb[1] << 8 | rgb[2]), dim);
             cpal[1][i] = src_color((uint32_t)((rgb[0] * 9 / 10) << 16 | (rgb[1] * 9 / 10) << 8 | (rgb[2] * 9 / 10)), dim);
+            g_mv_l = mv_;
         }
     }
     const float c_ox = octopus_x(), c_oy = octopus_y(), c_reach = 1.0f / octopus_reach(), c_ml = 1.0f / (octopus_mlen() * 1.05f), c_edge = cam * 1.16f - 0.08f;
@@ -8690,9 +9292,14 @@ static const uint32_t *crab_grass_mask(const tank_t *t, float dim, int pkz, bool
 #define DEP_URCHIN_F(c, fb, t) dep_draw((c), (fb), (t), 0, dep_urchin, g_ubb, &g_ubb_ok, (t)->urchin_x, URCHIN_FLOOR_Y + (t)->urchin_dy - 6, 32, FISH_DEPTH_FRONT, DEP_LANE_F)
 static src_t g_shr_pal[SHRIMP_TONES];                /* (this frame's shrimp tones, for dep_shrimp) */
 static void draw_shrimp(ctx_t *c, const shrimp_t *q, const src_t *pal);   /* below */
-static void dep_shrimp(ctx_t *c, const tank_t *t, int i) { draw_shrimp(c, &t->shrimp[i], g_shr_pal); }
+static void dep_shrimp(ctx_t *c, const tank_t *t, int i) {   /* (its tones are this frame's, made before any animal: with the movers' touch, its own - the review of tree-044) */
+    if (!g_mv_l) { draw_shrimp(c, &t->shrimp[i], g_shr_pal); return; }
+    src_t pal[SHRIMP_TONES];
+    for (int k = 0; k < SHRIMP_TONES; k++) pal[k] = src_color(SHRIMP_RGB[k], c->dim);
+    draw_shrimp(c, &t->shrimp[i], pal);
+}
 static short g_sbb[SHRIMP_MAX][4]; static bool g_sbb_ok[SHRIMP_MAX];   /* each shrimp's drawn box, the last frame */
-static bool dep_draw(ctx_t *c, uint16_t *fb, const tank_t *t, int i, dep_draw_t draw, short bb[4], bool *bb_ok,
+static bool dep_draw_(ctx_t *c, uint16_t *fb, const tank_t *t, int i, dep_draw_t draw, short bb[4], bool *bb_ok,
                      float cx, float cy, int r, int dep, int pdep) {
     const uint32_t *gpart = g_dep_gpart; g_dep_gpart = NULL;   /* (the crab by a volcano BEHIND: crab_grass_mask) */
     const bool grass = dep != FISH_DEPTH_FRONT && g_dm_all;
@@ -8918,6 +9525,22 @@ static bool dep_draw(ctx_t *c, uint16_t *fb, const tank_t *t, int i, dep_draw_t 
 #endif
     return drew;
 }
+static bool dep_draw(ctx_t *c, uint16_t *fb, const tank_t *t, int i, dep_draw_t draw, short bb[4], bool *bb_ok,
+                     float cx, float cy, int r, int dep, int pdep) {   /* (THE MOVERS' TOUCH: the mover's flat touch of the night light - its centre's light, on every colour it is drawn in) */
+    const uint32_t was_ = g_mv_l;
+    if (g_pk_lx >= 0) { g_mv_l = lt_scale(pk_light_at((int)cx, (int)cy), MV_TINT); g_lt_mv += g_mv_l != 0; }
+    const bool r_ = dep_draw_(c, fb, t, i, draw, bb, bb_ok, cx, cy, r, dep, pdep);
+    g_mv_l = was_;
+    return r_;
+}
+/* THE MOVERS' TOUCH for an animal drawn OUTSIDE dep_draw (the review of tree-044): the crab in a shelter, in a castle IN FRONT's arch,
+   in a volcano's cave held, holding a find up or in the top lane; the octopus in a den; the snail and the urchin in the top lane with a
+   page up. Until 0.4.4 the sweep lit them with the rest; the same flat touch as dep_draw's, from the light at their middle */
+#define MV_AT(cx_, cy_, stmt_) do { const uint32_t w_ = g_mv_l; if (g_pk_lx >= 0) { g_mv_l = lt_scale(pk_light_at((int)(cx_), (int)(cy_)), MV_TINT); g_lt_mv += g_mv_l != 0; } \
+                                     stmt_; g_mv_l = w_; } while (0)
+#define MV_CRAB(t_, stmt_) MV_AT((t_)->cr_x, CR_FLOOR_Y - (t_)->cr_y - 12, stmt_)   /* (DEP_CRAB's middle) */
+#define MV_OCTO(stmt_) MV_AT(octopus_x(), octopus_y(), stmt_)
+
 /* (director `pkcheck`, 0.3.9.4: Strato saw fronds over a pumpkin's edges on the square) - every baked moment of the grass
    loop checked against the scene inside a piece's body: pixels where the loop holds grass over the piece. The bands as
    they are; each fine moment laid over its band in scratch (a frame from alloc). Returns the worst count; *bands, *fines:
@@ -9238,8 +9861,8 @@ typedef struct { const tank_t *t; const ctx_t *c; int pkz; bool cached; int phas
 static void vs_bed(const vs_job_t *j, int b, int layer) {   /* render_tank's VEG_PASS, for one core */
     const tank_t *t = j->t;
     g_veg_skip = veg_skip_for(t, b);
-    g_pk_shade_all = g_pk_lx >= 0 && (b == 3 ? tank_decor_above(t, 0, 8) : j->pkz == DECOR_Z_BACK);
-    draw_veg((ctx_t *)j->c, t, b, VEG_SEED[b], layer, j->cached); g_pk_shade_all = false;
+    LT_EACH(g_pk_shade_all = g_pk_lx >= 0 && (b == 3 ? tank_decor_above(t, 0, g_lt_item) : LT_Z == DECOR_Z_BACK));   /* (every light: 0.4.4) */
+    draw_veg((ctx_t *)j->c, t, b, VEG_SEED[b], layer, j->cached); LT_EACH(g_pk_shade_all = false);
 }
 static void vs_share(const vs_job_t *j) {          /* phase 0: the BACK beds whole; 1: the MIDDLE beds' even fronds */
     const tank_t *t = j->t;
@@ -9298,7 +9921,7 @@ static void vs_phase(const tank_t *t, const ctx_t *c, int pkz, bool cached, int 
     if (!g_vig_half_ok) vig_half_fill();
     (void)fast_sin(0);
     vk_t *m = &g_vk[0], *o = &g_vk[1];
-    o->bg_skip = m->bg_skip; o->bg_erase = m->bg_erase; o->span_xc = -1; o->sg_top = m->sg_top; o->pk_shade_all = false;
+    o->bg_skip = m->bg_skip; o->bg_erase = m->bg_erase; o->span_xc = -1; o->sg_top = m->sg_top; o->pk_shade_all[0] = o->pk_shade_all[1] = false;
     o->clip_x0 = sx; o->clip_x1 = TANK_W - 1;     /* the second core: the columns from sx on; this one: those before */
     const int keep0 = m->clip_x0, keep1 = m->clip_x1;
     m->clip_x0 = 0; m->clip_x1 = sx - 1;
@@ -9329,7 +9952,7 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
     g_oc_t = t; octo_perf_us[3]++; g_oc_g = NULL;                   /* (THE OCTOPUS: whose frame this is, before anything asks where it is) */
     {   /* the background (0.4.1): a switch tints everything toward its water anew */
         int bg = g_bg_force >= 0 ? g_bg_force : t->bg_now < BG_N ? t->bg_now : BG_OPEN;
-        if (bg != g_bg) { g_bg = bg; g_veg_row_dim = -1; g_castle_dim = -1; g_coral_dim = -1; g_pk_dim = -1; g_vo_dim = -1; g_cl_dim = -1; }
+        if (bg != g_bg) { g_bg = bg; g_veg_row_dim = -1; g_castle_dim = -1; g_coral_dim = -1; g_pk_dim = -1; g_vo_dim = -1; g_cl_dim = -1; g_tr_dim = -1; }
     }
     float dim = t->night ? 0.45f : 1.0f;
     g_keep_on = false; g_fbg_on = g_fbg_used = false; g_bedm_on = false;   /* (SWIM DEPTH: set by the fish below, read through the passes after them) */
@@ -9411,13 +10034,30 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
                                                       taken up when the page closes - one rebake, not two, and none if the piece comes back as it was */
     g_gl_parked = pc_live;
     g_veg_seg_hold = cached && g_gl_on && g_gl_n > 0 && g_gl_seg_ok && !gl_dark_now(t) ? g_gl_seg : NULL;   /* THE HELD HEIGHTS, this frame (the night draws live: nothing to disagree with) */
-    int pkx = g_pk_k >= 0 ? g_pc[g_pk_k].cx : -1, pkz = g_pk_k >= 0 ? g_pc[g_pk_k].z : DECOR_Z_BACK;
-    bool pk_in_scene = g_pk_k >= 0 && !g_pc[g_pk_k].placing;
-    g_pk_lx = t->night && pk_in_scene ? pkx : -1; g_pk_ly = PK_LIGHT_Y;     /* the lantern's light, this frame */
-    if (g_pk_lx >= 0) pk_lut_fill();
-    { int kc = pc_index(2); g_pk_under_castle = kc >= 0 && g_pk_k >= 0 && kc > g_pk_k; }                  /* the castle over the lantern: its shadow's rules */
-    g_pk_shadows = g_pk_lx >= 0 && (pkz == DECOR_Z_BACK || g_pk_k < g_npc - 1);                           /* something stands in front of the lantern */
-    if (g_pk_shadows) pk_casts(t, pkx); else g_pk_cast_n = 0;
+#if defined(TANK_P4) && !defined(ESP_PLATFORM)
+    g_vk[0].lt_px_span = g_vk[1].lt_px_span = 0; g_lt_mv = 0;
+#else
+    g_lt_px_span = g_lt_mv = 0;
+#endif
+    for (int s_ = 0; s_ < 2; s_++) {                                       /* each light this frame */
+        g_L = s_ ? lt1() : &g_lt0;
+        const int lx_ = g_pk_k >= 0 ? g_pc[g_pk_k].cx : -1, lz_ = LT_Z;
+        const bool in_ = g_pk_k >= 0 && !g_pc[g_pk_k].placing;
+        g_pk_lx = t->night && in_ && !g_lt_off ? lx_ : -1; g_pk_ly = PK_LIGHT_Y;
+        if (g_pk_lx >= 0) pk_lut_fill();
+        { int kc = pc_index(2); g_pk_under_castle = kc >= 0 && g_pk_k >= 0 && kc > g_pk_k; }              /* the castle over the lantern: its shadow's rules */
+        g_pk_shadows = g_pk_lx >= 0 && (lz_ == DECOR_Z_BACK || g_pk_k < g_npc - 1);                       /* something stands in front of the lantern */
+        g_lt_n = 2;                                                                                        /* (pk_casts reads only its own record) */
+        if (g_pk_shadows) pk_casts(t, lx_); else g_pk_cast_n = 0;
+        g_L->shade_all = false;
+    }
+    g_L = &g_lt0;
+    if (g_lt0.lx < 0 && lt1()->lx >= 0) { lt_t sw_ = g_lt0; g_lt0 = *lt1(); *lt1() = sw_; }   /* (the first placed live: the second lights alone) */
+    g_lt_n = (g_lt0.lx >= 0) + (g_lt0.lx >= 0 && lt1()->lx >= 0);
+    g_ls_fb = cached && g_lt_n ? fb : NULL;         /* (the small live things take the light: a scene cache's frame, as the sweep was) */
+    g_lt_last = g_pk_lx >= 0 ? g_lt_item : -1; g_lt_last2 = g_lt_n > 1 ? lt1()->item : -1;   /* (whose they were: the tests) */
+    int pkx = g_pk_k >= 0 ? g_pc[g_pk_k].cx : -1, pkz = LT_Z;
+    (void)pkx;
     if (cached) {
         /* the scene's signature: what the bake depends on; a change rebakes */
         scene_sig_t sig; memset(&sig, 0, sizeof sig);
@@ -9434,7 +10074,7 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
             void *p = bg_scratch_take();
             if (p) { bg_scratch_give(p); g_bg_short = false; }
         }
-        sig.dim = dim; sig.front = front; sig.lx = g_pk_lx; sig.bg = g_bg; sig.bgok = !g_bg_short; sig.voff = !g_vig_on;
+        sig.dim = dim; sig.front = front; sig.lx = g_pk_lx + (g_lt_n > 1 ? (lt1()->lx + 1) * 4096 : 0); sig.bg = g_bg; sig.bgok = !g_bg_short; sig.voff = !g_vig_on;
         if (!g_sig_ok || memcmp(&sig, &g_sig, sizeof sig) || g_scene_dim != dim) {
             g_sig = sig; g_sig_ok = true; g_scene_front = front;
             /* rebuild the static scene with the vignette baked in (the
@@ -9489,7 +10129,7 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
                                                                before, no others. (THE PATCH builds its own, below) */
                     const bool any = dep_any_of(t, cached, NULL, NULL);
                     bool ov = false;
-                    for (int k = 0; k < g_npc; k++) ov |= g_pc[k].z == DECOR_Z_BACK && (g_pc[k].item == 3 || g_pc[k].item == 4 || g_pc[k].item == 8 || g_pc[k].item == 9);
+                    for (int k = 0; k < g_npc; k++) ov |= g_pc[k].z == DECOR_Z_BACK && (g_pc[k].item == 3 || g_pc[k].item == 4 || g_pc[k].item == 8 || g_pc[k].item == 9 || g_pc[k].item == 12);
                     fold = any || ov || g_dbg_grass_on;
                     if (any && g_fl_odd && gl_odd_on() && !g_gl_through_old && gl_any_through(t)) fo = g_fl_odd;
                 }
@@ -9556,7 +10196,7 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
             if (gl_patched) m = g_gl_bmask;             /* (THE PATCH left the moment's mask there, the boxes repainted) */
             else if (gl_j != gl_k * g_gl_f) {
                 bool ov = false;
-                for (int k = 0; k < g_npc; k++) ov |= g_pc[k].z == DECOR_Z_BACK && (g_pc[k].item == 3 || g_pc[k].item == 4 || g_pc[k].item == 8 || g_pc[k].item == 9);
+                for (int k = 0; k < g_npc; k++) ov |= g_pc[k].z == DECOR_Z_BACK && (g_pc[k].item == 3 || g_pc[k].item == 4 || g_pc[k].item == 8 || g_pc[k].item == 9 || g_pc[k].item == 12);
                 if (ov) { GL_FRAME_MASK(NULL); m = g_gl_bmask; }
             }
             g_under = m - g_gl_y0 * DIRTY_WORDS_PER_ROW; g_under_y0 = g_gl_y0;
@@ -9567,7 +10207,8 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
         if (g_pc[k].z != DECOR_Z_BACK) continue;
         g_clip_k = k;
         if (g_pc[k].item == 3 || g_pc[k].item == 4) PC_CROWN(k);
-        else if (g_pc[k].item == 8 && g_pc[k].baked) draw_pumpkin_glow(&c, g_pc[k].cx, anim(t), t->night, false, true);
+        else if (g_pc[k].item == 8 && g_pc[k].baked) { g_st_k = k; draw_pumpkin_glow(&c, g_pc[k].cx, anim(t), t->night, false, true); g_st_k = -1; }
+        else if (g_pc[k].item == 12 && g_pc[k].baked) { g_st_k = k; draw_tree_lights(&c, g_pc[k].cx, anim(t), t->night, false, true); g_st_k = -1; }
         else if (g_pc[k].item == 9) PC_VOLCANO(k);
         g_clip_k = -1;
     }
@@ -9584,8 +10225,8 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
        the lantern is backlit (g_pk_shade_all). */
     const int *veg_seed = VEG_SEED;
 #define VEG_PASS(b, layer) do { g_veg_skip = veg_skip_for(t, (b)); \
-        g_pk_shade_all = g_pk_lx >= 0 && ((b) == 3 ? tank_decor_above(t, 0, 8) : pkz == DECOR_Z_BACK); \
-        draw_veg(&c, t, (b), veg_seed[(b)], (layer), cached); g_pk_shade_all = false; } while (0)
+        LT_EACH(g_pk_shade_all = g_pk_lx >= 0 && ((b) == 3 ? tank_decor_above(t, 0, g_lt_item) : LT_Z == DECOR_Z_BACK)); \
+        draw_veg(&c, t, (b), veg_seed[(b)], (layer), cached); LT_EACH(g_pk_shade_all = false); } while (0)
     bool cr_vback, cr_held;
     const bool dep_any = dep_any_of(t, cached, &cr_vback, &cr_held);   /* SWIM DEPTH: a fish BEHIND or THROUGH the grass this frame */
     g_dep_pieces = g_dep_save && cached && !g_dep_off && g_npc > 0;   /* ... and against the pieces (phase 2) */
@@ -9680,7 +10321,7 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
             }
             g_dm_all = keep_all; g_dm_odd = keep_odd; g_dm_y0 = keep_y0;
         }
-        if (!deep_done) draw_crab(&c, t);                        /* (its rect is marked in the critter pass) */
+        if (!deep_done) MV_CRAB(t, draw_crab(&c, t));    /* (its rect is marked in the critter pass) */
         /* THE WEAVE kept (Strato 2026-10-24, the square: one frond still drawn behind the crab in the cave): the
            back fronds - a MIDDLE bed's even ones, a BACK bed's all - again over its rect, after it, not final (the
            sweep vignettes them with the rect), so no frond of any bed sits behind a crab in its cave - the live
@@ -9699,10 +10340,10 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
                 int z = bed_z(t, b);
                 if (z == DECOR_Z_FRONT || bx1 + 14 < wx0 || bx0 - 14 > wx1) continue;
                 g_veg_skip = veg_skip_for(t, b);
-                g_pk_shade_all = g_pk_lx >= 0 && (b == 3 ? tank_decor_above(t, 0, 8) : pkz == DECOR_Z_BACK);
+                LT_EACH(g_pk_shade_all = g_pk_lx >= 0 && (b == 3 ? tank_decor_above(t, 0, g_lt_item) : LT_Z == DECOR_Z_BACK));
                 draw_veg(&cw, t, b, veg_seed[b], z == DECOR_Z_BACK ? -1 : 0, cached);   /* (as the grass pass draws it, VEG_PASS: finished the same way - the sweep's
                                                                                         per-pixel vignette left it a step off the bed round it; span_final clears the crab's marks under it) */
-                g_pk_shade_all = false;
+                LT_EACH(g_pk_shade_all = false);
             }
         }
     }
@@ -9739,7 +10380,7 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
             g_dm_all = keep_all; g_dm_odd = keep_odd; g_dm_y0 = keep_y0;
         }
         const bool oc_plain = !oc_done;
-        if (!oc_done) { draw_octopus(&c); g_obb_ok = false; }
+        if (!oc_done) { MV_OCTO(draw_octopus(&c)); g_obb_ok = false; }
         g_oc_clip = 0; g_oc_stack = 0;
         if (!sgv && oc_plain) {                                    /* THE WEAVE (the last resort: no mask at all): the back fronds again over the opening's box, after it */
             const int fy_ = (int)tank_decor_fy(t, oc_item), wx0 = g_oc_cx - 28 < 0 ? 0 : g_oc_cx - 28, wx1 = g_oc_cx + 28 > TANK_W - 1 ? TANK_W - 1 : g_oc_cx + 28, wy0 = fy_ - 60 < 0 ? 0 : fy_ - 60, wy1 = fy_ + 1 > TANK_H - 1 ? TANK_H - 1 : fy_ + 1;
@@ -9750,9 +10391,9 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
                 int z = bed_z(t, b);
                 if (z == DECOR_Z_FRONT || bx1 + 14 < wx0 || bx0 - 14 > wx1) continue;
                 g_veg_skip = veg_skip_for(t, b);
-                g_pk_shade_all = g_pk_lx >= 0 && (b == 3 ? tank_decor_above(t, 0, 8) : pkz == DECOR_Z_BACK);
+                LT_EACH(g_pk_shade_all = g_pk_lx >= 0 && (b == 3 ? tank_decor_above(t, 0, g_lt_item) : LT_Z == DECOR_Z_BACK));
                 draw_veg(&cw, t, b, veg_seed[b], z == DECOR_Z_BACK ? -1 : 0, false);
-                g_pk_shade_all = false;
+                LT_EACH(g_pk_shade_all = false);
             }
         }
     }
@@ -9761,17 +10402,21 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
        it (setup): three stones and a glint - dynamic, since it can move */
     {
         float ax = t->bubble_x, ay = TANK_BOT - 17;
+        lt_snap_begin(&c, (int)ax - 14, (int)ay - 7, (int)ax + 12, (int)ay + 7);   /* (a night light on it, per pixel, as 0.4.3's sweep: the re-check of tree-044) */
         fill_ellipse(&c, ax - 6, ay + 1, 7, 4, 0x2a3634, 255);
         fill_ellipse(&c, ax + 5, ay + 2, 6, 3.5f, 0x22302c, 255);
         fill_ellipse(&c, ax, ay - 2, 6, 3.5f, 0x3a4a48, 255);
         fill_ellipse(&c, ax - 1, ay - 3, 2, 1.2f, 0x5a6a68, 200);
+        lt_snap_end(&c);
         DYN_RECT((int)ax - 14, (int)ay - 7, (int)ax + 12, (int)ay + 7);
     }
     /* food pellets */
     for (int i = 0; i < MAX_FOOD; i++)
         if (t->food[i].alive) {
+            lt_snap_begin(&c, (int)t->food[i].x - 5, (int)t->food[i].y - 5, (int)t->food[i].x + 5, (int)t->food[i].y + 5);   /* (the night light on it, 0.4.4) */
             fill_ellipse(&c, t->food[i].x, t->food[i].y, 2.6f, 2.6f, 0xffbd59, 255);
             fill_ellipse(&c, t->food[i].x - 0.8f, t->food[i].y - 0.8f, 1.0f, 1.0f, 0xffe9bd, 255);
+            lt_snap_end(&c);
             DYN_RECT((int)t->food[i].x - 5, (int)t->food[i].y - 5, (int)t->food[i].x + 5, (int)t->food[i].y + 5);
         }
     /* bubbles */
@@ -9779,8 +10424,10 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
         const bubble_t *b = &t->bubble[i];
         if (g_gl_lv >= GFX_MEDIUM_DOWN && !b->column) continue;   /* GRAPHICS MEDIUM and LOW: the column's alone (the volcano's crater bubbles are its own, kept) */
         float r = b->column ? 2.6f : 1.8f;
+        lt_snap_begin(&c, (int)b->x - 5, (int)b->y - 5, (int)b->x + 5, (int)b->y + 5);   /* (the night light on it, 0.4.4) */
         fill_ellipse(&c, b->x, b->y, r, r, 0x9fd8e2, 60);
         px_blend(&c, (int)(b->x - r * 0.4f), (int)(b->y - r * 0.4f), 0xffffff, 120);
+        lt_snap_end(&c);
         DYN_RECT((int)b->x - 5, (int)b->y - 5, (int)b->x + 5, (int)b->y + 5);
     }
     /* THE DROP IN's splash (tank.h): a ring spreading on the waterline and a spray of drops thrown out and down from it */
@@ -9812,12 +10459,12 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
     if (cr_deep_front) {                                         /* in a castle IN FRONT's arch: over the fronds seen through it, under the shrimp and the fish (its rect is marked in the critter pass) */
         g_dpc_on = g_dp_crab != NULL;                            /* (its pixels recorded for the animals' put-backs) */
         if (g_dpc_on) { memset(ds()->dpc_m, 0, sizeof ds()->dpc_m); g_dpc_x0 = (int)t->cr_x - DPC_W / 2; g_dpc_y0 = (int)floorf(CR_FLOOR_Y - t->cr_y) - (DPC_H - 16); }
-        draw_crab(&c, t);
+        MV_CRAB(t, draw_crab(&c, t));
         if (g_dpc_on) { g_dpc_ok = true; g_dpc_t = t; }
         g_dpc_on = false;
     }
     if (oc_front && oc_item == 2) {                              /* rank 3: in a castle IN FRONT's arch. Its front row comes back at rank 8 and the tunnel's shade at 14, as over the crab */
-        g_oc_clip = 2; g_oc_cx = (int)lroundf(tank_decor_x(t, 2)); g_oc_stack = octo_stack(t, 2); draw_octopus(&c); g_oc_clip = 0; g_oc_stack = 0; g_obb_ok = false;
+        g_oc_clip = 2; g_oc_cx = (int)lroundf(tank_decor_x(t, 2)); g_oc_stack = octo_stack(t, 2); MV_OCTO(draw_octopus(&c)); g_oc_clip = 0; g_oc_stack = 0; g_obb_ok = false;
     }
     if (oc_den && oc_item == 2) g_dp_octo = 2;                  /* (an animal behind its whole castle: not over it through the arch) */
     g_dp_octo_under = 0;
@@ -10006,7 +10653,7 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
 #endif
         const bool kc = g_keep_clr; if (hold) g_keep_clr = false;   /* (the marks stand: the fish goes back over it) */
         PFW(0);
-        if (hold) draw_crab(&c, t); else DEP_CRAB_F(&c, fb, t);     /* (in its cave: no grass about it) */
+        if (hold) MV_CRAB(t, draw_crab(&c, t)); else DEP_CRAB_F(&c, fb, t);     /* (in its cave: no grass about it) */
         PFW(-1);
         g_keep_clr = kc;
         n = 0;
@@ -10043,7 +10690,7 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
     if (oc_live() && !oc_den && octopus_lane_front())   /* rank 9: THE OCTOPUS in its front lane (going to or from a den in a piece IN FRONT): before every piece IN FRONT, under the late fronds */
         dep_draw(&c, fb, t, 0, dep_octopus, g_obb, &g_obb_ok, OC_BOX, FISH_DEPTH_FRONT, DEP_LANE_F);
     if (oc_front && oc_item == 9) {                   /* rank 9: THE OCTOPUS in a volcano IN FRONT's cave, over the rock just restored (its lava is not kept off it yet: docs/render-stack.md) */
-        g_oc_clip = 9; g_oc_cx = (int)lroundf(tank_decor_x(t, 9)); g_oc_stack = octo_stack(t, 9); g_oc_keep = true; draw_octopus(&c); g_oc_clip = 0; g_oc_stack = 0; g_oc_keep = false; g_obb_ok = false;
+        g_oc_clip = 9; g_oc_cx = (int)lroundf(tank_decor_x(t, 9)); g_oc_stack = octo_stack(t, 9); g_oc_keep = true; MV_OCTO(draw_octopus(&c)); g_oc_clip = 0; g_oc_stack = 0; g_oc_keep = false; g_obb_ok = false;
     }
     PF(19);
     g_cr_clip = 0;                                   /* (the crab is drawn by now - a held sand dollar's top lane is out of its shelter) */
@@ -10139,7 +10786,8 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
             g_guard = g_guard_who ? t : NULL;
         }
         if (g_pc[k].item == 3 || g_pc[k].item == 4) PC_CROWN(k);
-        else if (g_pc[k].item == 8 && g_pc[k].baked) draw_pumpkin_glow(&c, g_pc[k].cx, anim(t), t->night, false, true);
+        else if (g_pc[k].item == 8 && g_pc[k].baked) { g_st_k = k; draw_pumpkin_glow(&c, g_pc[k].cx, anim(t), t->night, false, true); g_st_k = -1; }
+        else if (g_pc[k].item == 12 && g_pc[k].baked) { g_st_k = k; draw_tree_lights(&c, g_pc[k].cx, anim(t), t->night, false, true); g_st_k = -1; }
         else if (g_pc[k].item == 9) PC_VOLCANO(k);
         g_clip_k = -1;
     }
@@ -10148,9 +10796,13 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
     PROF_ADD(11, p0); PF(22);                                /* the front pieces' overlays (crowns, the candle, the lava) */
     if (tank_crit_in(t, SD_ITEM_SEAHORSE) && t->sh_x >= 0 && t->sh_front)   /* the seahorse's front lane (its rect is marked above), at its depth against the grass */
         g_dep_over = sh_stack(t), dep_draw(&c, fb, t, 0, dep_seahorse, g_hbb, &g_hbb_ok, t->sh_x, t->sh_y, 40, FISH_DEPTH_FRONT, DEP_LANE_F);   /* (its front lane: before the grass too) */
-    if (cr_top) draw_crab(&c, t);                                                                      /* the crab holding a find up; a page up: its front lane (its rect is marked above) */
-    if (tank_snail_upright(t) && snail_top) draw_snail(&c, t, true);                                   /* a page up: the snail's and the urchin's front lane, after the live pieces */
-    if (tank_crit_in(t, SD_ITEM_URCHIN) && t->urchin_x >= 0 && urchin_top) draw_urchin(&c, t);
+#ifndef ESP_PLATFORM
+    if (g_dbg_tree_late) for (int k = 0; k < g_npc; k++)   /* (--selftest-tree H's control: the tree's lights again after the seahorse - over it) */
+        if (g_pc[k].item == 12 && g_pc[k].baked) { g_st_k = k; draw_tree_lights(&c, g_pc[k].cx, anim(t), t->night, false, true); g_st_k = -1; }
+#endif
+    if (cr_top) MV_CRAB(t, draw_crab(&c, t));                                                                      /* the crab holding a find up; a page up: its front lane (its rect is marked above) */
+    if (tank_snail_upright(t) && snail_top) MV_AT(t->snail_x, t->snail_y, draw_snail(&c, t, true));                                   /* a page up: the snail's and the urchin's front lane, after the live pieces */
+    if (tank_crit_in(t, SD_ITEM_URCHIN) && t->urchin_x >= 0 && urchin_top) MV_AT(t->urchin_x, URCHIN_FLOOR_Y + t->urchin_dy - 6, draw_urchin(&c, t));
     PROF_ADD(12, p0); PF(23);                                /* the seahorse's front lane, the crab's top lane */
     if (!g_den_v) { int kc = pc_index(2); if (kc >= 0 && g_pc[kc].z == DECOR_Z_FRONT) { if (g_pc[kc].baked && cached) arch_shade_dirty(&c, kc, g_pc[kc].cx, t->night); else arch_shade(&c, kc, g_pc[kc].cx, t->night, true); } }   /* the tunnel through a castle IN FRONT: what passed it this frame (the scene carries the rest) */
     PROF_ADD(13, p0);                                /* the arch's shade */
@@ -10158,7 +10810,7 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
     /* porthole vignette: darken corners toward AMOLED black. With a scene
        cache the full-frame pass is baked into the scene and only the dynamic
        patches are re-darkened; without one, the classic per-pixel pass runs. */
-    if (cached && g_pk_lx >= 0) pk_light_dirty(&c);   /* the lantern lights what moved near it (before its vignette) */
+    /* (0.4.4: no sweep of the moved pixels by the light - the movers took their flat touch as they were drawn) */   /* the lantern lights what moved near it (before its vignette) */
     if (!g_vig_on) { /* THE VIGNETTE OFF: nothing to re-darken, cached or not */ }
     else if (cached) {
         /* one row sweep over the union of the dynamic rects: pixels marked
@@ -10245,8 +10897,8 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
         g_sg_top = TANK_H; g_bg_rec = true;
         if (g_fl_odd) { memset(g_fl_odd, 0, (size_t)TANK_H * DIRTY_WORDS_PER_ROW * 4); g_om = g_fl_odd; }   /* (SWIM DEPTH: its odd fronds, held till the next refresh) */
 #define SG_PASS(b, layer) do { g_veg_skip = veg_skip_for(t, (b)); \
-        g_pk_shade_all = g_pk_lx >= 0 && ((b) == 3 ? tank_decor_above(t, 0, 8) : pkz == DECOR_Z_BACK); \
-        draw_veg(&cg, t, (b), VEG_SEED[(b)], (layer), true); g_pk_shade_all = false; } while (0)
+        LT_EACH(g_pk_shade_all = g_pk_lx >= 0 && ((b) == 3 ? tank_decor_above(t, 0, g_lt_item) : LT_Z == DECOR_Z_BACK)); \
+        draw_veg(&cg, t, (b), VEG_SEED[(b)], (layer), true); LT_EACH(g_pk_shade_all = false); } while (0)
         for (int kb = 0; kb < tank_veg_beds(t); kb++) if (bed_z(t, bed_ord(t, kb)) == DECOR_Z_BACK) SG_PASS(bed_ord(t, kb), -1);
         for (int b = 0; b < tank_veg_beds(t); b++) if (bed_z(t, b) == DECOR_Z_MIDDLE) SG_PASS(b, 0);
 #undef SG_PASS
@@ -10264,14 +10916,17 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
         if (!gl_key_now) gl_key_now = gl_stale_check(t);
         const uint32_t hard = gl_key_now, full = g_gl_full_now;
         if (loop_ok && !t->night) gl_shrink_check(t, full);   /* THE BAND SHRINKS (by day: GRAPHICS LOW's night waits for the day, as HIGH's) */
-        g_gl_pk_last.lx = g_pk_lx; g_gl_pk_last.ly = g_pk_ly; g_gl_pk_last.under = g_pk_under_castle; g_gl_pk_last.shadows = g_pk_shadows;   /* (THE LANTERN FOR A BAKE OUTSIDE A FRAME) */
         if (hard == g_gl_hard_last && ++g_gl_still >= GL_SETTLE && gl_geometry(t) && !g_gl_task) gl_bake_frame(t, dim, pkz);   /* (in slices, under a budget; THE PATCH's boxes first; or the platform's task) */
         g_gl_dim_last = dim; g_gl_pkz_last = pkz;
         g_gl_key_last = full; g_gl_hard_last = hard;
         if (g_gl_replan) { g_gl_replan = false; gl_release(); g_gl_nomem = 0; }   /* (the next frame plans the loop afresh) */
     }
+    gl_lights_keep();                                         /* (THE LANTERN FOR A BAKE OUTSIDE A FRAME: since 0.4.4 every light - and every frame, the
+                                                                 loop's or not: the boot show's re-bake reads them too, and on HIGH at night the loop sits
+                                                                 out, so a show begun on the first night frame baked with none kept - 0.4.4 audit r2 STR2-1) */
     g_veg_seg_hold = NULL;
     g_pk_lx = -1; g_pk_under_castle = false; g_pk_shadows = false;   /* the light is this frame's: no page is ever lit by it */
+    lt1()->lx = -1; lt1()->under = false; lt1()->shadows = false; g_lt_n = 0; g_ls_fb = NULL;
     if (s_gfx_busy | s_gfx_day) gfx_busy_frame(t);   /* (THE GRAPHICS PAGE: a bake it owes, done under the tank) */
     PROF_ADD(6, p0); PF(27);
 #undef DYN_RECT
@@ -10422,13 +11077,130 @@ static void meter(ctx_t *c, int x, int y, int segs, int sw, float frac, uint32_t
     }
 }
 
+/* THE FISH CARD'S ICONS DRAWN IN CODE (0.4.4 item 8, the look approved by Strato 11-27; common/vicons.c): the card's
+   eleven icons - the four needs, the six trait poles, the unknown mark - and the fry checklist's TRUST gate (the same
+   heart) are shapes, rasterized once per scale into a plain raw icon_t, so every blit that drew the pixel art draws them
+   (blit_icon, blit_icon_locked, the badges). The bitmaps are made the first time they are asked for (on a board: the
+   boot's one-shot "stats card" timing, render_stats_card) and kept: in PSRAM on the boards (the bake allocator, never
+   internal RAM), 12 KB for the eleven at 1x and 49 KB at 2x. No room: that icon is not drawn, and asked for again. */
+#include "vicons.h"
+static void *(*g_bake_alloc)(size_t); static void (*g_bake_free)(void *);   /* (THE CARDS LENT, below: PSRAM only on the boards; unset, the heap) */
+static void *vi_alloc(size_t n) { return g_bake_alloc ? g_bake_alloc(n) : malloc(n); }
+/* THE BITMAPS A BOARD USES (the review, 11-27: made at init, not mid-frame): the eleven at 1x everywhere and the heart at
+   2x (the fry gate's detail card); on the big screens all eleven at 2x too (the 2x card). VI_MADE has room to spare. */
+static const vicon_t *const VI_WARM[] = { &vicon_hunger, &vicon_energy, &vicon_stress, &vicon_trust, &vicon_shy, &vicon_bold,
+                                          &vicon_solo, &vicon_social, &vicon_cautious, &vicon_curious, &vicon_unknown };
+#define VI_N ((int)(sizeof VI_WARM / sizeof VI_WARM[0]))
+#if RENDER_CARD_HS == 3
+#define VI_WARM_PAIRS (2 * VI_N + 1)
+#define VI_MADE 32
+#elif RENDER_CARD_HS == 4
+#define VI_WARM_PAIRS (2 * VI_N)
+#define VI_MADE 32
+#else
+#define VI_WARM_PAIRS (VI_N + 1)
+#define VI_MADE 16
+#endif
+#if defined(TANK_P4) && RENDER_CARD2X
+_Static_assert(RENDER_CARD_X + 2 * RENDER_CARD_W <= TANK_W && RENDER_CARD_Y + 2 * RENDER_CARD_H <= TANK_H, "the 2x card must fit the glass");
+#endif
+_Static_assert(VI_WARM_PAIRS <= VI_MADE, "the code-drawn icons' table must hold every bitmap the warm-up makes");
+typedef struct { const vicon_t *ic; int s; icon_t t; } vi_made_t;
+static vi_made_t *g_vi; static int g_vin;            /* (its table too on the heap - PSRAM on the boards: no internal RAM, 0.4.4) */
+static const icon_t *vicon_icon(const vicon_t *ic, int s) {   /* s: the scale in HALVES (2 = 1x, 3 = 1.5x, 4 = 2x) */
+    for (int k = 0; k < g_vin; k++) if (g_vi[k].ic == ic && g_vi[k].s == s) return &g_vi[k].t;
+    if (g_vin == VI_MADE || (!g_vi && !(g_vi = vi_alloc(sizeof *g_vi * VI_MADE)))) return NULL;
+    const int n = vicon_side(ic, s * 0.5f);
+    uint8_t *m = vi_alloc((size_t)n * n * 3);
+    if (!m) return NULL;
+    uint16_t *rgb = (uint16_t *)m; uint8_t *a = m + (size_t)n * n * 2;
+    if (!vicon_render(ic, s * 0.5f, rgb, a)) { if (g_bake_alloc && g_bake_free) g_bake_free(m); else free(m); return NULL; }   /* (no room for its scratch: asked again) */
+    g_vi[g_vin].ic = ic; g_vi[g_vin].s = s;
+    g_vi[g_vin].t = (icon_t){ (uint8_t)n, (uint8_t)n, 0, rgb, a, 0 };
+    return &g_vi[g_vin++].t;
+}
+static const icon_t *vicon_at(const icon_t *ic, int s) {   /* a code-drawn icon's own bitmap at another scale, in halves (NULL: not one) */
+    for (int k = 0; k < g_vin; k++) if (&g_vi[k].t == ic) return vicon_icon(g_vi[k].ic, s);
+    return NULL;
+}
+/* make every bitmap the board uses, now (main.c, at init: the cost lands at boot, never mid-frame on the tank task).
+   *hash: FNV-1a over their pixels, in order (render.h RENDER_VICONS_HASH: the sim's, the board logs its own against it
+   once). Returns how many were made (VI_WARM_PAIRS when all were). */
+int render_vicons_warm(uint32_t *hash) {
+    int made = 0; uint32_t h = 0x811c9dc5u;
+    for (int pass = 0; pass < 2; pass++)
+        for (int k = 0; k < VI_N; k++) {
+#if RENDER_CARD_HS == 3
+            const int sc = pass ? 3 : 2;                              /* (the Waveshare screens: 1x and the 1.5x card; the heart at 2x below) */
+#else
+            const int sc = pass ? 4 : 2;
+#endif
+#if !(defined(TANK_P4) && RENDER_CARD2X)
+            if (sc == 4 && VI_WARM[k] != &vicon_trust) continue;     /* (the pocket boards: only the heart at 2x) */
+#endif
+            for (int heart = 0; heart < 2; heart++) {
+#if RENDER_CARD_HS == 3
+                if (heart && !(pass && VI_WARM[k] == &vicon_trust)) continue;   /* (the heart's 2x: the fry gate's detail card) */
+                const icon_t *b = vicon_icon(VI_WARM[k], heart ? 4 : sc);
+#else
+                if (heart) continue;
+                const icon_t *b = vicon_icon(VI_WARM[k], sc);
+#endif
+                if (!b) continue;
+                made++;
+                for (int i = 0; i < b->w * b->h; i++) {
+                    const uint16_t v = b->pa[i] ? b->pal[i] : 0; const uint8_t by[3] = { (uint8_t)(v & 255), (uint8_t)(v >> 8), b->pa[i] };
+                    for (int q = 0; q < 3; q++) h = (h ^ by[q]) * 0x01000193u;
+                }
+            }
+        }
+    if (hash) *hash = h;
+    return made;
+}
+/* THE 2x CARD ON THE BIG SCREENS (Strato 11-27: "Yes, 2x card for big screens"): the fish card, NEXT and the toolbox at
+   twice their size with the icons drawn at 2x (card_2x_blit); the pocket boards at 1x. RENDER_CARD2X (render.h) is the
+   build's switch; the sim may turn it off at run time (PT_CARD2X=0: the control for the bench and the tests). */
+#if defined(TANK_P4) && RENDER_CARD2X
+#ifdef PT_SIM_SWITCHES
+static int g_card2x_env = -1;
+static bool card2x_wanted(void) { if (g_card2x_env < 0) { const char *e = getenv("PT_CARD2X"); g_card2x_env = !(e && *e == '0'); } return g_card2x_env; }
+#else
+#define card2x_wanted() true
+#endif
+#endif
+static int g_card_s = 1;                         /* the card drawn now: 1, or 2 on a big screen (decided once, in render_stats_card) */
+static int g_card_on_hs = 2;                     /* the scale (halves) the card last drawn was: its taps map back (render_card_tap) */
+#if defined(TANK_P4) && RENDER_CARD2X
+typedef struct { const vicon_t *ic; const icon_t *b; int x, y, alpha; } vq_t;   /* b: its 2x bitmap, fetched when the card is redrawn */
+static vq_t *g_vq; static int g_vqn;             /* the 2x card's icons, drawn after the doubling (the heap: PSRAM) */
+#endif
+static void card_icon(ctx_t *c, int x, int y, const vicon_t *ic, int alpha) {
+#if defined(TANK_P4) && RENDER_CARD2X
+    if (g_card_s == 2) {                         /* (g_vq is there: render_stats_card asks for it before it picks 2x) */
+        if (g_vqn < 16) {                        /* (its 2x bitmap asked for HERE, at the cache's redraw - never per frame: one
+                                                    missing is asked again at the next redraw, when the card's sig moves too) */
+            g_vq[g_vqn].ic = ic; g_vq[g_vqn].b = vicon_icon(ic, 4); g_vq[g_vqn].x = x; g_vq[g_vqn].y = y; g_vq[g_vqn].alpha = alpha; g_vqn++;
+        }
+        return;
+    }
+#endif
+    const icon_t *b = vicon_icon(ic, 2);
+    if (b) blit_icon(c, x, y, b, alpha);
+}
+/* THE 2x CARD's TAPS: everything it doubles is doubled about the card's top-left corner, so a tap at (x, y) on the glass
+   is the 1x layout's (X + (x - X) / 2, Y + (y - Y) / 2); a tap outside the 2x box lands outside the 1x one */
+void render_card_tap(float *x, float *y) {
+    if (g_card_on_hs == 2) return;
+    *x = RENDER_CARD_X + (*x - RENDER_CARD_X) * 2 / g_card_on_hs; *y = RENDER_CARD_Y + (*y - RENDER_CARD_Y) * 2 / g_card_on_hs;
+}
+bool render_card_hit(float x, float y) { render_card_tap(&x, &y); return RENDER_CARD_HIT1(x, y); }
 /* a trait spectrum: pole icons at both ends, the fish sits at `frac` between
  * them. Unrevealed = dimmed poles, dashed line, a "?" instead of the dot -
  * you learn who a fish is by watching it, not by reading it. */
 static void slider(ctx_t *c, int x, int y, int w, float frac, uint32_t rgb,
-                   const icon_t *lo, const icon_t *hi, bool revealed) {
-    blit_icon(c, x, y, lo, revealed ? 255 : 70);
-    blit_icon(c, x + w - 16, y, hi, revealed ? 255 : 70);
+                   const vicon_t *lo, const vicon_t *hi, bool revealed) {
+    card_icon(c, x, y, lo, revealed ? 255 : 70);
+    card_icon(c, x + w - 16, y, hi, revealed ? 255 : 70);
     int lx = x + 20, lw = w - 40, ly = y + 8;                  /* the line between poles */
     for (int xx = 0; xx < lw; xx++)
         if (revealed || (xx & 4))
@@ -10439,7 +11211,7 @@ static void slider(ctx_t *c, int x, int y, int w, float frac, uint32_t rgb,
         fill_ellipse(c, lx + lw * frac, ly - 0.5f, 3.4f, 3.4f, rgb, 255);
         fill_ellipse(c, lx + lw * frac - 1, ly - 1.5f, 1.0f, 1.0f, 0xffffff, 200);
     } else
-        blit_icon(c, lx + lw / 2 - 8, y, &icon_unknown_16, 220);
+        card_icon(c, lx + lw / 2 - 8, y, &vicon_unknown, 220);
 }
 
 static void button(ctx_t *c, int x, int y, int W, int H, uint32_t fill, uint32_t edge, const char *label, int scale);   /* below */
@@ -10452,6 +11224,9 @@ static void card_draw(ctx_t c, const tank_t *t, int fish_idx) {
      * above the divider, WHO THEY ARE (slow traits - pole-to-pole spectrum
      * sliders) below it. Iconified 2026-08-30 with Strato's pixel art. */
     const int X = RENDER_CARD_X, Y = RENDER_CARD_Y, W = RENDER_CARD_W, H = RENDER_CARD_H; /* x clear of the curved bezel */
+#if defined(TANK_P4) && RENDER_CARD2X
+    g_vqn = 0;
+#endif
     /* backdrop: 28k blended pixels - hoisted (this alone was most of the
      * card's ~12 ms/frame on the device through per-pixel px_blend) */
     src_t bg = src_color(0x04141a, 1.0f);
@@ -10471,15 +11246,15 @@ static void card_draw(ctx_t c, const tank_t *t, int fish_idx) {
     /* needs: 5 segments each. Hunger is shown as FULLNESS - a full belly is
      * a full meter, and it drains as the fish gets hungry (a food icon next
      * to a growing bar read backwards) */
-    struct { const icon_t *ic; float v; uint32_t rgb; } needs[4] = {
-        { &icon_hunger, 10.0f - f->hunger, 0xffbd59 },
-        { &icon_energy, f->energy,         0x78d67d },
-        { &icon_stress, f->stress,         0xf25b65 },
-        { &icon_trust,  f->trust,          0xffd166 },
+    struct { const vicon_t *ic; float v; uint32_t rgb; } needs[4] = {
+        { &vicon_hunger, 10.0f - f->hunger, 0xffbd59 },
+        { &vicon_energy, f->energy,         0x78d67d },
+        { &vicon_stress, f->stress,         0xf25b65 },
+        { &vicon_trust,  f->trust,          0xffd166 },
     };
     for (int i = 0; i < 4; i++) {
         int ry = Y + 30 + i * 27;
-        blit_icon(&c, X + 8, ry, needs[i].ic, 255);
+        card_icon(&c, X + 8, ry, needs[i].ic, 255);
         meter(&c, X + 38, ry + 7, 5, 14, needs[i].v / 10.0f, needs[i].rgb);
     }
 
@@ -10498,9 +11273,12 @@ static void card_draw(ctx_t c, const tank_t *t, int fish_idx) {
     bool saw_bold = f->ms_bits & MS_FIRST_DART;
     bool saw_social = f->ms_bits & MS_FIRST_FOLLOW;
     bool saw_curious = f->ms_bits & (MS_INSPECTED | MS_FIRST_BUBBLES);
-    slider(&c, TX, TY,      TW, f->bold,             0xffffff, &icon_shy,      &icon_bold,    saw_bold);
-    slider(&c, TX, TY + 26, TW, f->sociable,         0x38dcc7, &icon_solo,     &icon_social,  saw_social);
-    slider(&c, TX, TY + 52, TW, f->curiosity / 10.0f, 0x6db9ff, &icon_cautious, &icon_curious, saw_curious);
+#ifdef PT_SIM_SWITCHES
+    if (getenv("PT_VICONS_REVEAL")) saw_bold = saw_social = saw_curious = true;   /* (the proposal's pictures: every pole lit) */
+#endif
+    slider(&c, TX, TY,      TW, f->bold,             0xffffff, &vicon_shy,      &vicon_bold,    saw_bold);
+    slider(&c, TX, TY + 26, TW, f->sociable,         0x38dcc7, &vicon_solo,     &vicon_social,  saw_social);
+    slider(&c, TX, TY + 52, TW, f->curiosity / 10.0f, 0x6db9ff, &vicon_cautious, &vicon_curious, saw_curious);
 
     /* the way onward (2026-09-16): a MORE button in the pages' dress at the
        foot of the card. The whole card was already the tap that opens the
@@ -10524,6 +11302,32 @@ static int g_card_fish = -1; static double g_card_t = -1; static unsigned g_card
 static unsigned g_card_gen;
 #endif
 void render_set_card_cache(uint16_t *buf) { g_card = buf; g_card_fish = -1; }
+static int g_card_drawn_s;                 /* the scale the 1x cache was drawn for (its icons drawn, or queued for 2x) */
+#ifdef PT_SIM_SWITCHES
+void render_card2x_keep(int on) {          /* (the sim's test: the 2x choice changed WITHOUT asking for a redraw - the cache must see it) */
+#if defined(TANK_P4) && RENDER_CARD2X
+    g_card2x_env = on != 0;
+#else
+    (void)on;
+#endif
+}
+int render_card_drawn_scale(void) { return g_card_drawn_s; }   /* (the sim's test: 1, 2 the Tab5's 2x, 3 the Waveshare 1.5x card the cache was drawn for) */
+int render_card2x_queued(void) {           /* (the sim's test: the icons the last cache redraw queued for 2x) */
+#if defined(TANK_P4) && RENDER_CARD2X
+    return g_vqn;
+#else
+    return 0;
+#endif
+}
+void render_card2x(int on) {               /* (the sim: the bench's and the tests' A/B; the card redrawn) */
+#if defined(TANK_P4) && RENDER_CARD2X
+    g_card2x_env = on != 0;
+#else
+    (void)on;
+#endif
+    g_card_fish = -1;
+}
+#endif
 
 /* the snail's card (2026-09-16, Strato: "tapping the snail show a simple
    card with the upright snail image and how much algae has been grazed so
@@ -10932,9 +11736,9 @@ void render_modal_cache_on(bool on) {   /* (the director's `link bake on|off`: t
  * asks again BAKE_RETRY_FRAMES later. Fixed buffers (render_set_modal_cache, the sim) are never given back. */
 #define BAKE_IDLE_FRAMES  75                            /* ~3 s at the frame cap: a card closed and opened again keeps its bake */
 #define BAKE_RETRY_FRAMES 25
-static void *(*g_bake_alloc)(size_t); static void (*g_bake_free)(void *);
+/* (g_bake_alloc, g_bake_free: with the code-drawn icons, above) */
 static unsigned g_bake_seen[2], g_bake_retry[2];
-void render_set_modal_alloc(void *(*alloc)(size_t), void (*release)(void *)) { g_bake_alloc = alloc; g_bake_free = release; }
+void render_set_modal_alloc(void *(*alloc)(size_t), void (*release)(void *)) { g_bake_alloc = alloc; g_bake_free = release; vicon_set_alloc(alloc, release); }   /* (the code-drawn icons' scratch too) */
 static void bake_want(bake_t *b, int i) {               /* where the card is drawn, before it asks for its buffer */
     g_bake_seen[i] = g_rframe;
     if (b->buf || g_bake_off || !g_bake_alloc || g_rframe < g_bake_retry[i]) return;
@@ -11414,9 +12218,135 @@ void render_crit_portrait(uint16_t *fb, int stride, const tank_t *t, int k, int 
     }
 }
 
-static void tools_draw(ctx_t *c, const tank_t *t, int fish);   /* the toolbox and GIVE's tile, below */
-static void next_draw(ctx_t *c, const tank_t *t);    /* the NEXT FISH arrow, below */
+static void tools_draw(ctx_t *c, const tank_t *t, int fish, int s);   /* the toolbox and GIVE's tile, below (s: 2 with the 2x card) */
+static void next_draw(ctx_t *c, const tank_t *t, int s);    /* the NEXT FISH arrow, below */
+#if defined(TANK_P4) && RENDER_CARD2X
+/* THE 2x CARD (the big screens): the card is drawn at 1x into its cache as on every board (its icons queued, not drawn),
+   and every frame put into the frame at twice its size about its top-left corner, straight from that cache, with the
+   icons' own 2x bitmaps blended over it (no 2x cache: the review, 11-27 - one 64 KB read, not 256 KB) - the way the 0.4.3
+   notices are doubled (card_2x): its tiles marked and signed by the cache's generation, the copy skipped in a dry pass.
+   NEXT and the toolbox are drawn at 2x where they stand (tools_draw / next_draw, s = 2), their see-through ground over
+   the water actually behind them. */
+#if RENDER_CARD_HS == 4                               /* (the doubled card: the Tab5's; the Waveshare screens draw theirs at 1.5x) */
+static void card_2x_blit(uint16_t *fb, int stride) {
+    const int W2 = 2 * RENDER_CARD_W, H2 = 2 * RENDER_CARD_H, X0 = RENDER_CARD_X, Y0 = RENDER_CARD_Y;
+    OV_RECT(fb, X0, Y0, X0 + W2 - 1, Y0 + H2 - 1, 0xca4d2000u ^ g_card_gen);   /* (a copy: signed by what it copies) */
+    if (!OV_COPIES(fb)) return;
+    for (int j = 0; j < H2 && Y0 + j < TANK_H; j++) {
+        const uint16_t *src = g_card + (j / 2) * RENDER_CARD_W; uint16_t *d = fb + (size_t)(Y0 + j) * stride + X0;
+        for (int i = 0; i < RENDER_CARD_W; i++) { d[2 * i] = d[2 * i + 1] = src[i]; }
+        touch_span_f(X0, X0 + W2 - 1, Y0 + j);
+    }
+    for (int k = 0; k < g_vqn; k++) {          /* the icons at 2x: px565_blend's arithmetic, straight into the frame */
+        const icon_t *b = g_vq[k].b;
+        if (!b) continue;
+        const int x0 = X0 + 2 * (g_vq[k].x - X0), y0 = Y0 + 2 * (g_vq[k].y - Y0);
+        for (int j = 0; j < b->h; j++) {
+            if (y0 + j < 0 || y0 + j >= TANK_H) continue;
+            uint16_t *row = fb + (size_t)(y0 + j) * stride;
+            for (int i = 0; i < b->w; i++) {
+                const int a = b->pa[j * b->w + i] * g_vq[k].alpha >> 8, fx = x0 + i;
+                if (!a || fx < 0 || fx >= TANK_W) continue;
+                const uint16_t v = b->pal[j * b->w + i], cur = FB_SWAP16(row[fx]);
+                const int r = (cur >> 11) + (((v >> 11) - (cur >> 11)) * a >> 8);
+                const int g = ((cur >> 5) & 63) + ((((v >> 5) & 63) - ((cur >> 5) & 63)) * a >> 8);
+                const int bl = (cur & 31) + (((v & 31) - (cur & 31)) * a >> 8);
+                row[fx] = FB_SWAP16((uint16_t)((r << 11) | (g << 5) | bl));
+            }
+        }
+    }
+}
+#endif
+#endif
+#if RENDER_CARD_HS == 3
+/* THE 1.5x CARD (the Waveshare screens: the 10.1, 8 and 7 inch; Strato 11-29: "the cards feel perfect size on the tab5 but
+   too large on the 10.1 ... all the waveshare boards should get the 1.5x treatment"). Not the 1x card scaled - a scale of
+   3:2 would draw one pixel in two twice and the letters would limp - but the card DRAWN at 1.5x: every measure of the 1x
+   card times 1.5 (K15), the pixel font at its scale 3 (the 1x card's 2), the bars 21 x 15 with 3 px gaps (14 x 10, 2),
+   the icons drawn by vicons.c at 1.5x (36 and 24 px), the slider track 3 px (2), its dash 6 on 6 off (4, 4); the 1 px
+   frame and divider 2 px. Cached as the 1x card is (4x a second at most, over the still water) at its own size; NEXT and
+   the toolbox are drawn at 1.5x where they stand (tools_draw / next_draw, s = 3). The Tab5 keeps the 2x card. */
+#define K15(v) ((3 * (v) + 1) / 2)
+#define CARD15_W K15(RENDER_CARD_W)
+#define CARD15_H K15(RENDER_CARD_H)
+_Static_assert(RENDER_CARD_X + CARD15_W <= TANK_W && RENDER_CARD_Y + CARD15_H <= TANK_H, "the 1.5x card must fit the glass");
+_Static_assert(RENDER_CARD_Y + K15(RENDER_CARD_H + RENDER_TOOLS_GAP + 2 * 8 + 2 * 54 + 6) <= TANK_H,   /* (TILE_PAD 8, TILE_H 54, TILE_GAP 6: two rows) */
+               "the 1.5x card's toolbox, two rows under it, must fit the glass (the 7 inch's is 720 tall)");
+static uint16_t *g_card15;                       /* its cache, CARD15_W x CARD15_H (PSRAM on the boards) */
+static void icon15(ctx_t *c, int x, int y, const vicon_t *ic, int alpha) { const icon_t *b = vicon_icon(ic, 3); if (b) blit_icon(c, x, y, b, alpha); }
+static void meter15(ctx_t *c, int x, int y, float frac, uint32_t rgb) {   /* meter() at 1.5x: 5 segments 21 x 15, 3 apart */
+    if (frac < 0) frac = 0;
+    if (frac > 1) frac = 1;
+    const float per = 1.0f / 5;
+    src_t on = src_color(rgb, c->dim), off = src_color(0x2a3f45, c->dim);
+    for (int sg = 0; sg < 5; sg++) {
+        const int sx = x + sg * 24;
+        const float have = (frac - sg * per) / per;
+        const int fw = have >= 1 ? 21 : have <= 0 ? 0 : (int)(have * 21 + 0.5f);
+        for (int yy = 0; yy < 15; yy++) {
+            if (fw > 0)  span(c, sx, sx + fw - 1, y + yy, &on, 235);
+            if (fw < 21) span(c, sx + fw, sx + 20, y + yy, &off, 150);
+        }
+    }
+}
+static void slider15(ctx_t *c, int x, int y, int w, float frac, uint32_t rgb, const vicon_t *lo, const vicon_t *hi, bool revealed) {
+    icon15(c, x, y, lo, revealed ? 255 : 70);                                 /* slider() at 1.5x */
+    icon15(c, x + w - 24, y, hi, revealed ? 255 : 70);
+    const int lx = x + 30, lw = w - 60, ly = y + 12;
+    for (int xx = 0; xx < lw; xx++)
+        if (revealed || (xx % 12) >= 6)
+            for (int yy = -2; yy <= 0; yy++) px_blend(c, lx + xx, ly + yy, 0x2a3f45, revealed ? 200 : 110);
+    if (revealed) {
+        if (frac < 0) frac = 0;
+        if (frac > 1) frac = 1;
+        fill_ellipse(c, lx + lw * frac, ly - 1.0f, 5.1f, 5.1f, rgb, 255);
+        fill_ellipse(c, lx + lw * frac - 1.5f, ly - 2.5f, 1.5f, 1.5f, 0xffffff, 200);
+    } else icon15(c, lx + lw / 2 - 12, y, &vicon_unknown, 220);
+}
+static void card_draw15(ctx_t c, const tank_t *t, int fish_idx) {   /* card_draw() at 1.5x - its layout, its words, its order */
+    const fish_t *f = &t->fish[fish_idx];
+    const int X = RENDER_CARD_X, Y = RENDER_CARD_Y, W = CARD15_W, H = CARD15_H;
+    src_t bg = src_color(0x04141a, 1.0f);
+    for (int y = Y; y < Y + H; y++) span(&c, X, X + W - 1, y, &bg, 215);
+    const uint16_t fc = rgb565(f->color, 1);
+    for (int k = 0; k < 2; k++) {                                            /* the frame, 2 px, in the fish's own colour */
+        for (int x = X; x < X + W; x++) { px(&c, x, Y + k, fc); px(&c, x, Y + H - 1 - k, fc); }
+        for (int y = Y; y < Y + H; y++) { px(&c, X + k, y, fc); px(&c, X + W - 1 - k, y, fc); }
+    }
+    draw_text(&c, X + K15(8), Y + K15(8), 3, 0xffffff, f->name);
+    fill_ellipse(&c, X + W - 21, Y + 21, 4.8f, 4.8f, 0xffffff, (int)(40 + 200 * f->goal.confidence));
+    struct { const vicon_t *ic; float v; uint32_t rgb; } needs[4] = {
+        { &vicon_hunger, 10.0f - f->hunger, 0xffbd59 },
+        { &vicon_energy, f->energy,         0x78d67d },
+        { &vicon_stress, f->stress,         0xf25b65 },
+        { &vicon_trust,  f->trust,          0xffd166 },
+    };
+    for (int i = 0; i < 4; i++) {
+        const int ry = Y + K15(30 + i * 27);
+        icon15(&c, X + K15(8), ry, needs[i].ic, 255);
+        meter15(&c, X + K15(38), ry + K15(7), needs[i].v / 10.0f, needs[i].rgb);
+    }
+    for (int x = X + K15(8); x < X + W - K15(8); x++) { px_blend(&c, x, Y + K15(142), 0x2a3f45, 200); px_blend(&c, x, Y + K15(142) + 1, 0x2a3f45, 200); }
+    bool saw_bold = f->ms_bits & MS_FIRST_DART;
+    bool saw_social = f->ms_bits & MS_FIRST_FOLLOW;
+    bool saw_curious = f->ms_bits & (MS_INSPECTED | MS_FIRST_BUBBLES);
+#ifdef PT_SIM_SWITCHES
+    if (getenv("PT_VICONS_REVEAL")) saw_bold = saw_social = saw_curious = true;
+#endif
+    slider15(&c, X + K15(8), Y + K15(152), W - 2 * K15(8), f->bold,             0xffffff, &vicon_shy,      &vicon_bold,    saw_bold);
+    slider15(&c, X + K15(8), Y + K15(178), W - 2 * K15(8), f->sociable,         0x38dcc7, &vicon_solo,     &vicon_social,  saw_social);
+    slider15(&c, X + K15(8), Y + K15(204), W - 2 * K15(8), f->curiosity / 10.0f, 0x6db9ff, &vicon_cautious, &vicon_curious, saw_curious);
+    const bool evo = tank_evo_ready(f);
+    const int bx = X + K15(8), by = Y + K15(RENDER_CARD_H - 8 - CARD_MORE_H), bw = W - 2 * K15(8), bh = K15(CARD_MORE_H);
+    const uint32_t fill = evo ? 0x3a2c08 : 0x1c2f36, edge = evo ? 0xffd166 : 0x9fd8e2;   /* button() at 1.5x: its 2 px edge 3 px */
+    const char *label = evo ? "EVOLVE" : "MORE";
+    rect_fill(&c, bx, by, bw, bh, fill);
+    for (int k = 0; k < 3; k++) rect_edge(&c, bx + k, by + k, bw - 2 * k, bh - 2 * k, edge);
+    draw_text(&c, bx + (bw - text_w(label, 3)) / 2, by + (bh - 7 * 3) / 2, 3, 0xffffff, label);
+}
+#endif
 void render_stats_card(const tank_t *t, int fish_idx, uint16_t *fb, int stride) {
+    g_card_on_hs = 2;                                 /* (set again below only when a bigger card is drawn: every other way out is 1x) */
     if (render_critter_here(t, fish_idx)) {
         ctx_t sc = ctx_full(fb, stride, 1.0f);
         switch (fish_idx) {
@@ -11445,28 +12375,68 @@ void render_stats_card(const tank_t *t, int fish_idx, uint16_t *fb, int stride) 
     const fish_t *f = &t->fish[fish_idx];
     ring(&c, f->x, f->y, 17 * f->size, f->color);
     unsigned ep; const uint16_t *scene = render_scene_buf(&ep);
+    /* the 2x card (the big screens), decided ONCE here: only with the cached card (its 2x is made from the cache) and room
+       for its icons' queue; otherwise the card is the 1x card, its icons drawn, its taps 1x (the review, 11-27) */
+    g_card_s = 1;
+#if RENDER_CARD_HS == 3
+    if (g_card && scene && card2x_wanted() && (g_card15 || (g_card15 = vi_alloc(sizeof *g_card15 * CARD15_W * CARD15_H)))) g_card_s = 3;   /* (3: the 1.5x card) */
+#elif RENDER_CARD_HS == 4
+    if (g_card && scene && card2x_wanted() && (g_vq || (g_vq = vi_alloc(sizeof *g_vq * 16)))) g_card_s = 2;
+#endif
     if (g_card && scene) {
-        if (fish_idx != g_card_fish || ep != g_card_epoch ||
+        if (fish_idx != g_card_fish || ep != g_card_epoch || g_card_drawn_s != g_card_s ||
             t->clock - g_card_t > 0.25f || t->clock < g_card_t) {
+#if RENDER_CARD_HS == 3
+            if (g_card_s == 3) {                     /* the 1.5x card, drawn at its size over the still water */
+                for (int y = 0; y < CARD15_H; y++)
+                    memcpy(g_card15 + y * CARD15_W, scene + (RENDER_CARD_Y + y) * TANK_W + RENDER_CARD_X, CARD15_W * 2);
+                ctx_t c15 = { g_card15, CARD15_W, 1.0f, RENDER_CARD_X, RENDER_CARD_Y, CARD15_W, CARD15_H };
+                card_draw15(c15, t, fish_idx);
+            } else
+#endif
+            {
             for (int y = 0; y < RENDER_CARD_H; y++)
                 memcpy(g_card + y * RENDER_CARD_W,
                        scene + (RENDER_CARD_Y + y) * TANK_W + RENDER_CARD_X, RENDER_CARD_W * 2);
             ctx_t cc = { g_card, RENDER_CARD_W, 1.0f, RENDER_CARD_X, RENDER_CARD_Y, RENDER_CARD_W, RENDER_CARD_H };
             card_draw(cc, t, fish_idx);
-            g_card_fish = fish_idx; g_card_epoch = ep; g_card_t = t->clock;
+            }
+            g_card_fish = fish_idx; g_card_epoch = ep; g_card_t = t->clock; g_card_drawn_s = g_card_s;
 #ifdef TANK_P4
             g_card_gen++;                            /* (the cached card redrawn: its tiles' sig moves with it) */
 #endif
         }
-        for (int y = 0; y < RENDER_CARD_H && OV_COPIES(fb); y++) {
-            memcpy(fb + (RENDER_CARD_Y + y) * stride + RENDER_CARD_X,
-                   g_card + y * RENDER_CARD_W, RENDER_CARD_W * 2);
-            touch_span_f(RENDER_CARD_X, RENDER_CARD_X + RENDER_CARD_W - 1, RENDER_CARD_Y + y);
+#if RENDER_CARD_HS == 3
+        if (g_card_s == 3) {                              /* the 1.5x card's cache into the frame, as the 1x card's is */
+            for (int y = 0; y < CARD15_H && OV_COPIES(fb); y++) {
+                memcpy(fb + (RENDER_CARD_Y + y) * stride + RENDER_CARD_X, g_card15 + y * CARD15_W, CARD15_W * 2);
+                touch_span_f(RENDER_CARD_X, RENDER_CARD_X + CARD15_W - 1, RENDER_CARD_Y + y);
+            }
+            OV_RECT(fb, RENDER_CARD_X, RENDER_CARD_Y, RENDER_CARD_X + CARD15_W - 1, RENDER_CARD_Y + CARD15_H - 1, 0xca4d1500u ^ g_card_gen);
+        } else
+#elif RENDER_CARD_HS == 4
+        if (g_card_s == 2) card_2x_blit(fb, stride);      /* (the 1x copy is not made: the 2x card covers it) */
+        else
+#endif
+        {
+            for (int y = 0; y < RENDER_CARD_H && OV_COPIES(fb); y++) {
+                memcpy(fb + (RENDER_CARD_Y + y) * stride + RENDER_CARD_X,
+                       g_card + y * RENDER_CARD_W, RENDER_CARD_W * 2);
+                touch_span_f(RENDER_CARD_X, RENDER_CARD_X + RENDER_CARD_W - 1, RENDER_CARD_Y + y);
+            }
+            OV_RECT(fb, RENDER_CARD_X, RENDER_CARD_Y, RENDER_CARD_X + RENDER_CARD_W - 1, RENDER_CARD_Y + RENDER_CARD_H - 1, 0xca4d0000u ^ g_card_gen);   /* (a copy, not the primitives) */
         }
-        OV_RECT(fb, RENDER_CARD_X, RENDER_CARD_Y, RENDER_CARD_X + RENDER_CARD_W - 1, RENDER_CARD_Y + RENDER_CARD_H - 1, 0xca4d0000u ^ g_card_gen);   /* (a copy, not the primitives) */
     } else card_draw(c, t, fish_idx);
-    tools_draw(&c, t, fish_idx);
-    next_draw(&c, t);
+#if defined(TANK_P4) && RENDER_CARD2X
+    const int hs = g_card_s == 3 ? 3 : g_card_s == 2 ? 4 : 2;     /* (the scale in halves: 1.5x on the Waveshare screens, 2x on the Tab5) */
+    tools_draw(&c, t, fish_idx, hs);
+    next_draw(&c, t, hs);
+    g_card_on_hs = hs;
+#else
+    tools_draw(&c, t, fish_idx, 2);                  /* (the pocket boards: 1x, folded at compile time - no bigger card in their image) */
+    next_draw(&c, t, 2);
+#endif
+    g_card_s = 1;                                     /* (anything else that draws a card icon is 1x) */
 }
 
 /* ---- the toolbox (2026-10-01) ----
@@ -11491,18 +12461,91 @@ static void shade_box(ctx_t *c, int x, int y, int w, int h) {
 static void rect_fill(ctx_t *c, int x, int y, int w, int h, uint32_t rgb);   /* below */
 /* the NEXT FISH arrow (0.3.9) beside the card's top right: drawn every
    frame like the toolbox (outside the card's cache) */
-static void next_draw(ctx_t *c, const tank_t *t) {
+/* THE 2x CARD's NEIGHBOURS (s = 2, the big screens): the toolbox and NEXT laid out at 1x, every box put at twice its size
+   about the card's corner (S2X / S2Y), a 1 px edge drawn 2 px thick: the doubled picture, but drawn where it stands, so
+   their see-through ground shades the water behind them there (the review, 11-27: a doubled copy showed the water from
+   the 1x place). s = 1: the 1x drawing exactly. */
+/* s is the scale in HALVES (2 = 1x, 3 = 1.5x on the Waveshare screens, 4 = 2x on the Tab5): every box's corners scaled about
+   the card's corner and rounded down, so boxes that touch at 1x still touch; a 1 px edge is 1, 2, 2 px thick */
+#define S2X(x) (RENDER_CARD_X + (s * ((x) - RENDER_CARD_X)) / 2)
+#define S2Y(y) (RENDER_CARD_Y + (s * ((y) - RENDER_CARD_Y)) / 2)
+static void edge_s(ctx_t *c, int x, int y, int w, int h, uint32_t rgb, int s) {   /* the 1x box (x, y, w, h)'s edge, scaled */
+    const int X = S2X(x), Y = S2Y(y), W = S2X(x + w) - X, H = S2Y(y + h) - Y, t = (s + 1) / 2;
+    for (int k = 0; k < t; k++) rect_edge(c, X + k, Y + k, W - 2 * k, H - 2 * k, rgb);
+}
+static void fill_s(ctx_t *c, int x, int y, int w, int h, uint32_t rgb, int s) { rect_fill(c, S2X(x), S2Y(y), S2X(x + w) - S2X(x), S2Y(y + h) - S2Y(y), rgb); }
+static void icon_s(ctx_t *c, int x, int y, const icon_t *ic, int sc, int alpha, int s) {   /* the 1x blit at scale sc, put at s
+                                                                                          (alpha 256: the icon's own, as blit_icon_scaled) */
+    /* (the re-check, 11-28: each source pixel is a k x k block over the tile's flat fill, so it is blended ONCE - against
+       the block's first pixel, px565_blend's arithmetic - and the block written as spans, each row marked and touched
+       once: the same pixels as k x k px565_blends, a sixteenth of the blend work at 4x) */
+    const int X = S2X(x), Y = S2Y(y);
+    if ((sc * s) & 1) {                                  /* (an odd half: 1x art at 1.5x - GIVE's tile - each output pixel takes its
+                                                            nearest source pixel; the only art on these cards that is not crisp) */
+        const int n = (ic->w * sc * s) / 2, m = (ic->h * sc * s) / 2;
+        for (int j = 0; j < m; j++) for (int i = 0; i < n; i++) {
+            uint16_t v; uint8_t a; icon_at(ic, (j * 2 / (sc * s)) * ic->w + i * 2 / (sc * s), &v, &a);
+            if (a) px565_blend(c, X + i, Y + j, v, a * alpha >> 8);
+        }
+        return;
+    }
+    const int k = sc * s / 2;
+    uint16_t val[64]; uint8_t on[64];
+    if (ic->w > 64) return;
+    for (int j = 0; j < ic->h; j++) {
+        const int y0 = Y + j * k;
+        uint32_t sig = 0x1c05a1u ^ (uint32_t)j;
+        for (int i = 0; i < ic->w; i++) {
+            uint16_t v; uint8_t a; icon_at(ic, j * ic->w + i, &v, &a);
+            on[i] = a != 0 && CTX_IN(c, X + i * k, y0);
+            if (!on[i]) continue;
+            const int aa = a * alpha >> 8;
+            const uint16_t cur = FB_SWAP16(CTX_PX(c, X + i * k, y0));
+            const int r = (cur >> 11) + (((v >> 11) - (cur >> 11)) * aa >> 8);
+            const int g = ((cur >> 5) & 63) + ((((v >> 5) & 63) - ((cur >> 5) & 63)) * aa >> 8);
+            const int b = (cur & 31) + (((v & 31) - (cur & 31)) * aa >> 8);
+            val[i] = (uint16_t)((r << 11) | (g << 5) | b);
+            sig = (sig ^ (uint32_t)i << 16 ^ val[i]) * 16777619u;
+        }
+        for (int yy = 0; yy < k; yy++) {
+            const int fy = y0 + yy;
+            int xa = 1 << 30, xb = -1;
+            for (int i = 0; i < ic->w; i++) {
+                if (!on[i]) continue;
+                for (int xx = 0; xx < k; xx++) {
+                    const int fx = X + i * k + xx;
+                    if (!CTX_IN(c, fx, fy) || !OV_AT(c, fx, fy)) continue;
+                    CTX_PX(c, fx, fy) = FB_SWAP16(val[i]);
+                    if (fx < xa) xa = fx;
+                    if (fx > xb) xb = fx;
+                }
+            }
+            if (xb < 0) continue;
+#ifdef TANK_P4
+            OV_SPAN(c, xa, xb, fy, sig);
+#endif
+            bb_add(xa, xb, fy); TOUCH_SPAN(c, xa, xb, fy);
+        }
+    }
+}
+static void next_draw(ctx_t *c, const tank_t *t, int s) {
     const int X = RENDER_NEXT_X, Y = RENDER_NEXT_Y, W = RENDER_NEXT_W, H = RENDER_NEXT_H;
     const uint32_t rgb = t->n_fish > 1 ? 0x9fd8e2 : 0x2c4a52;
-    shade_box(c, X, Y, W, H);
-    rect_edge(c, X, Y, W, H, rgb); rect_edge(c, X + 1, Y + 1, W - 2, H - 2, 0x1c2f36);
+    shade_box(c, S2X(X), S2Y(Y), S2X(X + W) - S2X(X), S2Y(Y + H) - S2Y(Y));
+    edge_s(c, X, Y, W, H, rgb, s); edge_s(c, X + 1, Y + 1, W - 2, H - 2, 0x1c2f36, s);
     int cx = X + W / 2, cy = Y + H / 2;
+    if (s & 1) {                                            /* (1.5x: the triangle as its outline, not columns of 1.5 px) */
+        const float xs[3] = { (float)S2X(cx - 4), (float)S2X(cx - 4), (float)S2X(cx + 5) }, ys[3] = { (float)S2Y(cy - 8), (float)S2Y(cy + 9), (float)S2Y(cy) + 0.75f };
+        fill_poly(c, xs, ys, 3, rgb);
+        return;
+    }
     for (int i = 0; i < 9; i++) {                           /* a solid triangle, 9 wide, 17 tall, pointing on */
         int hh = 8 - i;
-        rect_fill(c, cx - 4 + i, cy - hh, 1, 2 * hh + 1, rgb);
+        fill_s(c, cx - 4 + i, cy - hh, 1, 2 * hh + 1, rgb, s);
     }
 }
 bool render_next_hit(float x, float y) {
+    render_card_tap(&x, &y);                                /* (the 2x card on the big screens) */
     return x >= RENDER_NEXT_X - RENDER_SIDE_GAP / 2 && x < RENDER_NEXT_X + RENDER_NEXT_W + 16 &&
            y >= RENDER_NEXT_Y - 8 && y < RENDER_NEXT_Y + RENDER_NEXT_H + 12;
 }
@@ -11540,7 +12583,7 @@ static int tools_layout(const tank_t *t, int fish, int *tile, int *tx, int *ty, 
     *bw = 2 * TILE_PAD + TILE_W; *bh = 2 * TILE_PAD + n * TILE_H + (n - 1) * TILE_GAP;
     *bx = RENDER_CARD_X - RENDER_SIDE_GAP - *bw; *by = TANK_H / 2 - *bh / 2;
     for (int k = 0; k < n; k++) { tx[k] = *bx + TILE_PAD; ty[k] = *by + TILE_PAD + k * (TILE_H + TILE_GAP); }
-#elif defined(TANK_WATCH) || defined(TANK_SQUARE)
+#elif defined(TANK_WATCH) || defined(TANK_SQUARE) || RENDER_CARD_HS == 3   /* (the Waveshare screens' 1.5x card too: Strato 11-29, "stack below as they do on the square") */
     *bx = RENDER_CARD_X; *by = RENDER_CARD_Y + RENDER_CARD_H + RENDER_TOOLS_GAP;
     *bw = 2 * TILE_PAD + 2 * TILE_W + TILE_GAP; *bh = 2 * TILE_PAD + (n > 2 ? 2 * TILE_H + TILE_GAP : TILE_H);
     for (int k = 0; k < n; k++) { tx[k] = *bx + TILE_PAD + (k % 2) * (TILE_W + TILE_GAP); ty[k] = *by + TILE_PAD + (k / 2) * (TILE_H + TILE_GAP); }
@@ -11552,30 +12595,32 @@ static int tools_layout(const tank_t *t, int fish, int *tile, int *tx, int *ty, 
     return n;
 }
 static const icon_t *tool_icon(int tool) { return tool == TOOL_SCISSORS ? &icon_tool_scissors : tool == TOOL_BREED ? &icon_tool_breed : &icon_tool_sponge; }
-static void tools_draw(ctx_t *c, const tank_t *t, int fish) {
+static void tools_draw(ctx_t *c, const tank_t *t, int fish, int s) {
     int tile[4], tx[4], ty[4], X, Y, W, H;
     int n = tools_layout(t, fish, tile, tx, ty, &X, &Y, &W, &H);
-    shade_box(c, X, Y, W, H);
-    rect_edge(c, X, Y, W, H, 0x9fd8e2); rect_edge(c, X + 1, Y + 1, W - 2, H - 2, 0x1c2f36);
+    shade_box(c, S2X(X), S2Y(Y), S2X(X + W) - S2X(X), S2Y(Y + H) - S2Y(Y));
+    edge_s(c, X, Y, W, H, 0x9fd8e2, s); edge_s(c, X + 1, Y + 1, W - 2, H - 2, 0x1c2f36, s);
     for (int k = 0; k < n; k++) {
         const int x = tx[k], y = ty[k];
         if (tile[k] == RENDER_TOOLS_GIVE) {          /* GIVE: the gold (GIVE -> the modal; ASKING lit; dim when it cannot go, or GIVEN) */
             int look = give_look(t, fish);
             bool dim = look == GV_DIM || look == GV_LEAVING;
-            rect_fill(c, x, y, TILE_W, TILE_H, look == GV_ASKING ? 0x155e58 : 0x14252b);
-            if (dim) rect_edge(c, x, y, TILE_W, TILE_H, 0x6e6236);
-            else { rect_edge(c, x, y, TILE_W, TILE_H, GIVE_GOLD); rect_edge(c, x + 1, y + 1, TILE_W - 2, TILE_H - 2, GIVE_GOLD); }
+            fill_s(c, x, y, TILE_W, TILE_H, look == GV_ASKING ? 0x155e58 : 0x14252b, s);
+            if (dim) edge_s(c, x, y, TILE_W, TILE_H, 0x6e6236, s);
+            else { edge_s(c, x, y, TILE_W, TILE_H, GIVE_GOLD, s); edge_s(c, x + 1, y + 1, TILE_W - 2, TILE_H - 2, GIVE_GOLD, s); }
             const icon_t *ic = &icon_tool_give;
-            blit_icon(c, x + (TILE_W - ic->w) / 2, y + (TILE_H - ic->h) / 2, ic, dim ? 90 : 255);
+            if (s == 2) blit_icon(c, x + (TILE_W - ic->w) / 2, y + (TILE_H - ic->h) / 2, ic, dim ? 90 : 255);
+            else icon_s(c, x + (TILE_W - ic->w) / 2, y + (TILE_H - ic->h) / 2, ic, 1, dim ? 90 : 255, s);
             continue;
         }
         bool held = t->tool == tile[k];
-        rect_fill(c, x, y, TILE_W, TILE_H, held ? 0x356670 : 0x14252b);
+        fill_s(c, x, y, TILE_W, TILE_H, held ? 0x356670 : 0x14252b, s);
         uint32_t edge = held ? 0xffffff : 0x4d6a72;
-        rect_edge(c, x, y, TILE_W, TILE_H, edge);
-        if (held) rect_edge(c, x + 1, y + 1, TILE_W - 2, TILE_H - 2, edge);
+        edge_s(c, x, y, TILE_W, TILE_H, edge, s);
+        if (held) edge_s(c, x + 1, y + 1, TILE_W - 2, TILE_H - 2, edge, s);
         const icon_t *ic = tool_icon(tile[k]);
-        blit_icon_scaled(c, x + (TILE_W - ic->w * 2) / 2, y + (TILE_H - ic->h * 2) / 2, ic, 2, true);
+        if (s == 2) blit_icon_scaled(c, x + (TILE_W - ic->w * 2) / 2, y + (TILE_H - ic->h * 2) / 2, ic, 2, true);
+        else icon_s(c, x + (TILE_W - ic->w * 2) / 2, y + (TILE_H - ic->h * 2) / 2, ic, 2, 256, s);
     }
 }
 /* the tile under (x, y), with slop for small fingers: each tile's share of the box out to the half gaps, the box's outer
@@ -11598,14 +12643,19 @@ static int tools_tile_at(const tank_t *t, int fish, float x, float y) {
     }
     return -1;
 }
-int render_tools_hit(const tank_t *t, int fish, float x, float y) { int k = tools_tile_at(t, fish, x, y); return k == RENDER_TOOLS_GIVE ? -1 : k; }
-bool render_give_hit(const tank_t *t, int fish_idx, float x, float y) { return give_look(t, fish_idx) != GV_HIDDEN && tools_tile_at(t, fish_idx, x, y) == RENDER_TOOLS_GIVE; }
+int render_tools_hit(const tank_t *t, int fish, float x, float y) { render_card_tap(&x, &y); int k = tools_tile_at(t, fish, x, y); return k == RENDER_TOOLS_GIVE ? -1 : k; }
+bool render_give_hit(const tank_t *t, int fish_idx, float x, float y) { render_card_tap(&x, &y); return give_look(t, fish_idx) != GV_HIDDEN && tools_tile_at(t, fish_idx, x, y) == RENDER_TOOLS_GIVE; }
 bool render_tool_tile(const tank_t *t, int fish, int tool, int *x, int *y, int *w, int *h) {
     int tile[4], tx[4], ty[4], X, Y, W, H;
     int n = tools_layout(t, fish, tile, tx, ty, &X, &Y, &W, &H);
-    if (tool < 0) { *x = X; *y = Y; *w = W; *h = H; return true; }   /* -1: the whole box */
-    for (int k = 0; k < n; k++) if (tile[k] == tool) { *x = tx[k]; *y = ty[k]; *w = TILE_W; *h = TILE_H; return true; }
-    return false;
+    bool ok = false;
+    if (tool < 0) { *x = X; *y = Y; *w = W; *h = H; ok = true; }   /* -1: the whole box */
+    for (int k = 0; k < n && !ok; k++) if (tile[k] == tool) { *x = tx[k]; *y = ty[k]; *w = TILE_W; *h = TILE_H; ok = true; }
+    if (ok && g_card_on_hs != 2) {                       /* (the bigger card: its layout scaled about the card's corner, as drawn) */
+        const int hs = g_card_on_hs, x1 = RENDER_CARD_X + (hs * (*x + *w - RENDER_CARD_X)) / 2, y1 = RENDER_CARD_Y + (hs * (*y + *h - RENDER_CARD_Y)) / 2;
+        *x = RENDER_CARD_X + (hs * (*x - RENDER_CARD_X)) / 2; *y = RENDER_CARD_Y + (hs * (*y - RENDER_CARD_Y)) / 2; *w = x1 - *x; *h = y1 - *y;
+    }
+    return ok;
 }
 
 /* the chip: the tool at 1x and DONE, top left where the card would be */
@@ -12219,6 +13269,10 @@ static void evo_tile(ctx_t *page, const fish_t *who, int k, const evo_page_t *pg
    is written there (and the lab's why in its button's place), in the fish card's words for a fish away */
 #define EVP_AWAY_L1 "VISITING"
 #define EVP_AWAY_L2 "NEXT DOOR"
+/* (0.4.4, words for Strato's yes) NONE, asked once more: the title, then what happens - a fresh roll, later */
+#define EVP_NONE_L1 "NONE OF THESE?"
+#define EVP_NONE_L2 "%s WILL BE OFFERED"
+#define EVP_NONE_L3 "NEW ONES LATER"
 /* KEEP?'s YES (0.4.3 audit r2, R2-L32): kept by a short hold - a track along its foot that fills white, left to right, as
    the hold runs (the reset prompt's HOLD TO ERASE); empty, it is the track alone */
 #define EVP_YES_TX (EVP_KEEP_X + UI(10))
@@ -12237,8 +13291,19 @@ static void evo_away(ctx_t *c) {
     draw_text(c, hx - text_w(EVP_AWAY_L1, UI_TEXT(2)) / 2, EVP_BTN_Y + UI(4), UI_TEXT(2), 0x9fd8e2, EVP_AWAY_L1);
     draw_text(c, hx - text_w(EVP_AWAY_L2, UI_TEXT(2)) / 2, EVP_BTN_Y + UI(24), UI_TEXT(2), 0x9fd8e2, EVP_AWAY_L2);
 }
+static bool evo_asked(const evo_page_t *pg) { return pg->confirm && (pg->sel >= 0 || pg->none); }   /* a question is up (KEEP or NONE) */
+static int  evo_worn(const evo_page_t *pg) { return pg->choosing && pg->sel >= 0 && !pg->none ? pg->part[pg->sel] : 0; }   /* the big fish's part */
+/* (0.4.4) NONE: as LATER is drawn - a word, never a color, tells it from the gold KEEP THIS and HOLD */
+static void evo_none_btn(ctx_t *c) { button(c, EVP_NONE_X, EVP_BTN_Y, EVP_NONE_W, EVP_BTN_H, 0x0e2229, 0x2a3f45, "NONE", UI_TEXT(2)); }
 /* (this fork: the page's own measures UI(), its words UI_TEXT() and its fish at the page's scale - identities on
    upstream's boards; render.h's 320 x 240 block gives the tiles and the buttons their places on that page) */
+#ifdef CONFIG_POCKET_TANK_320X240
+/* (this fork) the two questions over the tiles, KEEP's and NONE's (0.4.4), keep one set of rows, as upstream's do: UI(24),
+   UI(58) and UI(80) in a box UI(124) high. Their words are scale 1 here, 7 rows, and each step still clears the line above it
+   by the design's gap scaled - the rows plus the gap, CYD.md's rule for a step over a line - so the rows stay UI() */
+_Static_assert(UI(58) - UI(24) >= 7 * UI_TEXT(2) + UI(20) && UI(80) - UI(58) >= 7 * UI_TEXT(2) + UI(8) && UI(80) + 7 * UI_TEXT(2) <= EVP_TILE_H,
+               "the paragon's reveal: each line of KEEP's and NONE's questions clear of the one above it, the last inside the box");
+#endif
 void render_evo_page(const tank_t *t, uint16_t *fb, int stride, double clock, const evo_page_t *pg) {
     if (pg->fish < 0 || pg->fish >= t->n_fish) return;
     ctx_t c = ctx_page(fb, stride);
@@ -12248,9 +13313,19 @@ void render_evo_page(const tank_t *t, uint16_t *fb, int stride, double clock, co
     char title[40];
     if (pg->choosing) { snprintf(title, sizeof title, "CHOOSE ONE"); draw_text(&c, CX - text_w(title, UI_TEXT(3)) / 2, UI(16), UI_TEXT(3), 0xffffff, title); }
     else { snprintf(title, sizeof title, "%s IS READY TO EVOLVE", f->name); draw_text(&c, CX - text_w(title, UI_TEXT(2)) / 2, UI(22), UI_TEXT(2), 0xffffff, title); }
-    evo_fish(&c, f, CX, UI(104), 2.0f * UI_F, pg->choosing && pg->sel >= 0 ? pg->part[pg->sel] : 0, FISH_ROOM_ROW, clock);
+    evo_fish(&c, f, CX, UI(104), 2.0f * UI_F, evo_worn(pg), FISH_ROOM_ROW, clock);
     for (int k = 0; k < 3; k++) evo_tile(&c, f, k, pg, clock);
-    if (pg->confirm && pg->sel >= 0) {                  /* KEEP THIS, asked once more */
+    if (pg->confirm && pg->none) {                      /* (0.4.4) NONE, asked once more: what it costs, said plainly; the same HOLD */
+        const int X = EVP_TILE_X(0) - UI(6), Y = EVP_TILE_Y - UI(6), W = 3 * EVP_TILE_W + 2 * EVP_TILE_GAP + UI(12), H = EVP_TILE_H + UI(12);
+        char l2[40]; snprintf(l2, sizeof l2, EVP_NONE_L2, f->name);
+        rect_fill(&c, X, Y, W, H, 0x04141a); rect_edge(&c, X, Y, W, H, EVP_GOLD); rect_edge(&c, X + 1, Y + 1, W - 2, H - 2, 0x1c2f36);
+        draw_text(&c, CX - text_w(EVP_NONE_L1, UI_TEXT(2)) / 2, Y + UI(24), UI_TEXT(2), 0xffffff, EVP_NONE_L1);
+        draw_text(&c, CX - text_w(l2, UI_TEXT(2)) / 2, Y + UI(58), UI_TEXT(2), 0x9fd8e2, l2);
+        draw_text(&c, CX - text_w(EVP_NONE_L3, UI_TEXT(2)) / 2, Y + UI(80), UI_TEXT(2), 0x9fd8e2, EVP_NONE_L3);
+        button(&c, EVP_BACK_X, EVP_BTN_Y, EVP_BACK_W, EVP_BTN_H, 0x0e2229, 0x2a3f45, "BACK", UI_TEXT(2));   /* (Strato 11-28: BACK here, not NOT YET) */
+        if (pg->away) evo_away(&c);
+        else evo_yes(&c, pg->hold);
+    } else if (pg->confirm && pg->sel >= 0) {           /* KEEP THIS, asked once more */
         const int X = EVP_TILE_X(0) - UI(6), Y = EVP_TILE_Y - UI(6), W = 3 * EVP_TILE_W + 2 * EVP_TILE_GAP + UI(12), H = EVP_TILE_H + UI(12);   /* (over the three tiles, whole) */
         char l1[40]; snprintf(l1, sizeof l1, "KEEP THE %s?", tank_evo_name(pg->part[pg->sel]));
         char l2[40]; snprintf(l2, sizeof l2, "%s WILL WEAR IT", f->name);
@@ -12263,6 +13338,7 @@ void render_evo_page(const tank_t *t, uint16_t *fb, int stride, double clock, co
         else evo_yes(&c, pg->hold);
     } else if (pg->choosing) {
         button(&c, EVP_BACK_X, EVP_BTN_Y, EVP_BACK_W, EVP_BTN_H, 0x0e2229, 0x2a3f45, "LATER", UI_TEXT(2));
+        if (!pg->away) evo_none_btn(&c);                /* (0.4.4: declined only at home, as kept) */
         if (pg->away) evo_away(&c);
         else if (pg->sel >= 0) button(&c, EVP_KEEP_X, EVP_BTN_Y, EVP_KEEP_W, EVP_BTN_H, 0x155e58, EVP_GOLD, "KEEP THIS", UI_TEXT(2));
         else { const int hx = EVP_KEEP_X + EVP_KEEP_W / 2;
@@ -12304,14 +13380,14 @@ static void card_2x(uint16_t *fb, int stride) {
    FEELERS hang lower, between and behind the tiles (the whole page draws the fish, then the tiles over it): tried on, on
    CHOOSE ONE, where all three tiles are moving boxes too, the fish's box takes in the tile row - cleared, the fish, the
    tiles over it, the whole page's order (--selftest-evo-kept K4) */
-static bool evo_fish_low(const evo_page_t *pg) { return pg->choosing && !(pg->confirm && pg->sel >= 0); }
+static bool evo_fish_low(const evo_page_t *pg) { return pg->choosing && !evo_asked(pg); }
 int render_evo_boxes(const evo_page_t *pg, int box[4][4]) {
     int n = 0;
     #define EBOX(x0, y0, x1, y1) do { box[n][0] = (x0); box[n][1] = (y0); box[n][2] = (x1); box[n][3] = (y1); n++; } while (0)
     EBOX(0, EVP_FISH_Y0, PAGE_W - 1, evo_fish_low(pg) ? EVP_TILE_Y + EVP_TILE_H - 1 : EVP_FISH_Y1);
-    if (!(pg->confirm && pg->sel >= 0))                 /* (KEEP asked: its box covers the three tiles whole) */
+    if (!evo_asked(pg))                                 /* (KEEP or NONE asked: its box covers the three tiles whole) */
         for (int k = 0; k < 3; k++) if (pg->state[k] != EVP_CLOSED) EBOX(EVP_TILE_X(k), EVP_TILE_Y, EVP_TILE_X(k) + EVP_TILE_W - 1, EVP_TILE_Y + EVP_TILE_H - 1);
-    if (pg->confirm && pg->sel >= 0 && !pg->away)       /* (YES's fill moves while it is held: R2-L32) */
+    if (evo_asked(pg) && !pg->away)                     /* (YES's fill moves while it is held: R2-L32) */
         EBOX(EVP_KEEP_X, EVP_BTN_Y, EVP_KEEP_X + EVP_KEEP_W - 1, EVP_BTN_Y + EVP_BTN_H - 1);
     #undef EBOX
     return n;
@@ -12329,12 +13405,12 @@ void render_evo_bands(const tank_t *t, uint16_t *fb, int stride, double clock, c
         if (x0 <= x1 && y0 <= y1) {
             ctx_t w = c; w.fb = c.fb + (y0 - c.oy) * c.stride + (x0 - c.ox); w.ox = x0; w.oy = y0; w.w = x1 - x0 + 1; w.h = y1 - y0 + 1;
             rect_fill(&w, x0, y0, w.w, w.h, EVP_BG);
-            evo_fish(&w, f, PAGE_W / 2, UI(104), 2.0f * UI_F, pg->choosing && pg->sel >= 0 ? pg->part[pg->sel] : 0, FISH_ROOM_ROW, clock);
+            evo_fish(&w, f, PAGE_W / 2, UI(104), 2.0f * UI_F, evo_worn(pg), FISH_ROOM_ROW, clock);
         }
     }
-    if (!(pg->confirm && pg->sel >= 0))
+    if (!evo_asked(pg))
         for (int k = 0; k < 3; k++) if (pg->state[k] != EVP_CLOSED) evo_tile(&c, f, k, pg, clock);   /* (each tile fills itself first) */
-    if (pg->confirm && pg->sel >= 0 && !pg->away) evo_yes(&c, pg->hold);   /* (the button whole: it covers its box) */
+    if (evo_asked(pg) && !pg->away) evo_yes(&c, pg->hold);   /* (the button whole: it covers its box) */
 }
 int render_notice_evolve_tap(const tank_t *t, float x, float y) {
     const notice_t *n = notice_current();
@@ -13833,7 +14909,10 @@ static int bit_index(uint32_t bit) { int i = 0; while (bit > 1u) { bit >>= 1; i+
    fish itself (the GROW gate) */
 static const icon_t *fry_req_icon(int kind) {
     switch (kind) {
-    case FRY_REQ_TRUST:  return &icon_trust;
+    case FRY_REQ_TRUST: {                                       /* the card's own heart, drawn in code (0.4.4); NULL here would read as */
+        const icon_t *h = vicon_icon(&vicon_trust, 2);           /* GROW (the youngest fish) - with no room for the heart, the "?" (review 11-27) */
+        return h ? h : &icon_unknown_24;
+    }
     case FRY_REQ_FEED:   return &icon_ms_first_feeding;
     case FRY_REQ_HOLD:   return &icon_ms_first_hold_approach;
     case FRY_REQ_CHANGE: return &icon_ms_tank_changed_someone;
@@ -14402,7 +15481,10 @@ void render_milestones(const tank_t *t, uint16_t *fb, int stride) {
                 else ms_icon_btn(&c, bx, by, ICB_ON, &icon4_card_more, NULL);
             }
         }
-        if (g_ms_icon) blit_icon_scaled(&c, X + (W - g_ms_icon->w * UI_TEXT(2)) / 2, Y + UI(16) + (UI(32) - g_ms_icon->w * UI_TEXT(2) / 2), g_ms_icon, UI_TEXT(2), g_ms_lit);
+        const icon_t *big = g_ms_icon ? vicon_at(g_ms_icon, 2 * UI_TEXT(2)) : NULL;   /* (a code-drawn icon: drawn at 2x, not doubled; this fork: at the
+                                                                                      page's text scale - 1x, itself, on a 320 x 240 board) */
+        if (big) { if (g_ms_lit) blit_icon(&c, X + (W - big->w) / 2, Y + UI(16) + (UI(32) - g_ms_icon->w * UI_TEXT(2) / 2), big, 255); else blit_icon_locked(&c, X + (W - big->w) / 2, Y + UI(16) + (UI(32) - g_ms_icon->w * UI_TEXT(2) / 2), big); }
+        else if (g_ms_icon) blit_icon_scaled(&c, X + (W - g_ms_icon->w * UI_TEXT(2)) / 2, Y + UI(16) + (UI(32) - g_ms_icon->w * UI_TEXT(2) / 2), g_ms_icon, UI_TEXT(2), g_ms_lit);
         else if (g_ms_fish >= 0 && g_ms_fish < t->n_fish) {
             const fish_t *f = &t->fish[g_ms_fish];
             if (g_ms_lit) fish_as_is(fb, stride, X + W / 2, Y + UI(48), f->size * 1.6f * UI_F, f, f->color, f->fin, f->accent, FISH_ROOM_CARD, false, t->clock);
@@ -15124,8 +16206,12 @@ void render_notice(const tank_t *t, uint16_t *fb, int stride, int kind, int fish
     const char *evo_line2 = NULL;                             /* (0.4.3) the paragon's part, under the caption: nothing moves */
     const icon_t *ic = NULL;
     const fish_t *f = fish >= 0 && fish < t->n_fish ? &t->fish[fish] : NULL;
-    if (kind == 6 || kind == 7) {                             /* NOTICE_MODEL_DAMAGED (2026-10-21): the AI model is damaged; */
-        if (kind == 7) {                                      /* NOTICE_WRONG_BOARD (0.3.9.3): this version is another board's */
+    if (kind == 6 || kind == 7 || kind == NOTICE_OLD_PARTNER) {   /* NOTICE_MODEL_DAMAGED (2026-10-21): the AI model is damaged; */
+        if (kind == NOTICE_OLD_PARTNER) {                     /* (0.4.4) the tank just linked runs an older release: GIVE says the same */
+            snprintf(title, sizeof title, "OLDER VERSION");               /* (Strato's words, 11-28: one line, broken where it fits) */
+            snprintf(caption, sizeof caption, "THEIR TANK NEEDS AN UPDATE");
+            caption2 = "TO LINK PROPERLY";
+        } else if (kind == 7) {                                      /* NOTICE_WRONG_BOARD (0.3.9.3): this version is another board's */
             const char *w = pt_board_words(board_port_hw());
             snprintf(title, sizeof title, "WRONG VERSION");
             snprintf(caption, sizeof caption, "THIS IS THE %s", w ? w : "BOARD");
@@ -15267,7 +16353,7 @@ static double g_shp_open_clock;      /* the tank clock when a row opened its mod
                                         same double tap (0.4 rc: a kid's double tap on rows 3-4 opened the modal, then its
                                         second tap landed on BUY, which stands where those rows do) */
 static bool shp_fresh(const tank_t *t) { return hold_spent_at(&g_shp_open_clock, tap_press(t), t->clock, MSP_SELL_WAIT_S); }   /* (the row's tap doubled: THE TOUCH RULE) */
-static const icon_t *shop_icon_plain(int item) { return item == 0 ? &icon_shop_plant : item == 1 ? &icon_shop_snail : item == 2 ? &icon_shop_castle_1 : item == 3 ? &icon_shop_coral : item == 4 ? &icon_shop_cluster : item == 5 ? &icon_shop_shrimp : item == 6 ? &icon_shop_urchin : item == 7 ? &icon_shop_seahorse : item == 8 ? &icon_shop_pumpkin : item == 9 ? &icon_shop_volcano : item == 11 ? &icon_shop_octopus : &icon_shop_crab; }
+static const icon_t *shop_icon_plain(int item) { return item == 0 ? &icon_shop_plant : item == 1 ? &icon_shop_snail : item == 2 ? &icon_shop_castle_1 : item == 3 ? &icon_shop_coral : item == 4 ? &icon_shop_cluster : item == 5 ? &icon_shop_shrimp : item == 6 ? &icon_shop_urchin : item == 7 ? &icon_shop_seahorse : item == 8 ? &icon_shop_pumpkin : item == 9 ? &icon_shop_volcano : item == 11 ? &icon_shop_octopus : item == 12 ? &icon_shop_tree : &icon_shop_crab; }
 /* ... and a piece in stages has an icon a stage (0.4.3, the castle: assets/icons/shop_castle_1..3, scaled from its own geometry by
    tools/castle_icons.py): the stage this tank owns - the first while it owns none - or the one asked for (the upgrade's pop-up
    shows what is being bought) */
@@ -15310,6 +16396,27 @@ _Static_assert(SHP_PRICE_Y - 1 + 16 < UI(184) && UI(184) + 7 * UI_TEXT(2) < SHP_
 #else
 #define SHP_PRICE_Y   164
 #endif
+/* "YOU HAVE" and the balance with its coin, centred in X..X+W at y, quiet: a balance is sand dollars, so its coin says so (0.4.4: the lab's
+   lines had it, the shop's other six showed a bare number) */
+static void have_line(ctx_t *c, int X, int W, int y, int bal) {
+#ifdef CONFIG_POCKET_TANK_320X240
+    /* (this fork) on a 320 x 240 board, YOU HAVE N and no coin of its own, as the lab's pop-up says it there since 0.4.3: the
+       16 px coin keeps its size (ui.h), and under the price's own it ran into what stands under the line (the assert below) */
+    char line[32]; snprintf(line, sizeof line, "YOU HAVE %d", bal);
+    draw_text(c, X + (W - text_w(line, UI_TEXT(2))) / 2, y, UI_TEXT(2), MSP_QUIET, line);
+#else
+    const int w = text_w("YOU HAVE ", 2) + render_price_w(bal), x1 = X + (W - w) / 2;
+    draw_text(c, x1, y, 2, MSP_QUIET, "YOU HAVE"); price_tag(c, x1 + text_w("YOU HAVE ", 2), y, bal, MSP_QUIET);
+#endif
+}
+#ifdef CONFIG_POCKET_TANK_320X240
+/* (this fork) have_line's six callers on a 320 x 240 board. The 16 px coin with the words, under the price's own coin, ran
+   5 rows into the shop pop-ups' button (the line at UI(184), the button's top 10 rows under it), 4 into the PAIR card's
+   (render_breed_card) and over the fry pop-up's hours line; the words alone are 7 rows. The shop pop-ups' line is held by
+   SHP_PRICE_Y's assert above and the PAIR card's by BP_H's; the fry pop-up's, its price 4 px higher (shop_fry_modal), here */
+_Static_assert(UI(134) - 1 + 16 < UI(160) && UI(160) + 7 * UI_TEXT(2) < UI(180),
+               "the fry pop-up: YOU HAVE (or why not) between its price's coin and its hours line");
+#endif
 /* the FRY row (0.3.5): the first row once a fish has been sold. Rows are
  * numbered across the pages; row 0 is FRY when it shows, the items after */
 #define SHP_MODAL_FRY 99             /* g_shp_modal: the fry's modal */
@@ -15325,9 +16432,9 @@ static const char *const SHP_AREA_NAME[SHP_AREAS] = { "DECORATIONS", "CRITTERS",
 #define SHP_MODAL_BG 200             /* g_shp_modal: a background's modal (+ bg) */
 static int g_shp_area;
 static int shp_list(const tank_t *t, int *out) {
-    static const int DECOR[] = { 0, 2, 3, 4, 8, 9 }, CRIT[] = { 1, 5, 6, 7, 10, 11 };
+    static const int DECOR[] = { 0, 2, 3, 4, 8, 12, 9 }, CRIT[] = { 1, 5, 6, 7, 10, 11 };
     int n = 0;
-    if (g_shp_area == SHP_AREA_DECOR) { for (unsigned k = 0; k < sizeof DECOR / sizeof DECOR[0]; k++) if (DECOR[k] != 8 || progression_pumpkin_offered(t)) out[n++] = DECOR[k]; }
+    if (g_shp_area == SHP_AREA_DECOR) { for (unsigned k = 0; k < sizeof DECOR / sizeof DECOR[0]; k++) if ((DECOR[k] != 8 || progression_pumpkin_offered(t)) && (DECOR[k] != 12 || progression_tree_offered(t))) out[n++] = DECOR[k]; }
     else if (g_shp_area == SHP_AREA_CRITTERS) { if (shp_fry(t)) out[n++] = -1; for (unsigned k = 0; k < sizeof CRIT / sizeof CRIT[0]; k++) out[n++] = CRIT[k]; out[n++] = SHOP_ROW_BREED; out[n++] = SHOP_ROW_LAB; }
     else for (int bg = 0; bg < BG_N; bg++) out[n++] = SHP_ROW_BG + bg;
     return n;
@@ -15446,7 +16553,7 @@ static void shop_breed_modal(ctx_t *c, const tank_t *t) {
     char line[32]; snprintf(line, sizeof line, "%d", SD_PRICE_BREED);
     int pw = 16 + UI(4) + text_w(line, UI_TEXT(2));          /* (price_tag's coin and gap) */
     price_tag(c, X + (W - pw) / 2, Y + SHP_PRICE_Y, SD_PRICE_BREED, can ? 0xffffff : MSP_QUIET);
-    if (!can) { snprintf(line, sizeof line, "YOU HAVE %d", (int)t->sd_balance); draw_text(c, X + (W - text_w(line, UI_TEXT(2))) / 2, Y + UI(184), UI_TEXT(2), MSP_QUIET, line); }
+    if (!can) have_line(c, X, W, Y + UI(184), (int)t->sd_balance);
     if (can) { button(c, bx, by, MSP_HOW_W, MSP_HOW_H, MSP_TEAL, MSP_TEAL, "UNLOCK", UI_TEXT(2));
                draw_text(c, bx + (MSP_HOW_W - text_w("UNLOCK", UI_TEXT(2))) / 2, by + (MSP_HOW_H - 7 * UI_TEXT(2)) / 2, UI_TEXT(2), MSP_INK, "UNLOCK"); }
     else button(c, bx, by, MSP_HOW_W, MSP_HOW_H, 0x1c2f36, MSP_DIM, "UNLOCK", UI_TEXT(2));
@@ -15578,10 +16685,9 @@ static void shop_fry_modal(ctx_t *c, const tank_t *t, uint16_t *fb, int stride) 
     const int py = Y + UI(138);
 #endif
     price_tag(c, X + (W - (16 + UI(4)) - text_w(line, UI_TEXT(2))) / 2, py, SD_PRICE_FRY, go ? 0xffffff : MSP_QUIET);   /* (price_tag's coin and gap) */
-    if (!room) snprintf(line, sizeof line, "%s", render_shop_why_line(t, SHOP_ROW_FRY));   /* (a place held for a gift or a fry next door: full) */
-    else if (!can) snprintf(line, sizeof line, "YOU HAVE %d", (int)t->sd_balance);
-    else line[0] = 0;
-    if (line[0]) draw_text(c, X + (W - text_w(line, UI_TEXT(2))) / 2, Y + UI(160), UI_TEXT(2), MSP_QUIET, line);
+    if (!room) { snprintf(line, sizeof line, "%s", render_shop_why_line(t, SHOP_ROW_FRY));   /* (a place held for a gift or a fry next door: full) */
+                 draw_text(c, X + (W - text_w(line, UI_TEXT(2))) / 2, Y + UI(160), UI_TEXT(2), MSP_QUIET, line); }
+    else if (!can) have_line(c, X, W, Y + UI(160), (int)t->sd_balance);
     fry_hours(line, sizeof line);
     draw_text(c, X + (W - text_w(line, UI_TEXT(2))) / 2, Y + UI(180), UI_TEXT(2), MSP_QUIET, line);
     const int bx = X + (W - MSP_HOW_W) / 2, by = Y + H - UI(12) - MSP_HOW_H;
@@ -15596,6 +16702,7 @@ static void shop_fry_modal(ctx_t *c, const tank_t *t, uint16_t *fb, int stride) 
 static const char *shelf_line(const tank_t *t, int item, char *out, size_t n) {
     bool shelved = (t->sd_shelved & SD_ITEMS[item].bit) != 0;
     if (item == 8 && !SD_PUMPKIN_IN_SHOP) return "NOT IN THE SHOP NOW";
+    if (item == 12 && !SD_TREE_IN_SHOP) return "NOT IN THE SHOP NOW";
     if (!shelved) return tank_decor_locked(t, item) ? "LOCKED IN PLACE" : NULL;   /* (0.3.9: why a hold on it opens nothing; MOVE is the way to its page) */
     if (item == 3) { snprintf(out, n, "GROWING  %d%%", (int)(tank_coral_growth(t) * 100 / CORAL_FULL + 0.5f)); return out; }
     if (item == 4) { snprintf(out, n, "GROWING  %d%%", (int)(tank_cluster_growth(t) * 100 / CLUSTER_FULL + 0.5f)); return out; }
@@ -15869,7 +16976,7 @@ void render_shop(const tank_t *t, uint16_t *fb, int stride) {
             char line[32]; snprintf(line, sizeof line, "%d", SD_PRICE_BG);
             int pw = 16 + UI(4) + text_w(line, UI_TEXT(2));      /* (price_tag's coin and gap) */
             price_tag(&c, X + (W - pw) / 2, Y + SHP_PRICE_Y, SD_PRICE_BG, can ? 0xffffff : MSP_QUIET);
-            if (!can) { snprintf(line, sizeof line, "YOU HAVE %d", (int)t->sd_balance); draw_text(&c, X + (W - text_w(line, UI_TEXT(2))) / 2, Y + UI(184), UI_TEXT(2), MSP_QUIET, line); }
+            if (!can) have_line(&c, X, W, Y + UI(184), (int)t->sd_balance);
             if (can) { button(&c, bx, by, MSP_HOW_W, MSP_HOW_H, MSP_TEAL, MSP_TEAL, "UNLOCK", UI_TEXT(2));
                        draw_text(&c, bx + (MSP_HOW_W - text_w("UNLOCK", UI_TEXT(2))) / 2, by + (MSP_HOW_H - 7 * UI_TEXT(2)) / 2, UI_TEXT(2), MSP_INK, "UNLOCK"); }
             else button(&c, bx, by, MSP_HOW_W, MSP_HOW_H, 0x1c2f36, MSP_DIM, "UNLOCK", UI_TEXT(2));
@@ -15899,7 +17006,7 @@ void render_shop(const tank_t *t, uint16_t *fb, int stride) {
         draw_text(&c, X + (W - text_w(w2, UI_TEXT(2))) / 2, Y + UI(138), UI_TEXT(2), MSP_TEAL, w2);
         char line[32]; snprintf(line, sizeof line, "%d", price);
         price_tag(&c, X + (W - (16 + UI(4) + text_w(line, UI_TEXT(2)))) / 2, Y + SHP_PRICE_Y, price, ok ? 0xffffff : MSP_QUIET);   /* (price_tag's coin and gap) */
-        if (!ok) { snprintf(line, sizeof line, "YOU HAVE %d", (int)t->sd_balance); draw_text(&c, X + (W - text_w(line, UI_TEXT(2))) / 2, Y + UI(184), UI_TEXT(2), MSP_QUIET, line); }
+        if (!ok) have_line(&c, X, W, Y + UI(184), (int)t->sd_balance);
         const int ux = X + (W - SHP_BTN_W) / 2, uy = Y + H - UI(12) - MSP_HOW_H;   /* (the row's width: UPGRADE fits it) */
         if (ok) { button(&c, ux, uy, SHP_BTN_W, MSP_HOW_H, MSP_TEAL, MSP_TEAL, "UPGRADE", UI_TEXT(2));
                   draw_text(&c, ux + (SHP_BTN_W - text_w("UPGRADE", UI_TEXT(2))) / 2, uy + (MSP_HOW_H - 7 * UI_TEXT(2)) / 2, UI_TEXT(2), MSP_INK, "UPGRADE"); }
@@ -15961,8 +17068,7 @@ void render_shop(const tank_t *t, uint16_t *fb, int stride) {
         char line[32]; snprintf(line, sizeof line, "%d", it->price);
         int pw = 16 + UI(4) + text_w(line, UI_TEXT(2));
         price_tag(&c, X + (W - pw) / 2, Y + SHP_PRICE_Y, it->price, can ? 0xffffff : MSP_QUIET);
-        if (!can) { snprintf(line, sizeof line, "YOU HAVE %d", (int)t->sd_balance);
-                    draw_text(&c, X + (W - text_w(line, UI_TEXT(2))) / 2, Y + UI(184), UI_TEXT(2), MSP_QUIET, line); }
+        if (!can) have_line(&c, X, W, Y + UI(184), (int)t->sd_balance);
         if (can) { button(&c, bx, by, MSP_HOW_W, MSP_HOW_H, MSP_TEAL, MSP_TEAL, "UNLOCK", UI_TEXT(2));
                    draw_text(&c, bx + (MSP_HOW_W - text_w("UNLOCK", UI_TEXT(2))) / 2, by + (MSP_HOW_H - 7 * UI_TEXT(2)) / 2, UI_TEXT(2), MSP_INK, "UNLOCK"); }
         else button(&c, bx, by, MSP_HOW_W, MSP_HOW_H, 0x1c2f36, MSP_DIM, "UNLOCK", UI_TEXT(2));
@@ -17714,6 +18820,8 @@ void render_touch_lock_hint(uint16_t *fb, int stride) {    /* a tap on a locked 
 #ifdef CONFIG_POCKET_TANK_320X240
     /* (this fork) BOOT can be out of reach (the CYD in its case): a finger held still opens MY TANKS too (touch_port_ft3168.c) */
     const char *l1 = "TOUCH IS LOCKED", *l2 = "HOLD A FINGER 5 S TO UNLOCK";
+#elif PT_SWITCH_OFF                                           /* (the Tab5, 0.4.4: one tap of its side button restarts it, and a restart unlocks) */
+    const char *l1 = "TOUCH IS LOCKED", *l2 = "TAP THE SIDE BUTTON TO UNLOCK";
 #else
     const char *l1 = "TOUCH IS LOCKED", *l2 = "PRESS BOOT TWICE TO UNLOCK";
 #endif
@@ -18595,6 +19703,8 @@ int render_library_note_tap(float x, float y) {
 /* (this fork) BOOT can be out of reach (the CYD in its case): there a finger held still 5 s opens MY TANKS (touch_port_ft3168.c),
    as the lock's own hint says (render_touch_lock_hint) */
 static const char *const TLNOTE[] = { "TOUCH LOCK IS NOW ACTIVE", "ON YOUR TANK.", "", "HOLD A FINGER 5 S", "TO RETURN HERE." };
+#elif PT_SWITCH_OFF                                           /* (the Tab5, 0.4.4: one tap of its side button restarts it, and a restart unlocks - Strato's words 11-29) */
+static const char *const TLNOTE[] = { "TOUCH LOCK IS NOW ACTIVE", "ON YOUR TANK.", "", "TAP THE SIDE BUTTON", "TO UNLOCK." };
 #else
 static const char *const TLNOTE[] = { "TOUCH LOCK IS NOW ACTIVE", "ON YOUR TANK.", "", "DOUBLE TAP BOOT", "TO RETURN HERE." };
 #endif
@@ -18739,7 +19849,7 @@ void render_breed_card(const tank_t *t, uint16_t *fb, int stride) {
         int pw = text_w(line, UI_TEXT(2)) + 16 + UI(6);   /* (this fork: the coin keeps its 16 px) */
         bool can = t->sd_balance >= SD_PRICE_PAIR;
         price_tag(c, X + (W - pw) / 2, Y + UI(178), SD_PRICE_PAIR, can ? 0xffffff : MSP_QUIET);
-        if (!can) { snprintf(line, sizeof line, "YOU HAVE %d", (int)t->sd_balance); draw_text(c, X + (W - text_w(line, UI_TEXT(2))) / 2, Y + UI(178) + 15 + UI(5), UI_TEXT(2), MSP_QUIET, line); }   /* (this fork: under the coin's own 16 rows) */
+        if (!can) have_line(c, X, W, Y + UI(178) + 15 + UI(5), (int)t->sd_balance);   /* (this fork: under the coin's own 16 rows) */
         button(c, X + UI(12), BY, BW, BH, can ? 0x1c2f36 : 0x14252b, can ? 0xffffff : MSP_DIM, "PAIR THEM", UI_TEXT(2));
         button(c, X + W - UI(12) - BW, BY, BW, BH, 0x1c2f36, EDGE, "CANCEL", UI_TEXT(2));
     } else {

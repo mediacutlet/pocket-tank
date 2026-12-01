@@ -278,7 +278,22 @@ static int selftest_bigreveal(void) {
     br_hold(KX, BY, 0.6); br_touch(KX, BY, false); br_frame(1.0 / 30);
     if (setup_active() || f->evo != evo_offer_at(three, 2) || f->evo_offer) RF("YES held 0.6 s: page %d, evo %d (want %d), offer %04x", setup_active(), f->evo, evo_offer_at(three, 2), f->evo_offer);
     (void)setup_take_renamed();
-    printf("selftest-bigreveal: %s (the 2x page block for block; the spin, a tile, KEEP THIS, NOT YET, a double tap, YES part way, the doorway, YES)\n", bad ? "FAIL" : "PASS");
+    {   /* DECLINED (0.4.4) at 2x: NONE asks, a double tap on it declines nothing, BACK is back with the same three, the HOLD declines */
+        const int NX = EVP_NONE_X + EVP_NONE_W / 2;
+        f->evo = 0; f->evo_wait = 0; f->evo_offer = (uint16_t)(three | EVO_SHOWN);
+        setup_begin_evolve(&tank, 0); tank.clock += 1.0; br_frame(0);
+        tank.clock += 0.3; br_touch(NX, BY, true); br_touch(NX, BY, false); tank.clock += 0.1; br_touch(NX, BY, true); tank.clock += 0.09; br_touch(NX, BY, false); br_frame(0.3);
+        if (f->evo_wait || setup_evo_phase(&tank) != SETUP_EVO_KEEP) RF("a double tap on NONE: wait %.0f, phase %d - want its question up, nothing declined", f->evo_wait, setup_evo_phase(&tank));
+        br_tap(BX, BY); br_frame(1.0 / 30);
+        if (!setup_is_evolve() || f->evo_wait || setup_evo_phase(&tank) != SETUP_EVO_CHOOSE || (f->evo_offer & 0x7fff) != (three & 0x7fff)) RF("NONE, BACK: page %d, wait %.0f, phase %d, offer %04x", setup_is_evolve(), f->evo_wait, setup_evo_phase(&tank), f->evo_offer);
+        br_tap(NX, BY); br_frame(1.0 / 30);
+        br_hold(KX, BY, 0.27); br_touch(KX, BY, false); br_frame(1.0 / 30);
+        if (f->evo_wait || !setup_is_evolve()) RF("NONE's HOLD let go at 0.27 s declined (wait %.0f)", f->evo_wait);
+        br_hold(KX, BY, 0.6); br_touch(KX, BY, false); br_frame(1.0 / 30);
+        if (setup_active() || f->evo || f->evo_offer || f->evo_wait < EVO_DECLINE_MIN_S || f->evo_wait > EVO_DECLINE_MAX_S) RF("NONE's HOLD held 0.6 s: page %d, evo %d, offer %04x, wait %.0f", setup_active(), f->evo, f->evo_offer, f->evo_wait);
+        (void)setup_take_renamed(); f->evo_wait = 0;
+    }
+    printf("selftest-bigreveal: %s (the 2x page block for block; the spin, a tile, KEEP THIS, NOT YET, a double tap, YES part way, the doorway, YES; NONE)\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;
     #undef RF
 #else

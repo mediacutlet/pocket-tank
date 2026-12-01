@@ -21,7 +21,7 @@ B=${TANK_BUILD:-~/.cache/pocket-tank/fw-build-216}   # another checkout (a workt
 . ~/esp/esp-idf/export.sh > /dev/null 2>&1 || { echo "flash_square: ESP-IDF export failed"; exit 1; }
 [ -f firmware/keys/ota_signing_key.pem ] || { echo "flash_square: no firmware/keys/ota_signing_key.pem - tools/ota_key.sh"; exit 1; }
 LOG=$(mktemp); trap 'rm -f "$LOG"' EXIT
-( cd firmware && idf.py -B "$B" -DSDKCONFIG="$B/sdkconfig" -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.square" build ) > "$LOG" 2>&1 \
+( cd firmware && idf.py -B "$B" -DPT_I2C_STOCK=${PT_I2C_STOCK:-0} -DPT_I2C_FAULT=${PT_I2C_FAULT:-0} -DSDKCONFIG="$B/sdkconfig" -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.square" build ) > "$LOG" 2>&1 \
   || { echo "flash_square: build FAILED"; grep -Ei "error|fatal|failed" "$LOG" | head -30; exit 1; }
 grep -E "pocket_tank.bin binary size" "$LOG" || true
 grep -q "CONFIG_POCKET_TANK_SQUARE=y" "$B/sdkconfig" || { echo "flash_square: $B is not a SQUARE build"; exit 1; }

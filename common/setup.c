@@ -80,6 +80,7 @@ static float  s_evo_hold = -1;  /* this press, held on YES: seconds (-1: no hold
 static double s_evo_hold_at;    /* ... the tank clock of the last poll that added */
 static float s_evo_open[3], s_evo_land[3];   /* each tile: when its shell opens and when it lands, seconds after s_evo_at */
 static int8_t s_evo_sel; static bool s_evo_confirm;
+static bool s_evo_none;          /* (0.4.4) the question up is NONE OF THESE? (with s_evo_confirm), not KEEP THE ...? */
 static bool s_evo_loop, s_evo_live;  /* (the director's bench: the reveal again and again; drawn as first built - both end with the page) */
 static bool s_evo_back;        /* opened from the keeper page's fish card: closed, that card comes back (else the tank) */
 static int  s_evo_tick[3]; static bool s_evo_chimed[3];
@@ -802,7 +803,7 @@ static const int   EVO_TICKS[3] = { 14, 20, 28 };
 static float evo_now(const tank_t *t) { return (float)(t->clock - s_evo_at); }
 static bool evo_all_landed(const tank_t *t) { return evo_now(t) >= s_evo_land[2]; }
 static void evo_restart(const tank_t *t) {
-    s_evo_at = t->clock; s_evo_sel = -1; s_evo_confirm = false;
+    s_evo_at = t->clock; s_evo_sel = -1; s_evo_confirm = false; s_evo_none = false;
     for (int k = 0; k < 3; k++) { s_evo_open[k] = EVO_OPEN0[k]; s_evo_land[k] = EVO_LAND0[k]; s_evo_tick[k] = -1; s_evo_chimed[k] = false; }
 }
 static void evo_bench_tick(const tank_t *t) { if (s_evo_loop && evo_now(t) > s_evo_land[2] + 1.0f) evo_restart(t); }   /* (the bench's loop only) */
@@ -819,8 +820,9 @@ bool setup_debug_evo(tank_t *t, const char *op, int arg) {
     if (!strcmp(op, "spin")) evo_restart(t);
     else if (!strcmp(op, "loop")) { s_evo_loop = arg != 0; if (s_evo_loop) evo_restart(t); }
     else if (!strcmp(op, "pick")) { if (!evo_all_landed(t) || arg < 0 || arg > 2) return false; s_evo_sel = (int8_t)arg; s_evo_confirm = false; }
-    else if (!strcmp(op, "keep")) { if (s_evo_sel < 0) return false; s_evo_confirm = true; }
-    else if (!strcmp(op, "back")) s_evo_confirm = false;
+    else if (!strcmp(op, "keep")) { if (s_evo_sel < 0) return false; s_evo_confirm = true; s_evo_none = false; }
+    else if (!strcmp(op, "none")) { if (!evo_all_landed(t)) return false; s_evo_confirm = true; s_evo_none = true; }
+    else if (!strcmp(op, "back")) { s_evo_confirm = false; s_evo_none = false; }
     else return false;
     return true;
 }
@@ -828,7 +830,7 @@ void setup_begin_evolve(tank_t *t, int fish) {
     if (fish < 0 || fish >= t->n_fish || s_active || !tank_evo_ready(&t->fish[fish]) || t->fish[fish].away) return;
     s_sdg = 0; s_evo = true; s_step_at = -1e9; s_active = true; s_lab = false; s_birth = false; s_place = false; s_rename = false; s_about = false; s_fish = fish; s_crit = -1;
     s_page = SETUP_PG_RENAME; s_slot = 0; s_wh_changed = WHEEL_NEVER; s_wh = 0; s_down = false; s_renamed = 0;
-    s_evo_at = s_evo_step = t->clock; s_evo_sel = -1; s_evo_confirm = false; s_evo_back = true;
+    s_evo_at = s_evo_step = t->clock; s_evo_sel = -1; s_evo_confirm = false; s_evo_none = false; s_evo_back = true;
     const bool shown = (t->fish[fish].evo_offer & EVO_SHOWN) != 0;
     for (int k = 0; k < 3; k++) { s_evo_open[k] = shown ? -1 : EVO_OPEN0[k]; s_evo_land[k] = shown ? -1 : EVO_LAND0[k]; s_evo_tick[k] = -1; s_evo_chimed[k] = shown; }
     stage(t);
@@ -869,7 +871,7 @@ static void evo_fill(const tank_t *t, evo_page_t *pg) {
     memset(pg, 0, sizeof *pg);
     const fish_t *f = &t->fish[s_fish];
     float T = evo_now(t);
-    pg->fish = s_fish; pg->sel = s_evo_sel; pg->confirm = s_evo_confirm; pg->choosing = evo_all_landed(t); pg->away = f->away;
+    pg->fish = s_fish; pg->sel = s_evo_sel; pg->confirm = s_evo_confirm; pg->none = s_evo_confirm && s_evo_none; pg->choosing = evo_all_landed(t); pg->away = f->away;
     pg->hold = s_evo_hold > 0 ? (s_evo_hold >= EVO_KEEP_HOLD_S ? 1.0f : s_evo_hold / EVO_KEEP_HOLD_S) : 0;   /* (KEEP?'s YES, held) */
     /* (0.4.3 audit r3b, R3b-L11; Strato 11-23: "yes make the bar stop short of full in the doorway") a full bar means kept: while
        the keep waits - the fish in the doorway (R3-L1), or a full hold refused - the bar stops at EVO_WAIT_FILL; a keep closes
@@ -898,6 +900,14 @@ static void evo_fill(const tank_t *t, evo_page_t *pg) {
 }
 static int evo_hit(float x, float y) {
     const int m = UI(6);
+    /* (0.4.4, integration review) NONE is tested FIRST on CHOOSE ONE, so its whole face is NONE: LATER's and KEEP THIS's 10 px of
+       slop used to take its outer 4 px. It takes half of each 6 px gap (3 px) to the side and the others' 10 px above and below;
+       the rest of each gap stays LATER's / KEEP's slop. PAGE_W is 448 on every world (the big screens draw this page at 2x). */
+    /* (this fork) through UI(), upstream's 6, 3 and 10 on its boards: the gap is UI(6), 4 px on a 320 x 240 board, so NONE's
+       side slop is half the SCALED gap, UI(6) / 2, and the others' slop above and below UI(10) (render.h's 320 x 240 block
+       holds NONE between LATER and KEEP THIS, half of each gap its own and the other half theirs) */
+    if (!s_evo_confirm && x >= EVP_NONE_X - UI(6) / 2 && x < EVP_NONE_X + EVP_NONE_W + UI(6) / 2 && y >= EVP_BTN_Y - UI(10) && y < EVP_BTN_Y + EVP_BTN_H + UI(10))
+        return SETUP_HIT_NONE;
     if (in_box(x, y, EVP_BACK_X, EVP_BTN_Y, EVP_BACK_W, EVP_BTN_H, UI(10))) return SETUP_HIT_BACK;
     if (in_box(x, y, EVP_KEEP_X, EVP_BTN_Y, EVP_KEEP_W, EVP_BTN_H, UI(10))) return SETUP_HIT_NEXT;
     if (s_evo_confirm) return 0;
@@ -911,17 +921,19 @@ static void evo_activate(tank_t *t, int id) {
     /* (0.4.3 audit r1 TP-7) the fish next door: KEEP is kept only at home (progression_evo_keep) - neither KEEP THIS nor YES is
        offered, the page says why in their place and stays up; the tiles, NOT YET and LATER still answer */
     if (s_evo_confirm) {
-        if (id == SETUP_HIT_BACK) { s_evo_confirm = false; s_evo_step = t->clock; }   /* (NOT YET: CHOOSE ONE again, its LATER under the finger) */
-        else if (id == SETUP_HIT_NEXT && s_evo_sel >= 0 && !t->fish[s_fish].away && progression_evo_keep(t, s_fish, s_evo_sel)) { tank_emit(TEV_CONFIRM, -1); evo_end(t); }
+        if (id == SETUP_HIT_BACK) { s_evo_confirm = false; s_evo_none = false; s_evo_step = t->clock; }   /* (NOT YET: CHOOSE ONE again, its LATER under the finger) */
+        else if (id == SETUP_HIT_NEXT && s_evo_none && !t->fish[s_fish].away && progression_evo_decline(t, s_fish)) { tank_emit(TEV_CONFIRM, -1); evo_end(t); }   /* (0.4.4: none of the three) */
+        else if (id == SETUP_HIT_NEXT && !s_evo_none && s_evo_sel >= 0 && !t->fish[s_fish].away && progression_evo_keep(t, s_fish, s_evo_sel)) { tank_emit(TEV_CONFIRM, -1); evo_end(t); }
                                                         /* (0.4.3 audit r3, R3-L1: refused - the fish in the doorway - the page stays up: nothing looks kept) */
         return;
     }
     if (id >= SETUP_HIT_SLOT0 && id < SETUP_HIT_SLOT0 + 3) s_evo_sel = (int8_t)(id - SETUP_HIT_SLOT0);
     else if (id == SETUP_HIT_BACK) evo_end(t);
-    else if (id == SETUP_HIT_NEXT && s_evo_sel >= 0 && !t->fish[s_fish].away) { s_evo_confirm = true; s_evo_step = t->clock; }   /* (the question: its YES under the finger) */
+    else if (id == SETUP_HIT_NEXT && s_evo_sel >= 0 && !t->fish[s_fish].away) { s_evo_confirm = true; s_evo_none = false; s_evo_step = t->clock; }   /* (the question: its YES under the finger) */
+    else if (id == SETUP_HIT_NONE && !t->fish[s_fish].away) { s_evo_confirm = true; s_evo_none = true; s_evo_step = t->clock; }   /* (0.4.4: NONE OF THESE? - the same HOLD answers it) */
 }
 static bool evo_yes_here(const tank_t *t, float x, float y) {   /* KEEP?'s YES is up and (x, y) is on it */
-    return s_evo_confirm && s_evo_sel >= 0 && evo_all_landed(t) && !t->fish[s_fish].away && setup_hit(x, y) == SETUP_HIT_NEXT;
+    return s_evo_confirm && (s_evo_sel >= 0 || s_evo_none) && evo_all_landed(t) && !t->fish[s_fish].away && setup_hit(x, y) == SETUP_HIT_NEXT;
 }
 static void evo_touch(tank_t *t, float x, float y, bool down) {
     if (down && !s_down) {
@@ -935,7 +947,8 @@ static void evo_touch(tank_t *t, float x, float y, bool down) {
             if (s_evo_hold >= EVO_KEEP_HOLD_S) {       /* full: kept, the page closes - the finger still down (the port spends its lift) */
                 s_evo_hold = EVO_KEEP_HOLD_S;
                 progression_evo_shown(t, s_fish);
-                if (progression_evo_keep(t, s_fish, s_evo_sel)) { s_evo_hold = -1; s_down = down; tank_emit(TEV_CONFIRM, -1); evo_end(t); return; }
+                if (s_evo_none ? progression_evo_decline(t, s_fish) : progression_evo_keep(t, s_fish, s_evo_sel)) { s_evo_hold = -1; s_down = down; tank_emit(TEV_CONFIRM, -1); evo_end(t); return; }
+                /* (0.4.4: NONE OF THESE? is answered by the same hold, under the same rules - refused in the doorway, it waits) */
                 /* (0.4.3 audit r3, R3-L1) refused - the fish in the doorway (DOOR_ASKED / PASSING, R2-L2): the hold waits, full,
                    the page up, and keeps on the first poll the fish is out of the doorway at home; gone next door, VISITING
                    (evo_yes_here: the hold empties). Let go meanwhile: nothing kept, nothing lost */
@@ -1433,6 +1446,24 @@ static void volcano_glyph(uint16_t *fb, int stride, int cx, int y_bot) {
     render_rect(fb, stride, cx - 3, y_bot - 6, 7, 7, 0x1e0c0c);      /* the cave */
     render_rect(fb, stride, cx - 2, y_bot - 1, 5, 2, 0x9a3012);
 }
+/* a little festive tree for its depth tiles (0.4.4): three tiers of green, lit on the left, a gold star, a red light and a gold
+   one, the pot under it */
+static void tree_glyph(uint16_t *fb, int stride, int cx, int y_bot) {
+    render_rect(fb, stride, cx - 5, y_bot - 4, 11, 5, 0xb4522c);    /* the pot, its rim */
+    render_rect(fb, stride, cx - 6, y_bot - 6, 13, 2, 0xd8774a);
+    static const int T[3][3] = { { 7, 13, 9 }, { 13, 19, 7 }, { 19, 25, 5 } };   /* each tier: its foot over the pot, its top, its half width at the foot */
+    for (int k = 0; k < 3; k++)
+        for (int y = T[k][0]; y <= T[k][1]; y++) {
+            int half = 1 + (T[k][1] - y) * T[k][2] / (T[k][1] - T[k][0]);
+            render_rect(fb, stride, cx - half, y_bot - y, half * 2 + 1, 1, 0x288a5a);
+            render_rect(fb, stride, cx - half, y_bot - y, half, 1, 0x48ba76);     /* the light, from the left */
+            render_rect(fb, stride, cx - half, y_bot - T[k][0], half * 2 + 1, 1, 0x1a5e45);
+        }
+    render_rect(fb, stride, cx - 1, y_bot - 29, 3, 4, 0xf0b828);     /* the star */
+    render_rect(fb, stride, cx - 3, y_bot - 28, 7, 2, 0xf0b828);
+    render_rect(fb, stride, cx + 2, y_bot - 15, 3, 3, 0xe8262e);     /* two of its lights */
+    render_rect(fb, stride, cx - 4, y_bot - 11, 3, 3, 0xf0b018);
+}
 /* a depth tile: the plant's - two leaves and the keeper's first fish, in
  * the order the choice means - BEHIND (the plant behind the fish): leaves,
  * then the fish over them; AMONG: one leaf, the fish, the other leaf; IN
@@ -1447,6 +1478,12 @@ static void depth_tile(const tank_t *t, uint16_t *fb, int stride, int x, int y, 
         if (z == DECOR_Z_BACK) pumpkin_glyph(fb, stride, cx, yb);
         leaf_glyph(fb, stride, cx - UI(14), yb, lh, la); leaf_glyph(fb, stride, cx + UI(15), yb, lh, lb);
         if (z != DECOR_Z_BACK) pumpkin_glyph(fb, stride, cx, yb);
+        return;
+    }
+    if (item == 12) {                                   /* the tree (0.4.4): the pumpkin's reading */
+        if (z == DECOR_Z_BACK) tree_glyph(fb, stride, cx, yb);
+        leaf_glyph(fb, stride, cx - 14, yb, lh, la); leaf_glyph(fb, stride, cx + 15, yb, lh, lb);
+        if (z != DECOR_Z_BACK) tree_glyph(fb, stride, cx, yb);
         return;
     }
     if (item == 9) {                                    /* the volcano: the castle's reading */
@@ -1502,6 +1539,7 @@ static void block_glyph(uint16_t *fb, int stride, int cx, int y_bot, int w, int 
 static void order_piece_glyph(const tank_t *t, uint16_t *fb, int stride, int item, int cx, int yb, int lh) {
     if (item == 8) pumpkin_glyph(fb, stride, cx, yb);
     else if (item == 9) volcano_glyph(fb, stride, cx, yb);
+    else if (item == 12) tree_glyph(fb, stride, cx, yb);
     else if (item == 2) castle_glyph(fb, stride, cx, yb, 0xa99b7b, 0xc4a95e);
     else if (item == 4) cluster_glyph(fb, stride, cx, yb, &CLUSTER_SCHEMES[tank_cluster_scheme(t)]);
     else if (item == 3) coral_glyph(fb, stride, cx, yb, tank_coral_rgb(t));
@@ -1857,6 +1895,7 @@ uint32_t setup_evo_key(const tank_t *t) {             /* THE REVEAL KEPT: everyt
                    | (uint32_t)(pg.state[0] == EVP_CLOSED) << 18 | (uint32_t)(pg.state[1] == EVP_CLOSED) << 19 | (uint32_t)(pg.state[2] == EVP_CLOSED) << 20);
     h = key_add(h, pg.sel >= 0 ? pg.part[pg.sel] : 0);  /* (KEEP THE <PART>?) */
     h = key_add(h, pg.away);                            /* (VISITING NEXT DOOR in KEEP's place, TP-7) */
+    h = key_add(h, pg.none);                            /* (0.4.4: NONE OF THESE? in KEEP's panel) */
     h = key_add(h, f->uid);
     for (int i = 0; i < FISH_NAME_MAX; i++) h = key_add(h, (uint8_t)f->name[i]);
     return h;
@@ -2095,7 +2134,7 @@ static void render_setup_in(const tank_t *t, uint16_t *fb, int stride, double cl
                 render_rect_edge(fb, stride, x, SETUP_COL_Y, SETUP_COL_W, SETUP_COL_H, on ? C_TEXT : C_DIM);
                 if (on) render_rect_edge(fb, stride, x + 1, SETUP_COL_Y + 1, SETUP_COL_W - 2, SETUP_COL_H - 2, C_TEXT);
             }
-        } else if (s_item != 0) text_c(fb, stride, CX, SETUP_DEPTH_HINT_Y, UI_TEXT(2), C_CAPT, rel[0] ? rel : s_item == 2 || s_item == 8 || s_item == 9 ? castle_hint[z] : hint[z]);
+        } else if (s_item != 0) text_c(fb, stride, CX, SETUP_DEPTH_HINT_Y, UI_TEXT(2), C_CAPT, rel[0] ? rel : s_item == 2 || s_item == 8 || s_item == 9 || s_item == 12 ? castle_hint[z] : hint[z]);
         float x0 = tank_decor_x(t, s_item) - tank_piece_half_w(t, s_item) - UI(10), x1 = tank_decor_x(t, s_item) + tank_piece_half_w(t, s_item) + UI(10), top = TANK_BOT - 16 - 40;
         if (s_item == 0) tank_veg_bed(t, 3, NULL, NULL, &top, NULL);   /* the leaves' reach */
         else top = tank_decor_fy(t, s_item) - tank_piece_height(t, s_item);   /* its highest pixel on its depth's floor line (0.3.9) */

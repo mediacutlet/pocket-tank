@@ -151,6 +151,7 @@ void notice_tick(const tank_t *t, float dt, bool blocked) {
         s_ms[i] = f->ms_bits;
         bool ready = tank_evo_ready(f);                          /* THE PARAGON (0.4.3) */
         if (ready && !s_evo_ready[i] && !f->away) push(NOTICE_EVOLVE, i, 0);
+        if (!ready && s_evo_ready[i] && f->evo_wait > 0) drop_evolve(i);   /* (0.4.4, declined: a READY TO EVOLVE still queued is not said) */
         if (f->evo && !s_evo[i]) { drop_evolve(i); push(NOTICE_PARAGON, i, 0); }   /* (its READY TO EVOLVE, still queued or up: said - SPS-4) */
         s_evo_ready[i] = ready; s_evo[i] = f->evo;
     }
@@ -267,5 +268,19 @@ void notice_low_battery(void) {
 void notice_updated(void) { push(NOTICE_UPDATED, -1, 0); }
 void notice_model_damaged(void) { if (s_model_told) return; s_model_told = true; push(NOTICE_MODEL_DAMAGED, -1, 0); }
 void notice_wrong_board(void) { push(NOTICE_WRONG_BOARD, -1, 0); }
+/* OLDER VERSION (0.4.4): said once a start for each partner (RAM only, the last four): a door that closes and opens
+   again, or the same neighbor tomorrow after a restart, is not news twice in a day. Only the shown tank's links */
+static uint32_t s_old_told[4];
+/* the release a partner must be BELOW to get the card (Strato 11-28: "Only 0.4.2 and older"): 0.4.3, as the beacon packs it
+   (0xMMmmpp00; 0 = it sends none). Fixed, not this tank's own release: it moves only when a release adds a real limit
+   between versions (as 0.4.3's swaps and paragon / lab gifts did), never with each new version */
+#define OLD_PARTNER_BELOW 0x00040300u
+bool notice_old_partner(const tank_t *t, uint32_t peer, uint32_t release) {
+    if (!peer || (s_tank && t != s_tank) || release >= OLD_PARTNER_BELOW) return false;
+    for (int i = 0; i < 4; i++) if (s_old_told[i] == peer) return false;
+    memmove(&s_old_told[1], &s_old_told[0], sizeof s_old_told[0] * 3); s_old_told[0] = peer;
+    push(NOTICE_OLD_PARTNER, -1, 0);
+    return true;
+}
 int notice_take_cue(void) { int c = s_cue; s_cue = -1; return c; }
 int notice_pending(void) { return s_qn; }

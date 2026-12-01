@@ -14,7 +14,7 @@ if(EXISTS ${PT_SDKCONFIG})
     # (0.4.3, 11-24) the radio image's size cuts in sdkconfig.p4radio (silent asserts, no error names): an older RADIO build
     # folder's own values are taken out so the fragment's win. Only there - every other image's sdkconfig is left as it is.
     if("$ENV{PT_P4_RADIO}" STREQUAL "1")
-        string(REGEX REPLACE "\n(# )?CONFIG_((COMPILER_)?OPTIMIZATION_ASSERTIONS_[A-Z]+|ESP_ERR_TO_NAME_LOOKUP)[= ][^\n]*" "" PT_SDK_NEW "${PT_SDK_NEW}")
+        string(REGEX REPLACE "\n(# )?CONFIG_((COMPILER_)?OPTIMIZATION_ASSERTIONS_[A-Z]+|ESP_ERR_TO_NAME_LOOKUP|LWIP_DHCPS(_[A-Z_]+)?|LWIP_DNS_SUPPORT_MDNS_QUERIES|LWIP_IP4_FRAG|LWIP_DHCP_DOES_[A-Z_]+|LWIP_DHCP_DOES_NOT_CHECK_OFFERED_IP|LWIP_ESP_GRATUITOUS_ARP|ESP_GRATUITOUS_ARP|LWIP_NETIF_LOOPBACK|LWIP_LOOPBACK_MAX_PBUFS)[= ][^\n]*" "" PT_SDK_NEW "${PT_SDK_NEW}")
     endif()
     if(NOT PT_SDK_NEW STREQUAL PT_SDK_OLD)
         file(WRITE ${PT_SDKCONFIG} "${PT_SDK_NEW}")
@@ -53,6 +53,26 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${PT_GIT_DIR}/HEA
 # the plain P4's too, is built without them and is the image it was
 if("$ENV{PT_P4_RADIO}" STREQUAL "1")
     list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/radio")
+endif()
+# THE I2C DRIVER, PATCHED (0.4.4, i2c-s3/esp_driver_i2c): the pocket boards' ESP-IDF 5.4.1 driver with three fixes
+# from upstream (a NACK's wait bounded, a timed-out read's leftovers cleared - the watch's 20 s stall and the bowl's
+# crash, 11-25) and a software bus clear for the guard. A copy of 5.4.1's own files: an ESP32-S3 build takes it, and
+# on any IDF but 5.4.1 stops here (port the patches first). The big screens (esp32p4, IDF 5.5) never take it.
+# -DPT_I2C_STOCK=1: the stock driver (the bench's control, docs/i2c-044-bench.md), never for release. A cache variable,
+# not the environment (the integration review of rel-0.4.4): a build folder reconfigures when it changes, and
+# tools/flash*.sh pass it every build (0 unless set); the image says STOCK I2C DRIVER at boot, and the release
+# packers refuse an image without the patched driver's marker (tools/pt_boards.py check_release_image)
+set(PT_I2C_STOCK OFF CACHE BOOL "the STOCK ESP-IDF I2C driver on the pocket boards (bench control builds only)")
+set(PT_I2C_FAULT OFF CACHE BOOL "director i2cfault built in (bench builds only)")
+if(IDF_TARGET STREQUAL "esp32s3")
+    if(PT_I2C_STOCK)
+        message(WARNING "pocket-tank: PT_I2C_STOCK - the STOCK I2C driver (a bench control build, not for release)")
+    elseif(NOT (IDF_VERSION_MAJOR EQUAL 5 AND IDF_VERSION_MINOR EQUAL 4 AND IDF_VERSION_PATCH EQUAL 1))
+        message(FATAL_ERROR "pocket-tank: i2c-s3/esp_driver_i2c is ESP-IDF 5.4.1's driver; this is ${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}.${IDF_VERSION_PATCH} - port its patches first (or -DPT_I2C_STOCK=1 for a bench control)")
+    else()
+        list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/i2c-s3")
+        idf_build_set_property(COMPILE_DEFINITIONS "PT_I2C_PATCHED=1" APPEND)
+    endif()
 endif()
 project(pocket_tank)
 # THE RADIO'S ROOM (0.4.3, Strato 11-23: the big screens ship with the tank link): the hosted stack and the Wi-Fi it
@@ -98,6 +118,21 @@ if("$ENV{PT_P4_RADIO}" STREQUAL "1")
         endif()
     endforeach()
     message(STATUS "pocket-tank: the radio's libraries built for size: ${pt_done}")
+    # (0.4.4, the big screens' Wi-Fi: lwIP joins the image, ~58 KB) ESP-IDF components off the frame's path built for size
+    # too (the 0.4.3 size report's cut 2, measured 11-24: nothing a keeper sees): the console's UART
+    # and USB, the LED dimmer, the boot and update support, partitions, eFuse, the app format, the VFS and its console,
+    # pthread, the PSRAM's start-up, security, power management. Not log, the GPIO or I2S drivers (audio), nor anything that
+    # draws. Radio image only.
+    foreach(pt_c esp_driver_uart esp_driver_usb_serial_jtag esp_driver_ledc bootloader_support app_update esp_partition efuse
+                 esp_app_format vfs esp_vfs_console pthread esp_psram esp_security esp_pm)
+        if(pt_c IN_LIST pt_comps)
+            idf_component_get_property(pt_lib ${pt_c} COMPONENT_LIB)
+            get_target_property(pt_type ${pt_lib} TYPE)
+            if(NOT pt_type STREQUAL "INTERFACE_LIBRARY")
+                target_compile_options(${pt_lib} PRIVATE -Os)
+            endif()
+        endif()
+    endforeach()
     # (0.4.3, 11-24, Strato approved) ESP-IDF's own INFO / DEBUG lines are compiled out of the radio image too (~6 KB of
     # strings: the boot's chatter); their warnings and errors still log. The tank's own components keep every line - main,
     # tankcore and llm: our tags, `state`, `radio report`, all the help page's tank check reads - and log itself is left be.

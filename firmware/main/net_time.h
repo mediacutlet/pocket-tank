@@ -22,3 +22,11 @@ int net_time_missed(void);
  * why it failed (the router not seen / refused / silent, the driver's reason
  * number) - for the director's `clock` (0.3.9) */
 const char *net_time_why(void);
+#ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
+#include <stddef.h>
+/* (0.4.4, the big screens; common/home_net.h) early: the next net_time_sync gives up after its first look when no saved
+   network is seen in it (not for a doubtful clock: main.c); the page's line while it runs; and how it ended (HN_END_*) */
+void net_time_set_early(bool early);
+void net_time_look_line(char *out, size_t cap);
+int net_time_end(void);
+#endif

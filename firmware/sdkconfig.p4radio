@@ -35,3 +35,14 @@ CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y
 # names). ~8 KB. firmware/CMakeLists.txt clears both keys from an older radio build folder's sdkconfig, so these win.
 # CONFIG_ESP_ERR_TO_NAME_LOOKUP is not set
 # (the third cut, ESP-IDF's own INFO lines compiled out, is in firmware/CMakeLists.txt: it is not a config key)
+# THE BIG SCREENS' WI-FI (0.4.4, docs/home-wifi-0.4.4.md): lwIP is in the image now (the station). A tank is never an
+# access point, so no DHCP server; no mDNS lookups. firmware/CMakeLists.txt clears both from an older radio build folder.
+# CONFIG_LWIP_DHCPS is not set
+# CONFIG_LWIP_DNS_SUPPORT_MDNS_QUERIES is not set
+# (Strato 11-27, "size cuts") the station only joins for the time check and update mode's few requests: no outgoing IP
+# fragments (nothing it sends is bigger than a frame), no ARP check of the address DHCP offers (a conflict on the home
+# network for those seconds is not worth the wait or the code), no gratuitous ARP timer, no loopback (no sockets here).
+# CONFIG_LWIP_IP4_FRAG is not set
+CONFIG_LWIP_DHCP_DOES_NOT_CHECK_OFFERED_IP=y
+# CONFIG_LWIP_ESP_GRATUITOUS_ARP is not set
+# CONFIG_LWIP_NETIF_LOOPBACK is not set

@@ -547,6 +547,15 @@ typedef struct {
      * rolled when it comes of age (EVO_AGE). Saved in the paragon tail (progression.c), carried on its passport. */
     uint8_t  evo;
     uint16_t evo_offer;
+    /* DECLINED (0.4.4, Strato 11-25 / 11-28): the keeper turned all three down (NONE, then HOLD): the awake seconds left
+     * before it is offered again (0 = no wait). It counts only while the tank is awake and the fish is at home
+     * (progression_tick), never in sleep; it is not READY and does not sparkle until its last hour. No bytes of its own:
+     * it rides in the paragon word (tank_evo_pack, EVO_WAIT_MARK) - the save's and the passport's - in 5-minute steps */
+    double   evo_wait;
+    /* DECLINED, the three turned down (0.4.4 audit r1 DW-2, Strato 11-30 "Exclude them"): the offer word they were (places
+       0..2, no EVO_SHOWN; 0 = none), kept from NONE until the next three are rolled, which leave them out (tank_evo_roll).
+       Saved beside the wait in the fish row's spare half-word (progression.c, evo_spare); not on a passport */
+    uint16_t evo_declined;
     /* MADE IN THE FISH LAB (0.4.3 audit r1, SLB-2): carried on its passport (v5), so a lab fish given, swapped or given back
      * still says THE LAB wherever it lives (progression: ITS STORY's FROM). Not saved here: progression's from_tank holds it */
     uint8_t  lab;
@@ -572,8 +581,29 @@ enum { DOOR_NONE, DOOR_HEADING, DOOR_ASKED, DOOR_PASSING, DOOR_ENTERING };
  * (5 bits: at most 31). 0 is "none" everywhere. */
 enum { EVO_NONE, EVO_LURE, EVO_HUMP, EVO_WHISKERS, EVO_HORN, EVO_SWORD, EVO_THREADS, EVO_BANNER, EVO_FEELERS, EVO_SPINES,
        EVO_BIGEYES, EVO_NEON, EVO_LIGHTS, EVO_CAP, EVO_LIPS, EVO_PLUMES, EVO_SPIKES, EVO_ARMOR, EVO_TUFTS, EVO_FINLETS, EVO_N };
-_Static_assert(EVO_N <= 31, "a part is 5 bits in evo_offer, and 31 marks a part that is kept (tank_evo_pack)");
+_Static_assert(EVO_N <= 30, "a part is 5 bits in evo_offer; 31 marks a part that is kept, 30 a declined fish's wait (tank_evo_pack)");
 #define EVO_SHOWN       0x8000u                 /* evo_offer: the reveal's spin has played once */
+/* DECLINED (0.4.4): the paragon word of a fish waiting after NONE: place 0 holds EVO_WAIT_MARK (never a part), bits 5..14 the
+   awake wait left in EVO_WAIT_STEP_S steps, rounded up (1..EVO_WAIT_STEPS_MAX); bit 15 clear. An older tank (0.4.3: a rollback, or
+   the fish given or swapped there) drops place 0 (30 is no part it knows) but reads places 1 and 2 - the wait's steps n, as
+   n & 31 and n >> 5 - as real parts wherever one is 1..19 and they differ, and rolls only the places left empty: the fish is
+   READY there at once (its spin unplayed), offered up to two parts that came from the wait left, not a fresh weighted roll
+   (37 steps left = SWORD TAIL + GLOW LURE + one rolled). All valid parts; the wait is lost there; it never reads as a kept part.
+   Accepted for 0.4.4 (coordinator, 11-28). Coding the wait only in place values 20..30, which 0.4.3 drops whole, leaves
+   11 x 11 = 121 states: 72 h / 120 = 36 min steps, coarser than 15 min - not done. */
+#define EVO_WAIT_MARK      30
+#define EVO_WAIT_STEP_S    300
+#define EVO_WAIT_STEPS_MAX 900                  /* 75 h: above the 72 h draw; bits 10..14 never all ones (31 31 = a kept part) */
+/* (0.4.4 audit r1 DW-1) the save keeps what a step's rounding up added, in EVO_WAIT_STEP_S / 64 units (6 bits, rounded down:
+   the wait read back is never shorter than the one saved, and at most one unit longer), so a power-off loses no awake time
+   beyond that unit; the passport carries the step only (a gift may add up to a step, never take one off). Known limit
+   (accepted 11-30): each boot rounds the wait up to this 4.6875 s grid - under 4.69 s awake between a save and a load never
+   moves it, longer stretches lose up to 4.69 s a boot (60 s glances: READY after 4.27 h awake for a 4 h wait) */
+#define EVO_WAIT_CARRY_S   (EVO_WAIT_STEP_S / 64.0)
+/* (DW-2) the three a fish declined, as one number 1..969 (0: none) - a sorted three of parts 1..19 - for the save's 10 bits */
+_Static_assert(EVO_N <= 20, "the declined three's code is 10 bits (C(19,3) = 969); a 20th part needs a new scheme (progression.c evo_spare)");
+int   tank_evo_trio_code(uint16_t three);
+uint16_t tank_evo_trio_three(int code);
 #define EVO_FAMILY_PCT  75                      /* a parent that was a paragon at the birth: its part is one of the fry's three */
 static inline int evo_offer_at(uint16_t o, int k) { return o >> (5 * k) & 31; }
 const char *tank_evo_name(int part);            /* "GLOW LURE" ... ("" for none) */
@@ -587,7 +617,8 @@ bool  tank_evo_ready(const fish_t *f);          /* its three are rolled and it h
    An elder's word is as it came: a part this build does not know is kept on purpose (tank_evo_unpack) */
 void  tank_evo_fit(fish_t *f);
 struct tank;
-void  tank_evo_roll(struct tank *t, fish_t *f);      /* fill the places still empty, by weight, never a part twice */
+void  tank_evo_roll(struct tank *t, fish_t *f);      /* fill the places still empty, by weight, never a part twice (and none of
+                                                        f->evo_declined while enough others are left) */
 /* at a birth: each parent that is a paragon has EVO_FAMILY_PCT to put its part in the fry's three */
 void  tank_evo_family(struct tank *t, fish_t *fry, const fish_t *pa, const fish_t *pb);
 /* one saved word (the save's tail, the passport): the offer while it is choosing; once it has evolved, its part in
@@ -693,12 +724,20 @@ typedef struct tank {
     float    hold_time;            /* seconds the current hold has lasted */
     bool     hold_approached;      /* this hold already counted (hold_approaches); the
                                     * per-fish milestone is NOT gated on it */
+    bool     ms_new;               /* (0.4.4 audit r1 SB-1) a badge earned here in tank.c (no mark_dirty of its own): progression
+                                    * saves it at its next tick and clears this */
     float    hold_ph, hold_turn_s;  /* the fish round a held finger (0.3.9.3): where their loose ring has got to,
                                      * and how long until it may turn back (tank.c HOLD_RING_*) */
     int8_t   hold_dir;              /* ... which way it drifts */
     int      tap_count;            /* taps in the current burst */
     float    tap_burst_t;          /* seconds since last tap */
     float    tap_x, tap_y;
+    bool     tap_lit;              /* (0.4.4) the light was on before this burst's first press: only then may AUTO's double-tap put it out
+                                    * (tank_touch_tap; not saved) */
+    bool     press_lit, press_known;   /* (0.4.4) the light as the last press found it, before its own handling (tank_touch_press), and
+                                    * whether a press is waiting for its tap (not saved) */
+    float    still_hush;           /* (0.4.4) seconds left in which the tank's movement (tank_moved) does not wake it, after an AUTO
+                                    * double-tap put the light out: setting the tank down does not relight it. A touch ends it (not saved) */
     bool     startled;             /* aggressive-tap flee mode engaged */
     float    startle_x, startle_y;
     float    startle_cooldown;     /* seconds of calm needed to disengage */
@@ -889,7 +928,7 @@ typedef struct tank {
     float    sh_x, sh_y;           /* its anchor: the coil's centre on the blade / at the finger / adrift */
     int8_t   sh_bed, sh_frond;     /* a BLADE anchor: the frond it holds, -1 = none */
     uint8_t  sh_akind;             /* what it holds or heads for: SH_ANCHOR_* (tank.h, below) */
-    int8_t   sh_aitem;             /* a POST anchor: the shop item it is on (castle 2, coral 3, cluster 4) */
+    int8_t   sh_aitem;             /* a POST anchor: the shop item it is on (castle 2, coral 3, cluster 4, volcano 9, tree 12) */
     float    sh_ax, sh_ay, sh_ahw; /* the anchor: the post's centre at the coil row and its half-width
                                     * (a blade's are refreshed from the blade; the sand's is the floor) */
     float    sh_aref;              /* a POST anchor: the piece's x when it took hold (moved = let go) */
@@ -997,12 +1036,16 @@ typedef struct tank {
      * spot) and its depth, BACK or FRONT. Both saved. */
     float    volcano_x;
     uint8_t  volcano_z;
+    /* the festive tree (0.4.4, the second seasonal piece): its centre x on the floor (<= 0 = the default spot) and its
+     * depth, BACK or FRONT. Both saved. */
+    float    tree_x;
+    uint8_t  tree_z;
     /* the ORDER of the pieces (2026-10-17, Strato: a stack of the pumpkin,
      * the grass, the sword plant and a coral broke): every placeable piece
      * has a rank; among pieces at one depth the higher rank is in front.
      * By slot (tank_decor_slot): castle, coral, cluster, pumpkin, plant,
-     * volcano (DECOR_SLOTS). Saved. */
-    uint8_t  decor_rank[6];
+     * volcano, tree (DECOR_SLOTS). Saved. */
+    uint8_t  decor_rank[7];
     /* the shrimp school (SD_ITEM_SHRIMP, see SHRIMP_*): how many (saved), the
      * pellets eaten toward the next one (0..SHRIMP_PER_JOIN, saved), the seconds
      * before another may join (saved), each shrimp's motion (not saved: a load
@@ -1241,6 +1284,9 @@ bool  tank_remove_fish(tank_t *t, int idx);
 /* (re)build slot from a roster preset: used by persistence to restore a fish */
 void  tank_make_fish(tank_t *t, int slot, int preset, float sociable, float bold, stage_t stage);
 float tank_fish_pitch_level(const fish_t *f);   /* THE NOD (tank.c): how much of the heading's climb the body takes at this speed, 0..1 */
+#ifndef ESP_PLATFORM
+long  tank_debug_sh_tree_draws(void);     /* (the sim: how often the seahorse's pick drew for the tree's star - --selftest-tree K) */
+#endif
 void  tank_debug_nod_old(bool on);           /* ... true = the body's pitch the heading's at any speed, as before (the tests' control) */
 void  tank_debug_nod_ease(float e);         /* ... (the sim: the steadied climb's pace at a slow swim) */
 void  tank_debug_nod_mode(int m);           /* ... the candidates (the sim's clips): 0 as before, 1 levelled by speed, 2 the climb steadied, 3 steadied + no quick reversal */
@@ -1282,6 +1328,13 @@ extern const int LIGHT_IDLE_CHOICES[LIGHT_IDLE_N];
 int   tank_light_choice(const tank_t *t);            /* 0 = MANUAL, 1..LIGHT_IDLE_N = AUTO after LIGHT_IDLE_CHOICES[n - 1] */
 void  tank_light_choice_set(tank_t *t, int choice);  /* (clamped; the light comes on either way) */
 void  tank_handled(tank_t *t);
+/* (0.4.4, abumaia) the IMU's handling: tank_handled, except for STILL_HUSH_S after an AUTO double-tap put the light out */
+#define STILL_HUSH_S 10.0f
+void  tank_moved(tank_t *t);
+/* (0.4.4) the finger landed: the touch port calls it once per press, before anything of the press reaches the tank. On the
+ * device a press is handled (tank_touch_drag every touched poll) and a dark tank lit before its tap comes at the lift: the
+ * tap reads the light the press found here. A tap with no press before it (the director, a test) reads the light as it is. */
+void  tank_touch_press(tank_t *t);
 void  tank_toggle_light(tank_t *t);
 void  tank_light_auto(tank_t *t);
 /* the light is off (0.4.2, Bananna's 5 am fry; the dark holds notices): t->night, and at a boot - where no tick has
@@ -1511,8 +1564,9 @@ void  tank_set_bubble_x(tank_t *t, float x);
 enum { SD_ITEM_PLANT = 1u << 0, SD_ITEM_SNAIL = 1u << 1, SD_ITEM_CASTLE = 1u << 2, SD_ITEM_CORAL = 1u << 3, SD_ITEM_CLUSTER = 1u << 4, SD_ITEM_SHRIMP = 1u << 5,
        SD_ITEM_URCHIN = 1u << 6, SD_ITEM_SEAHORSE = 1u << 7, SD_ITEM_PUMPKIN = 1u << 8, SD_ITEM_VOLCANO = 1u << 9, SD_ITEM_CRAB = 1u << 10,
        SD_ITEM_OCTOPUS = 1u << 22,   /* (0.4.3: bits 11..21 were the backgrounds' and SELECTIVE BREEDING's by then - an item's bit is SD_ITEMS[i].bit, never 1 << i) */
-       SD_ITEM_COUNT = 12 };
-#define SD_ITEM_ALL_BITS (0x7FFu | SD_ITEM_OCTOPUS)   /* every SD_ITEMS row's bit */
+       SD_ITEM_TREE = 1u << 23,      /* (0.4.4: the festive tree, row 12 - the next bit past the octopus's) */
+       SD_ITEM_COUNT = 13 };
+#define SD_ITEM_ALL_BITS (0x7FFu | SD_ITEM_OCTOPUS | SD_ITEM_TREE)   /* every SD_ITEMS row's bit */
 /* THE BACKGROUNDS in the shop (0.4.1): owned per tank, as decorations are - a bit each past the items (bg 1..7: bits
    11..17; Open Water, 0, is everyone's). Not SD_ITEMS rows: the shop's BACKGROUNDS area lists them (backgrounds.h).
    0.4.2's three (bg 8..10: Sunken Ship, Volcanic Vent, Mangroves) take bits 19..21 - bit 18 was SELECTIVE BREEDING's
@@ -1567,6 +1621,7 @@ void  tank_coral_place(tank_t *t);
 void  tank_cluster_place(tank_t *t);
 void  tank_pumpkin_place(tank_t *t);
 void  tank_volcano_place(tank_t *t);
+void  tank_tree_place(tank_t *t);
 /* placing the decor (2026-09-16, Strato: a bought piece "should allow the
  * player to place the piece wherever they like", with a depth choice): a
  * placeable item has a centre x along the floor - clamped inside the
@@ -1669,6 +1724,15 @@ float    tank_cluster_growth(const tank_t *t);    /* CLUSTER_START..CLUSTER_FULL
  * while SD_PUMPKIN_IN_SHOP (the first release after October 31 drops it);
  * one bought stays for good. */
 #define PUMPKIN_HALF_W    44
+/* the festive tree (0.4.4, Strato 11-25; working-assets/christmas-tree, docs/festive-tree.md): a plump three-tier fir in a
+ * terracotta pot with a gold star, ~70 x 87 px (the star 86 px over its floor line: a little taller than the starter castle's
+ * turrets, 77), drawn procedurally in render.c. Its six ornaments are lights that twinkle; with the light off they glow and the
+ * tree lights the tank round it, as the lantern does, softer (with a pumpkin in the water too both light it: docs/night-lights.md).
+ * Item 12, BEHIND or IN FRONT of the plant layer, like the pumpkin. Seasonal by SD_TREE_IN_SHOP, never by a date; one bought
+ * stays for good. */
+#define TREE_HALF_W       36
+#define TREE_POST_DY      70                     /* the seahorse's hold on the tree: its coil this far over the tree's floor line, at the star's base (tank.c sh_posts) */
+#define TREE_X_DEFAULT    TANK_FLOOR_X(90.0f)    /* the left of the floor: clear of every other piece's default spot (the castle 300, the cluster 330, the coral 150, the pumpkin, the plant and the volcano ~222) */
 /* the bubble volcano (0.3.9, DonB's #ideas thread; the reference is
  * working-assets/volcano/Volcano Sprite.png): a cone of stacked boulders
  * ~184 px wide (the castle's width) and ~200 tall over its floor line, a
@@ -1708,6 +1772,7 @@ float tank_decor_x(const tank_t *t, int item);   /* the centre, default when unp
 int   tank_decor_z(const tank_t *t, int item);
 void  tank_debug_depth_pop_old(bool on);   /* (tests: the 0.3.9.6 depth rule, the pops back - tank.c pieces_keep) */
 void  tank_debug_hold_emerge_off(bool on);   /* (tests: a held finger's call off - no way out round a piece, the goal's depth) */
+void  tank_debug_exit_old(bool on);           /* (tests: 0.4.3's way out round the pieces - the block only what the box meets now, 0.4.4 #help 11-29) */
 float tank_decor_half_w(int item);         /* half the footprint, for the page's clamp / highlight (the castle: its full shape's) */
 float tank_piece_half_w(const tank_t *t, int item);   /* ... of the piece as this tank has it (0.4.3: the castle by its stage) */
 float tank_piece_height(const tank_t *t, int item);   /* ... and its highest pixel over its floor line (tank_decor_height, the castle by its stage) */
@@ -1724,10 +1789,10 @@ void  tank_decor_reset(tank_t *t, int item);
  * its depth (tank_decor_raise); the placement page's two arrows swap it with
  * its neighbour at the same depth (tank_decor_shift). Ties - every older
  * save - keep the old fixed order: castle, coral, cluster, pumpkin, then the
- * plant (the volcano, 0.3.9, after them). The grass beds are the plant layer itself (a piece BEHIND is under
+ * plant (the volcano, 0.3.9, and the tree, 0.4.4, after them). The grass beds are the plant layer itself (a piece BEHIND is under
  * every blade, a piece IN FRONT over them); only the sword plant, bed 3, is
  * a piece with a rank of its own at BACK or FRONT. */
-#define DECOR_SLOTS 6
+#define DECOR_SLOTS 7
 int   tank_decor_slot(int item);                  /* 0..DECOR_SLOTS-1 (the tie order), or -1 */
 int   tank_decor_slot_item(int slot);
 bool  tank_decor_owned(const tank_t *t, int item);                /* bought (in the tank or on the shelf) */
@@ -1974,7 +2039,7 @@ float tank_seahorse_jut(const tank_t *t);          /* the head's jut right now, 
 void  tank_seahorse_place(tank_t *t);              /* fresh in the tank: on a blade, or adrift by the grass */
 bool  tank_seahorse_hold(tank_t *t, int b, int i);
 bool  tank_seahorse_post(tank_t *t, int item, int n);   /* (staging) coiled on post n of that piece, settled */ /* coiled on frond i of bed b, settled, in that bed's stack (the director, the tests) */
-const char *tank_seahorse_holding(const tank_t *t); /* its card: A BLADE / A LEAF / THE CASTLE / THE CORAL / THE REEF / THE VOLCANO / THE SAND */
+const char *tank_seahorse_holding(const tank_t *t); /* its card: A BLADE / A LEAF / THE CASTLE / THE CORAL / THE REEF / THE VOLCANO / THE TREE / THE SAND */
 bool  tank_seahorse_hit(const tank_t *t, float x, float y);
 float tank_seahorse_days(const tank_t *t);        /* its card: whole days with the keeper */
 

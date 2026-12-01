@@ -547,7 +547,8 @@ void tank_make_fish(tank_t *t, int slot, int preset, float sociable, float bold,
     f->stress = tank_randf(t, 0, 2); f->curiosity = p->curiosity;
     f->sociable = sociable; f->bold = bold; f->lazy = p->lazy;
     f->bold0 = bold; f->sociable0 = sociable; f->drift_acc = 0;
-    f->evo = 0; f->evo_offer = 0;                        /* (0.4.3: a slot a paragon left is a plain fish's again) */
+    f->evo = 0; f->evo_offer = 0; f->evo_wait = 0; f->evo_declined = 0;   /* (0.4.3: a slot a paragon left is a plain fish's again;
+                                                        0.4.4 audit r1 DW-5: and a declined one's - no wait, nothing declined) */
     f->lab = 0;                                          /* (... and a lab fish's) */
     f->stage = stage;
     f->starve_flagged = false;
@@ -583,7 +584,14 @@ void tank_set_bubble_x(tank_t *t, float x) {
        grass is fine - the beds cover most of the width and the default spot
        already rises through one */
     float lo = t->reef_x + 50, hi = TANK_FX1 - 30;
+#ifdef TANK_P4
+    /* THE BIG SCREENS (0.4.4, #help 8": "Bubbles cannot reach left edge"): the reef spot stands 192 px off the left glass
+       here (0.15 of the floor; on the 1.8 it is 67), so the column may also stand left of it, as near the left glass as the
+       right: anywhere but within 50 px of the spot, a drag through that band taken to its nearer side */
+    if (x < lo) x = x <= t->reef_x - 50 ? fmaxf(x, TANK_FX0 + 30) : x < t->reef_x ? t->reef_x - 50 : lo;
+#else
     if (x < lo) x = lo;
+#endif
     if (x > hi) x = hi;
     float dx = x - t->bubble_x;
     t->bubble_x = x;
@@ -790,6 +798,7 @@ void tank_init(tank_t *t, uint32_t seed) {
     t->reef_x   = TANK_FX0 + TANK_FW * 0.15f; t->reef_y   = TANK_BOT * 0.85f;
     t->clock = 0; t->night = false; t->light_known = false; t->idle_s = 0;
     t->light_idle_s = LIGHT_IDLE_S; t->light_auto = false; t->light_manual_off = false; t->light_tip_seen = false;
+    t->tap_lit = false; t->still_hush = 0; t->press_lit = t->press_known = false;
     t->orient_lock = false; t->autofeed_off = false;
     t->screen_turned = false;
     t->light_override = false; t->light_on = true;
@@ -1196,7 +1205,15 @@ static float veg_cap_mean(const tank_t *t, int b) {
     float bx0; int n; veg_bed_base(t, b, &bx0, &n);
     float sum = 0;
     for (int i = 0; i < n; i++) sum += tank_veg_cap(b, i);
+#ifdef TANK_P4
+    /* THE BIG SCREENS smother at the pocket tanks' height (0.4.4, #help: "stressed when the grass is less than halfway up
+       the screen"): the ceiling as it was before THE BIG SCREENS' CEILING cut it (a frame-rate cut, not a smaller tank),
+       so a bed smothers at 85% of the 0.72 .. 0.95 skyline - ~0.71 of the way to the surface, where the 1.8's does - and
+       not at 85% of the cut one (0.37 .. 0.48: under half). A grown bed (0.43 .. 0.57) is cover, not a smother. */
+    return sum / n / g_veg_cap_scale;
+#else
     return sum / n;
+#endif
 }
 static void veg_grow(tank_t *t, float dg) {
     for (int b = 0; b < veg_grow_beds(t); b++) {
@@ -1430,7 +1447,7 @@ static void wipe_algae(tank_t *t, float x0, float y0, float x1, float y1) {
 #define SNAIL_AMBLE_PX_S  3.0f     /* nothing to eat: the edge walk */
 #define SNAIL_CRAB_GAP    34.0f    /* the crab this near ahead on the sand: it turns back (0.3.9) */
 /* THE LANES (tank.h): no piece placed IN FRONT stands over [x - half, x + half] - a critter here may change its lane
-   without popping through one. The pieces with a depth: the castle, the coral, the cluster, the pumpkin, the volcano. */
+   without popping through one. The pieces with a depth: the castle, the coral, the cluster, the pumpkin, the volcano, the tree. */
 /* a critter in its FRONT lane stands on the front pieces' base line, DECOR_FY_FRONT (the depth scheme puts a front piece 7-8 px
    lower than the sand's middle line the critters walk). Inside a piece IN FRONT's footprint since 10-24 (Strato: "it looks like
    the crab is floating ... it's because of the castle"); on the open sand too since 0.4.3 (Strato 11-23 on the square: "the snail
@@ -1454,8 +1471,8 @@ static float lane_drop(bool front, float x, float half, float floor_y, float now
     return fabsf(now - to) < 0.05f ? to : now;
 }
 bool tank_floor_clear(const tank_t *t, float x, float half) {
-    static const int P[5] = { 2, 3, 4, 8, 9 };
-    for (int k = 0; k < 5; k++) {
+    static const int P[6] = { 2, 3, 4, 8, 9, 12 };
+    for (int k = 0; k < 6; k++) {
         if (!tank_decor_in(t, P[k]) || tank_decor_z(t, P[k]) != DECOR_Z_FRONT) continue;
         if (fabsf(tank_decor_x(t, P[k]) - x) < half + tank_piece_half_w(t, P[k]) + 2) return false;
     }
@@ -1896,8 +1913,8 @@ static bool g_dbg_climb_foot_old;
 void tank_debug_climb_foot_old(bool on) { g_dbg_climb_foot_old = on; }
 static float crab_foot_x(const tank_t *t, int side) { return tank_decor_x(t, 9) + side * tank_volcano_half(VOLCANO_BASE_CELL, side) * 2.0f; }
 static bool crab_foot_clear(const tank_t *t, float fx) {
-    static const int P[4] = { 2, 3, 4, 8 };             /* (every piece but the volcano: the sword plant is grass, its depth the crab's own) */
-    for (int k = 0; k < 4; k++)
+    static const int P[5] = { 2, 3, 4, 8, 12 };         /* (every piece but the volcano: the sword plant is grass, its depth the crab's own) */
+    for (int k = 0; k < 5; k++)
         if (tank_decor_in(t, P[k]) && fabsf(tank_decor_x(t, P[k]) - fx) < CR_HALF_W + tank_piece_half_w(t, P[k])) return false;
     return true;
 }
@@ -2767,6 +2784,7 @@ void tank_floor_stand(tank_t *t, uint32_t bit) {
 #define SH_STAY_MAX     140.0f
 #define SH_POST_STAY_MIN 60.0f    /* on a decoration */
 #define SH_POST_STAY_MAX 180.0f
+#define SH_TREE_P       0.4f      /* the tree's star taken this share of the picks it is free for (sh_pick: ~2 holds in 7) */
 #define SH_SAND_STAY_MIN 50.0f    /* resting on the bottom, before it lifts off to look again */
 #define SH_SAND_STAY_MAX 110.0f
 #define SH_LINGER_S     3.0f
@@ -2782,6 +2800,12 @@ void tank_floor_stand(tank_t *t, uint32_t bit) {
 #define SH_SAND_Y       (TANK_BOT - 21.0f)   /* the coil's centre resting on the floor */
 #define SH_GRIP_SWORD   0.72f                /* a sword leaf is gripped higher, where it is narrow */
 typedef struct { uint8_t kind, front; int8_t bed, frond, item; float x, y, hw; } sh_cand_t;
+/* THE POSTS' ROOM (0.4.4, the review of the topper: the tree's post was the 13th in a list every caller cut at 12 - dropped with the
+   castle at its third stage, a grown coral, the cluster and the volcano in): every list sh_posts fills is SH_POSTS_MAX long, and the
+   most it can hold - each piece's most posts, summed - must fit with room to spare. A new post: its piece's count here too */
+#define SH_POSTS_MAX   16
+#define SH_POSTS_WORST (4 /* the castle, stage 3 */ + 2 /* the coral, grown */ + 3 /* the cluster */ + 3 /* the volcano */ + 1 /* the tree */)
+_Static_assert(SH_POSTS_WORST <= SH_POSTS_MAX, "the seahorse's posts outgrow SH_POSTS_MAX");
 /* a frond it may hold: any frond tall enough. Its LANE comes from where the
  * frond is drawn: a grass bed is woven (even fronds behind the fish, odd in
  * front), the sword plant by its depth (BEHIND: all behind; AMONG: woven;
@@ -2803,8 +2827,8 @@ static bool box_clear_beds(const tank_t *t, float x0, float x1, float y1) {
 }
 #define PIECE_BOX_H(t, item, h) ((item) == 2 ? (int)tank_piece_height(t, 2) + 18 : (h))   /* (the castle by its stage, 0.4.3: 164 from stage 2, as ever; the starter's 95) */
 static bool box_clear_pieces(const tank_t *t, float x0, float x1, float y1) {
-    static const int P[5] = { 2, 3, 4, 8, 9 }, H[5] = { 164, 92, 120, 82, 208 };   /* the castle, coral, reef cluster, pumpkin, volcano */
-    for (int k = 0; k < 5; k++) {
+    static const int P[6] = { 2, 3, 4, 8, 9, 12 }, H[6] = { 164, 92, 120, 82, 208, 92 };   /* the castle, coral, reef cluster, pumpkin, volcano, tree */
+    for (int k = 0; k < 6; k++) {
         if (!tank_decor_in(t, P[k])) continue;
         float cx = tank_decor_x(t, P[k]), hw = tank_piece_half_w(t, P[k]) + 4;
         if (x1 > cx - hw && x0 < cx + hw && y1 > TANK_BOT - 16 - PIECE_BOX_H(t, P[k], H[k])) return false;
@@ -2819,8 +2843,8 @@ static bool g_dbg_depth_pop_old;                     /* (tests: the 0.3.9.6 rule
 void tank_debug_depth_pop_old(bool on) { g_dbg_depth_pop_old = on; }
 static bool pieces_keep(const tank_t *t, float x0, float x1, float y1, int g0, int p0, int g1, int p1) {
     if (g_dbg_depth_pop_old) return g0 != g1 || box_clear_pieces(t, x0, x1, y1);
-    static const int P[5] = { 2, 3, 4, 8, 9 }, H[5] = { 164, 92, 120, 82, 208 };   /* (as box_clear_pieces) */
-    for (int k = 0; k < 5; k++) {
+    static const int P[6] = { 2, 3, 4, 8, 9, 12 }, H[6] = { 164, 92, 120, 82, 208, 92 };   /* (as box_clear_pieces) */
+    for (int k = 0; k < 6; k++) {
         if (!tank_decor_in(t, P[k])) continue;
         float cx = tank_decor_x(t, P[k]), hw = tank_piece_half_w(t, P[k]) + 4;
         if (!(x1 > cx - hw && x0 < cx + hw && y1 > TANK_BOT - 16 - PIECE_BOX_H(t, P[k], H[k]))) continue;
@@ -2833,21 +2857,44 @@ static bool pieces_keep(const tank_t *t, float x0, float x1, float y1, int g0, i
    animal hidden by the pieces its box meets swims out round them before it comes to the front - never a pop through a piece */
 static bool g_dbg_hold_emerge_off;                  /* (tests: 0.4's finger before the call - the depth its goal's, no way out) */
 void tank_debug_hold_emerge_off(bool on) { g_dbg_hold_emerge_off = on; }
-static const int EXIT_P[5] = { 2, 3, 4, 8, 9 }, EXIT_H[5] = { 164, 92, 120, 82, 208 };   /* (as box_clear_pieces) */
+#define EXIT_N 6
+static const int EXIT_P[EXIT_N] = { 2, 3, 4, 8, 9, 12 }, EXIT_H[EXIT_N] = { 164, 92, 120, 82, 208, 92 };   /* (as box_clear_pieces) */
 /* ... the way round: the pieces that would hide a box (x - hw .. x + hw, down to y + hh) and meet it, as one block - out to the
    nearest of its left side, its right side and over its top, the shortest way on to wx, wy */
-static bool exit_round(const tank_t *t, float x, float y, float hw, float hh, const bool hides[5], float wx, float wy, float *ex, float *ey) {
-    float x0 = 1e9f, x1 = -1e9f, top = 1e9f;
-    for (int k = 0; k < 5; k++) {
-        if (!hides[k] || !tank_decor_in(t, EXIT_P[k])) continue;
-        const float cx = tank_decor_x(t, EXIT_P[k]), phw = tank_piece_half_w(t, EXIT_P[k]) + 4, ptop = TANK_BOT - 16 - PIECE_BOX_H(t, EXIT_P[k], EXIT_H[k]);
-        if (!(x + hw > cx - phw && x - hw < cx + phw && y + hh > ptop)) continue;
-        if (cx - phw < x0) x0 = cx - phw;
-        if (cx + phw > x1) x1 = cx + phw;
-        if (ptop < top) top = ptop;
+static bool exit_box_meets(const tank_t *t, int k, float x, float y, float hw, float hh) {
+    const float cx = tank_decor_x(t, EXIT_P[k]), phw = tank_piece_half_w(t, EXIT_P[k]) + 4, ptop = TANK_BOT - 16 - PIECE_BOX_H(t, EXIT_P[k], EXIT_H[k]);
+    return x + hw > cx - phw && x - hw < cx + phw && y + hh > ptop;
+}
+static bool g_dbg_exit_old;                          /* (tests: 0.4.3's way out - the block only the pieces the box meets now) */
+void tank_debug_exit_old(bool on) { g_dbg_exit_old = on; }
+static bool exit_round(const tank_t *t, float x, float y, float hw, float hh, const bool hides[EXIT_N], float wx, float wy, float *ex, float *ey) {
+    const float M = 8;                               /* (a little past the edge: the box then clears at once) */
+    bool in[EXIT_N];
+    for (int k = 0; k < EXIT_N; k++) in[k] = hides[k] && tank_decor_in(t, EXIT_P[k]) && exit_box_meets(t, k, x, y, hw, hh);
+    /* ... THE BLOCK GROWS (0.4.4, a #help thread 11-29, "Seahorse gets stuck"): two pieces closer than the box is wide, and out
+       past one's edge its box met the other - the next frame's way out was back past the first, and it hung between them for
+       good, turning left, right. Now a piece the box would meet at a way out joins the block, until every way out is clear of
+       every piece that hides it. The block only grows, and there are six pieces: it ends in at most six rounds */
+    float x0, x1, top;
+    for (int r = 0; ; r++) {
+        x0 = 1e9f; x1 = -1e9f; top = 1e9f;
+        for (int k = 0; k < EXIT_N; k++) {
+            if (!in[k]) continue;
+            const float cx = tank_decor_x(t, EXIT_P[k]), phw = tank_piece_half_w(t, EXIT_P[k]) + 4, ptop = TANK_BOT - 16 - PIECE_BOX_H(t, EXIT_P[k], EXIT_H[k]);
+            if (cx - phw < x0) x0 = cx - phw;
+            if (cx + phw > x1) x1 = cx + phw;
+            if (ptop < top) top = ptop;
+        }
+        if (x1 < x0 || g_dbg_exit_old || r >= EXIT_N) break;
+        bool grew = false;
+        for (int k = 0; k < EXIT_N; k++) {
+            if (in[k] || !hides[k] || !tank_decor_in(t, EXIT_P[k])) continue;
+            if (exit_box_meets(t, k, x0 - hw - M, y, hw, hh) || exit_box_meets(t, k, x1 + hw + M, y, hw, hh) || exit_box_meets(t, k, x, top - hh - M, hw, hh))
+                { in[k] = true; grew = true; }
+        }
+        if (!grew) break;
     }
     if (x1 < x0) return false;
-    const float M = 8;                               /* (a little past the edge: the box then clears at once) */
     float cand[3][2] = { { x0 - hw - M, y }, { x1 + hw + M, y }, { x, top - hh - M } };
     bool ok[3] = { cand[0][0] >= TANK_FX0 + hw, cand[1][0] <= TANK_FX1 - hw, cand[2][1] >= 24 };
     int best = -1; float bd = 1e9f;
@@ -2862,8 +2909,8 @@ static bool exit_round(const tank_t *t, float x, float y, float hw, float hh, co
 }
 static bool piece_exit(const tank_t *t, const fish_t *f, float wx, float wy, float *ex, float *ey) {   /* (a fish: what its depths put in front of it) */
     if (g_dbg_hold_emerge_off) return false;
-    bool hides[5];
-    for (int k = 0; k < 5; k++) hides[k] = depth_piece_cover(tank_decor_z(t, EXIT_P[k]), EXIT_P[k] == 2, f->gdepth, f->pdepth) > 0;
+    bool hides[EXIT_N];
+    for (int k = 0; k < EXIT_N; k++) hides[k] = depth_piece_cover(tank_decor_z(t, EXIT_P[k]), EXIT_P[k] == 2, f->gdepth, f->pdepth) > 0;
     return exit_round(t, f->x, f->y, 34 * f->size + 6, 26 * f->size + 6, hides, wx, wy, ex, ey);
 }
 /* ... and a roll of its own (a hash, as the lanes': the tank's random stream untouched) */
@@ -2929,6 +2976,17 @@ static int sh_posts(const tank_t *t, sh_cand_t *out, int max) {
         POST(9, fr, cx - 78, fy - 66, 6);                                                /* the left shoulder */
         POST(9, fr, cx, fy - 58, 8);                                                     /* the cave's crown (the vault's top fy - 58) */
     }
+    if (tank_decor_in(t, 12)) {                                                          /* THE FESTIVE TREE (0.4.4, Strato 11-29: "just one anchor point,
+                                                                                          * around the base of the star so the seahorse can act as the
+                                                                                          * 'topper' of the tree"): the coil round the top tier's tip just
+                                                                                          * under the star (render.c: 2 px cells from its floor line, the
+                                                                                          * star's centre on the trunk's column 38.6 cells up, radius 5.8;
+                                                                                          * the tier's apex 35.6), the body standing over it as the castle's
+                                                                                          * cones have it. The lights are drawn before the seahorse in both
+                                                                                          * lanes (render_tank: the pieces' overlays, then the animals) */
+        float cx = tank_decor_x(t, 12), fy = tank_decor_fy(t, 12); bool fr = tank_decor_z(t, 12) == DECOR_Z_FRONT;
+        POST(12, fr, cx, fy - TREE_POST_DY, 4);
+    }
     #undef POST
     return n;
 }
@@ -2943,7 +3001,7 @@ static bool sh_hold_ok(tank_t *t) {
         return true;
     }
     if (t->sh_akind == SH_ANCHOR_POST) {
-        sh_cand_t c[12]; int n = sh_posts(t, c, 12);
+        sh_cand_t c[SH_POSTS_MAX]; int n = sh_posts(t, c, SH_POSTS_MAX);
         for (int i = 0; i < n; i++)
             if (c[i].item == t->sh_aitem && fabsf(c[i].x - t->sh_ax) < 0.01f && fabsf(c[i].y - t->sh_ay) < 0.01f) { t->sh_front_want = c[i].front != 0; if (t->sh_mode == SH_PERCH) t->sh_front = t->sh_front_want; return true; }
         return false;
@@ -2964,6 +3022,11 @@ static void sh_take(tank_t *t, const sh_cand_t *c) {
  * blade to blade through a bed and crosses to the next now and then (Strato
  * 10-15: after a cut "it shouldn't be out in open water for very long").
  * The sand only when there is nothing else. Never the one it is on. */
+static bool g_sh_placing;                                                 /* (tank_seahorse_place: sh_pick's topper draw sits a placement out) */
+#ifndef ESP_PLATFORM
+static long g_sh_tree_draws;                                             /* (the sim: how often sh_pick drew for the tree - --selftest-tree K) */
+long tank_debug_sh_tree_draws(void) { return g_sh_tree_draws; }
+#endif
 static bool sh_pick(tank_t *t, float from_x, float from_y) {
     sh_cand_t best = { 0, 0, -1, -1, -1, 0, 0, 0 }; bool have = false; float bs = 0;
     for (int b = 0; b < tank_veg_beds(t); b++) {
@@ -2976,11 +3039,25 @@ static bool sh_pick(tank_t *t, float from_x, float from_y) {
             if (!have || score > bs) { bs = score; best = c; have = true; }
         }
     }
-    sh_cand_t posts[12]; int np = sh_posts(t, posts, 12);
+    sh_cand_t posts[SH_POSTS_MAX]; int np = sh_posts(t, posts, SH_POSTS_MAX);
     for (int i = 0; i < np; i++) {
         if (t->sh_akind == SH_ANCHOR_POST && fabsf(posts[i].x - t->sh_ax) < 0.01f && fabsf(posts[i].y - t->sh_ay) < 0.01f) continue;
         float score = -tank_dist(posts[i].x, posts[i].y, from_x, from_y) + tank_randf(t, 0, 30) - (posts[i].front != t->sh_front ? 15 : 0);   /* a lane change a little later */
         if (!have || score > bs) { bs = score; best = posts[i]; have = true; }
+    }
+    for (int i = 0; i < np; i++) {                                         /* THE TOPPER (0.4.4 audit SH-1): a blade always outscores a post, and
+                                                                              the tree's spot sits in the grass - it never took the star. So a
+                                                                              tree's star is taken SH_TREE_P of the times it is free to be (never
+                                                                              twice running: the hold it is on is never picked), whatever won:
+                                                                              ~2 holds in 7 on the star. No tree, no draw: a tank without one
+                                                                              picks exactly as before */
+        if (posts[i].item != 12 || (t->sh_akind == SH_ANCHOR_POST && t->sh_aitem == 12) || g_sh_placing) continue;   /* (a placement - a load,
+                                                                              the shelf - keeps the old rule: back where the scoring puts it) */
+#ifndef ESP_PLATFORM
+        g_sh_tree_draws++;
+#endif
+        if (tank_randf(t, 0, 1) < SH_TREE_P) { best = posts[i]; have = true; }
+        break;
     }
     if (!have) {                                                           /* nothing: a spot on the sand near here */
         best.kind = SH_ANCHOR_SAND; best.front = t->sh_front; best.bed = best.frond = -1; best.item = -1;   /* the sand in the lane it is in */
@@ -2999,8 +3076,8 @@ static bool sh_pick(tank_t *t, float from_x, float from_y) {
 }
 /* anything to hold at all (a blade tall enough, a post on a piece behind)? */
 static bool sh_any_hold(const tank_t *t) {
-    sh_cand_t c[12];
-    if (sh_posts(t, c, 12) > 0) return true;
+    sh_cand_t c[SH_POSTS_MAX];
+    if (sh_posts(t, c, SH_POSTS_MAX) > 0) return true;
     for (int b = 0; b < tank_veg_beds(t); b++) {
         float bx0; int n; veg_bed_base(t, b, &bx0, &n);
         for (int i = 0; i < n; i++) if (sh_frond_ok(t, b, i)) return true;
@@ -3010,7 +3087,7 @@ static bool sh_any_hold(const tank_t *t) {
 /* a hold other than the one it has? (its stay over, with nowhere else to go
  * it keeps the one it has rather than dropping to the sand and climbing back) */
 static bool sh_another_hold(const tank_t *t) {
-    sh_cand_t c[12]; int n = sh_posts(t, c, 12);
+    sh_cand_t c[SH_POSTS_MAX]; int n = sh_posts(t, c, SH_POSTS_MAX);
     for (int i = 0; i < n; i++)
         if (!(t->sh_akind == SH_ANCHOR_POST && fabsf(c[i].x - t->sh_ax) < 0.01f && fabsf(c[i].y - t->sh_ay) < 0.01f)) return true;
     for (int b = 0; b < tank_veg_beds(t); b++) {
@@ -3031,7 +3108,7 @@ void tank_seahorse_place(tank_t *t) {
     t->sh_akind = SH_ANCHOR_NONE; t->sh_bed = t->sh_frond = -1; t->sh_aitem = -1; t->sh_mode = SH_DRIFT; t->sh_facing = 1;
     t->sh_hitched = t->sh_credited = false; t->sh_stay = 0; t->sh_vx = t->sh_vy = 0;
     t->sh_pose = SH_POSE_BLADE; t->sh_land = 0;
-    sh_pick(t, t->sh_x, t->sh_y);
+    g_sh_placing = true; sh_pick(t, t->sh_x, t->sh_y); g_sh_placing = false;
     t->sh_x = t->sh_tx; t->sh_y = t->sh_ty; t->sh_mode = SH_PERCH; t->sh_stay = sh_stay_for(t); t->sh_land = SH_LAND_S;
     t->sh_front = t->sh_front_want;                                /* (set down on its hold: its lane at once) */
     t->sh_obed = t->sh_akind == SH_ANCHOR_BLADE ? t->sh_bed : -1;   /* (placed on it: in its stack from the start) */
@@ -3047,7 +3124,7 @@ bool tank_seahorse_hold(tank_t *t, int b, int i) {
     return true;
 }
 bool tank_seahorse_post(tank_t *t, int item, int n) {
-    sh_cand_t c[12]; int m = sh_posts(t, c, 12), k = -1;
+    sh_cand_t c[SH_POSTS_MAX]; int m = sh_posts(t, c, SH_POSTS_MAX), k = -1;
     for (int i = 0; i < m; i++) if (c[i].item == item && n-- == 0) { k = i; break; }
     if (k < 0) return false;
     sh_take(t, &c[k]);
@@ -3059,7 +3136,7 @@ bool tank_seahorse_post(tank_t *t, int item, int n) {
 }
 const char *tank_seahorse_holding(const tank_t *t) {
     if (t->sh_akind == SH_ANCHOR_BLADE) return t->sh_bed >= 0 && tank_veg_kind(t, t->sh_bed) == VEG_KIND_SWORD ? "A LEAF" : "A BLADE";
-    if (t->sh_akind == SH_ANCHOR_POST) return t->sh_aitem == 2 ? "THE CASTLE" : t->sh_aitem == 3 ? "THE CORAL" : t->sh_aitem == 9 ? "THE VOLCANO" : "THE REEF";
+    if (t->sh_akind == SH_ANCHOR_POST) return t->sh_aitem == 2 ? "THE CASTLE" : t->sh_aitem == 3 ? "THE CORAL" : t->sh_aitem == 9 ? "THE VOLCANO" : t->sh_aitem == 12 ? "THE TREE" : "THE REEF";
     return "THE SAND";
 }
 bool tank_seahorse_hit(const tank_t *t, float x, float y) {
@@ -3142,11 +3219,14 @@ static void sh_snack(tank_t *t, float dt) {
     for (int i = 0; i < MAX_FOOD; i++) {
         if (!t->food[i].alive || tank_dist(hx, hy, t->food[i].x, t->food[i].y) > SH_SENSE) continue;
         int side = t->food[i].x > t->sh_x + 2 ? 1 : t->food[i].x < t->sh_x - 2 ? -1 : t->sh_facing;
-        if (side != t->sh_facing) { t->sh_facing = (int8_t)side; t->sh_turn = SH_TURN_S; return; }   /* it turns to it first */
         /* a snatch only for a pellet the jutted snout will reach: one neck
-         * movement per pellet taken, never a jut at a cluster drifting past */
-        float mx = t->sh_x + (16.0f + SH_JUT) * t->sh_facing, my = t->sh_y - 21.0f;
+         * movement per pellet taken, never a jut at a cluster drifting past.
+         * The turn too (0.4.4, Strato: it flipped "only if there are food pellets falling near the seahorse, a pellet on either
+         * side"): it turned to a pellet first and looked at its reach after, so a pellet on each side, both sensed and neither in
+         * reach, turned it back and forth every SH_TURN_S. Now the reach is the snout's on that side, before any turn */
+        float mx = t->sh_x + (16.0f + SH_JUT) * side, my = t->sh_y - 21.0f;
         if (tank_dist(mx, my, t->food[i].x, t->food[i].y) > SH_REACH + 1) continue;
+        if (side != t->sh_facing) { t->sh_facing = (int8_t)side; t->sh_turn = SH_TURN_S; return; }   /* it turns to it first */
         t->sh_snap = 0; t->sh_snap_food = (int8_t)i;
         return;
     }
@@ -3183,9 +3263,9 @@ static void seahorse_tick(tank_t *t, float dt) {
     if (finger) {                                                  /* the one thing that moves it at once */
         if (t->sh_mode != SH_HITCH) { t->sh_mode = SH_HITCH; t->sh_akind = SH_ANCHOR_NONE; t->sh_bed = t->sh_frond = -1; t->sh_hitched = false; t->sh_credited = false; }
         sh_finger_spot(t, &t->sh_tx, &t->sh_ty);
-        bool hides[5]; float ex, ey;                                   /* THE WAY OUT: behind a piece (its back lane, or the bed's stack it
+        bool hides[EXIT_N]; float ex, ey;                                   /* THE WAY OUT: behind a piece (its back lane, or the bed's stack it
                                                                           coiled in), out round it first - it cannot see the finger through it */
-        for (int k = 0; k < 5; k++) hides[k] = t->sh_obed >= 0 || (!t->sh_front && tank_decor_z(t, EXIT_P[k]) == DECOR_Z_FRONT);
+        for (int k = 0; k < EXIT_N; k++) hides[k] = t->sh_obed >= 0 || (!t->sh_front && tank_decor_z(t, EXIT_P[k]) == DECOR_Z_FRONT);
         const bool out = !g_dbg_hold_emerge_off && exit_round(t, t->sh_x, t->sh_y, 20, 30, hides, t->sh_tx, t->sh_ty, &ex, &ey);
         if (out) { t->sh_tx = ex; t->sh_ty = ey; }
         sh_move(t, dt, SH_SWIM_PX_S);
@@ -3262,7 +3342,7 @@ static void seahorse_tick(tank_t *t, float dt) {
         const int obed = t->sh_akind == SH_ANCHOR_BLADE ? t->sh_bed : -1, opost = t->sh_akind == SH_ANCHOR_POST ? t->sh_aitem : -1;
         const bool orow = opost == 2 && fabsf(t->sh_ax - (tank_decor_x(t, 2) + 39)) < 1.0f;
         if (t->sh_front != t->sh_front_want || t->sh_obed != obed || t->sh_opost != opost || t->sh_orow != orow) {
-            static const bool ALL[5] = { true, true, true, true, true };
+            static const bool ALL[EXIT_N] = { true, true, true, true, true, true };
             round = exit_round(t, t->sh_x, t->sh_y, 20, 30, ALL, otx, oty, &ex, &ey);
             if (round) { t->sh_tx = ex; t->sh_ty = ey; }
         }
@@ -3525,6 +3605,9 @@ void tank_pumpkin_place(tank_t *t) {
 void tank_volcano_place(tank_t *t) {
     t->volcano_x = 0; t->volcano_z = DECOR_Z_BACK;          /* the default spot, a backdrop behind the grass (0.3.9) */
 }
+void tank_tree_place(tank_t *t) {
+    t->tree_x = 0; t->tree_z = DECOR_Z_BACK;                /* the default spot, behind the grass: its lights through the blades (0.4.4) */
+}
 float tank_cluster_growth(const tank_t *t) { return t->cluster_growth <= 0 ? CLUSTER_FULL : t->cluster_growth > CLUSTER_FULL ? CLUSTER_FULL : t->cluster_growth; }
 int   tank_cluster_scheme(const tank_t *t) { return t->cluster_scheme < CLUSTER_SCHEME_N ? t->cluster_scheme : 0; }
 void  tank_cluster_set_scheme(tank_t *t, int i) { t->cluster_scheme = (uint8_t)(i < 0 ? 0 : i >= CLUSTER_SCHEME_N ? CLUSTER_SCHEME_N - 1 : i); }
@@ -3533,8 +3616,9 @@ static void cluster_grow(tank_t *t, float seconds) {
     t->cluster_growth = fminf(CLUSTER_FULL, t->cluster_growth + seconds / CLUSTER_GROW_S);
 }
 void     tank_coral_set_rgb(tank_t *t, uint32_t rgb) { t->coral_rgb = rgb & 0xffffff; }
-/* the decor's spot and layer (see tank.h): item 0 is the plant, item 2 the castle, item 3 the coral, item 4 the cluster, item 8 the pumpkin, item 9 the volcano */
-bool  tank_decor_placeable(int item) { return item == 0 || item == 2 || item == 3 || item == 4 || item == 8 || item == 9; }
+/* the decor's spot and layer (see tank.h): item 0 is the plant, item 2 the castle, item 3 the coral, item 4 the cluster, item 8 the pumpkin, item 9 the volcano,
+   item 12 the tree */
+bool  tank_decor_placeable(int item) { return item == 0 || item == 2 || item == 3 || item == 4 || item == 8 || item == 9 || item == 12; }
 /* the castle by its stage (0.4.3; render.c draw_castle's geometry): the starter's mound is 68 px either side, stage 2's the same
    6 px to the left (the tall left tower), the full castle's 92 */
 float tank_piece_half_w(const tank_t *t, int item) {
@@ -3544,7 +3628,7 @@ float tank_piece_half_w(const tank_t *t, int item) {
 float tank_piece_height(const tank_t *t, int item) {
     return item == 2 && tank_castle_stage(t) == 1 ? 77 : tank_decor_height(item);   /* (the turrets' merlons; from stage 2 the rear tower's peak, 142) */
 }
-float tank_decor_half_w(int item) { return item == 0 ? PLANT_HALF_W : item == 2 ? CASTLE_HALF_W : item == 3 ? CORAL_HALF_W : item == 4 ? CLUSTER_HALF_W : item == 8 ? PUMPKIN_HALF_W : item == 9 ? VOLCANO_HALF_W : 0; }
+float tank_decor_half_w(int item) { return item == 0 ? PLANT_HALF_W : item == 2 ? CASTLE_HALF_W : item == 3 ? CORAL_HALF_W : item == 4 ? CLUSTER_HALF_W : item == 8 ? PUMPKIN_HALF_W : item == 9 ? VOLCANO_HALF_W : item == 12 ? TREE_HALF_W : 0; }
 /* every piece BEHIND or IN FRONT - the plant too since 0.3.9.3 (Strato: "we can let the weaving go ... either grass is
    in front or behind"): its AMONG, the fronds woven with the fish, is gone; a saved AMONG loads BEHIND */
 /* ... except the sword plant since 0.4 (Strato 11-02, on the watch: BEHIND THE SEAGRASS never drew behind it - the plant
@@ -3568,19 +3652,20 @@ float tank_decor_x(const tank_t *t, int item) {
     if (item == 4) return t->cluster_x > 0 ? t->cluster_x : CLUSTER_X_DEFAULT;
     if (item == 8) return t->pumpkin_x > 0 ? t->pumpkin_x : PUMPKIN_X_DEFAULT;
     if (item == 9) return t->volcano_x > 0 ? t->volcano_x : VOLCANO_X_DEFAULT;
+    if (item == 12) return t->tree_x > 0 ? t->tree_x : TREE_X_DEFAULT;
     if (item != 0) return 0;
     return t->plant_x > 0 ? t->plant_x : PLANT_X_DEFAULT;
 }
-int tank_decor_z(const tank_t *t, int item) { return item == 0 ? t->plant_z : item == 2 ? t->castle_z : item == 3 ? t->coral_z : item == 4 ? t->cluster_z : item == 8 ? t->pumpkin_z : item == 9 ? t->volcano_z : DECOR_Z_MIDDLE; }
+int tank_decor_z(const tank_t *t, int item) { return item == 0 ? t->plant_z : item == 2 ? t->castle_z : item == 3 ? t->coral_z : item == 4 ? t->cluster_z : item == 8 ? t->pumpkin_z : item == 9 ? t->volcano_z : item == 12 ? t->tree_z : DECOR_Z_MIDDLE; }
 float tank_decor_fy(const tank_t *t, int item) { return (float)DECOR_FY(tank_decor_z(t, item)); }   /* the floor line it stands on: by its depth (0.3.9) */
-float tank_decor_height(int item) { return item == 2 ? 146 : item == 3 ? 92 : item == 4 ? 120 : item == 8 ? 82 : item == 9 ? 200 : 0; }   /* its highest pixel over that line */
+float tank_decor_height(int item) { return item == 2 ? 146 : item == 3 ? 92 : item == 4 ? 120 : item == 8 ? 82 : item == 9 ? 200 : item == 12 ? 86 : 0; }   /* its highest pixel over that line */
 static float decor_top(const tank_t *t, int item) {         /* the piece's highest pixel */
     if (item == 0) { float top; tank_veg_bed(t, 3, NULL, NULL, &top, NULL); return top; }
     return tank_decor_fy(t, item) - tank_piece_height(t, item);
 }
 int tank_decor_hit(const tank_t *t, float x, float y) {
-    static const int order[6] = { 3, 0, 8, 2, 4, 9 };         /* the coral, the plant, the pumpkin, the castle, the cluster, the volcano */
-    for (int k = 0; k < 6; k++) {
+    static const int order[7] = { 3, 0, 8, 12, 2, 4, 9 };    /* the coral, the plant, the pumpkin, the tree, the castle, the cluster, the volcano */
+    for (int k = 0; k < 7; k++) {
         int item = order[k];
         if (!tank_decor_in(t, item)) continue;                    /* a piece on the shelf is not under the finger (0.3.9) */
         if (tank_decor_locked(t, item)) continue;                 /* a LOCKED piece is passed by: the hold reaches whatever is behind it, or the water (0.3.9) */
@@ -3716,8 +3801,8 @@ void tank_crit_settle(tank_t *t, uint32_t bit) {
     }
 }
 /* ---- the order of the pieces (2026-10-17; tank.h) ---- */
-static const int DECOR_SLOT_ITEM[DECOR_SLOTS] = { 2, 3, 4, 8, 0, 9 };              /* the tie order: castle, coral, cluster, pumpkin, plant, volcano */
-static const uint32_t DECOR_SLOT_BIT[DECOR_SLOTS] = { SD_ITEM_CASTLE, SD_ITEM_CORAL, SD_ITEM_CLUSTER, SD_ITEM_PUMPKIN, SD_ITEM_PLANT, SD_ITEM_VOLCANO };
+static const int DECOR_SLOT_ITEM[DECOR_SLOTS] = { 2, 3, 4, 8, 0, 9, 12 };          /* the tie order: castle, coral, cluster, pumpkin, plant, volcano, tree */
+static const uint32_t DECOR_SLOT_BIT[DECOR_SLOTS] = { SD_ITEM_CASTLE, SD_ITEM_CORAL, SD_ITEM_CLUSTER, SD_ITEM_PUMPKIN, SD_ITEM_PLANT, SD_ITEM_VOLCANO, SD_ITEM_TREE };
 int  tank_decor_slot(int item) { for (int s = 0; s < DECOR_SLOTS; s++) if (DECOR_SLOT_ITEM[s] == item) return s; return -1; }
 int  tank_decor_slot_item(int slot) { return slot >= 0 && slot < DECOR_SLOTS ? DECOR_SLOT_ITEM[slot] : -1; }
 bool tank_decor_owned(const tank_t *t, int item) { int s = tank_decor_slot(item); return s >= 0 && (t->sd_unlocks & DECOR_SLOT_BIT[s]); }
@@ -3774,6 +3859,7 @@ void tank_decor_reset(tank_t *t, int item) {
     if (item == 4) { t->cluster_x = 0; t->cluster_z = DECOR_Z_FRONT; t->cluster_scheme = 0; t->cluster_growth = 0; t->cluster_acc = 0; }
     if (item == 8) tank_pumpkin_place(t);
     if (item == 9) tank_volcano_place(t);
+    if (item == 12) tank_tree_place(t);
 }
 void tank_decor_set(tank_t *t, int item, float x, int z) {
     if (!tank_decor_placeable(item)) return;
@@ -3788,6 +3874,7 @@ void tank_decor_set(tank_t *t, int item, float x, int z) {
     if (item == 4) { t->cluster_x = x; t->cluster_z = z2; return; }
     if (item == 8) { t->pumpkin_x = x; t->pumpkin_z = z2; return; }
     if (item == 9) { t->volcano_x = x; t->volcano_z = z2; return; }
+    if (item == 12) { t->tree_x = x; t->tree_z = z2; return; }
     (void)z; t->plant_x = x; t->plant_z = DECOR_Z_BACK;   /* one depth (0.4): an old AMONG or IN FRONT loads BEHIND */
 }
 
@@ -3926,6 +4013,8 @@ void tank_touch_tap(tank_t *t, float x, float y) {
     if (y - tank_glass_top(x) < FEED_ZONE_Y) { tank_feed(t, x, 3); return; }     /* surface tap = feed (the bowl's surface is its top glass) */
     if (t->tap_burst_t > TAP_WINDOW) t->tap_count = 0;
     t->tap_count++; t->tap_burst_t = 0; t->tap_x = x; t->tap_y = y;
+    if (t->tap_count == 1) t->tap_lit = t->press_known ? t->press_lit : !t->night;   /* (0.4.4) the light before this burst's first PRESS */
+    t->press_known = false;
     tank_emit(TEV_TAP, -1);
     if (t->startled) {                              /* chasing: keep them spooked */
         t->startle_x = x; t->startle_y = y; t->startle_cooldown = STARTLE_COOLDOWN;
@@ -3939,6 +4028,7 @@ void tank_touch_tap(tank_t *t, float x, float y) {
 static void touch_tick(tank_t *t, float dt) {
     t->tap_burst_t += dt;
     t->shrimp_tap_t += dt;
+    if (t->still_hush > 0) t->still_hush -= dt;
     /* two taps then a pause: the light (MANUAL, the default; in settings'
        AUTO the idle rule owns it - 2026-09-15: the old always-on override
        rode in the save and froze a tank in permanent day) */
@@ -3946,6 +4036,11 @@ static void touch_tick(tank_t *t, float dt) {
         if (!t->light_auto) {
             t->light_manual_off = !t->light_manual_off;
             if (t->light_manual_off) t->light_tip_seen = true;   /* the first time: the notice says what happened (2026-10-03) */
+        } else if (t->tap_lit) {                    /* (0.4.4, abumaia) AUTO: out at once - the idle rule's own dark, so the cue, the kept
+                                                       light and the dark-holds-notices rule all see it; the next touch lights it as ever.
+                                                       A dark tank's taps only wake it. No LIGHTS OUT notice: its words are MANUAL's */
+            t->idle_s = (float)t->light_idle_s + 1;
+            t->still_hush = STILL_HUSH_S;
         }
         t->tap_count = 0;
     }
@@ -3990,7 +4085,7 @@ static void touch_tick(tank_t *t, float dt) {
              * tank's hold_approaches counter still counts the hold once. */
             if (draw_begins) f->hold_far = d >= HOLD_APPROACH_FROM;
             if (f->hold_far && d < HOLD_APPROACH_AT) {
-                f->ms_bits |= MS_FIRST_HOLD_APPROACH;
+                if (!(f->ms_bits & MS_FIRST_HOLD_APPROACH)) { f->ms_bits |= MS_FIRST_HOLD_APPROACH; t->ms_new = true; }   /* (SB-1: saved at once) */
                 if (!t->hold_approached) { t->hold_approached = true; t->hold_approaches++; tank_emit(TEV_INVESTIGATE, i); }
             }
         }
@@ -4034,7 +4129,9 @@ static void touch_tick(tank_t *t, float dt) {
     t->drag_active = false;
 }
 
-void tank_handled(tank_t *t) { t->idle_s = 0; }
+void tank_handled(tank_t *t) { t->idle_s = 0; t->still_hush = 0; }
+void tank_moved(tank_t *t) { if (t->still_hush <= 0) tank_handled(t); }
+void tank_touch_press(tank_t *t) { t->press_lit = !t->night; t->press_known = true; }
 
 void tank_toggle_light(tank_t *t) {
     /* the first toggle takes over from the idle rule AND flips the light
@@ -4124,7 +4221,7 @@ void tank_tick_sleep(tank_t *t, float seconds) {
         f->speed = 0; f->target_speed = 0; f->bored = 0; f->breather = 0;  /* a night's sleep is a fresh start */
         f->goal_age += seconds; f->ask_age += seconds;  /* wake re-asks the advisor at once */
     }
-    t->idle_s = 0;                                      /* the wake press is handling: lights up */
+    t->idle_s = 0; t->still_hush = 0;                   /* the wake press is handling: lights up */
     for (int i = 0; i < MAX_FOOD; i++)                  /* overnight pellets go stale */
         if (t->food[i].alive && (t->food[i].age += seconds) > 45) t->food[i].alive = false;
     coral_grow(t, seconds);
@@ -5366,28 +5463,50 @@ int tank_evo_weight(const fish_t *f, int part) {
 }
 void tank_evo_fit(fish_t *f) {
     if (f->stage >= STAGE_ELDER) return;
-    f->evo = 0;
+    f->evo = 0; f->evo_wait = 0; f->evo_declined = 0;    /* (a wait is an elder's: below it there is nothing to wait for) */
     f->evo_offer &= (uint16_t)0x3ff;                     /* (places 0 and 1: the family's, at most two parents) */
 }
 bool tank_evo_ready(const fish_t *f) {
     return f->stage >= STAGE_ELDER && !f->evo && evo_offer_at(f->evo_offer, 0) && evo_offer_at(f->evo_offer, 1) && evo_offer_at(f->evo_offer, 2);
 }
 static bool evo_offered(uint16_t o, int part) { return evo_offer_at(o, 0) == part || evo_offer_at(o, 1) == part || evo_offer_at(o, 2) == part; }
+/* (DW-2) a part this place may draw: not in the three already, and - while `out` holds the three just declined - not one of them */
+static bool evo_may(const fish_t *f, uint16_t out, int p) { return !evo_offered(f->evo_offer, p) && !(out && evo_offered(out, p)); }
 void tank_evo_roll(tank_t *t, fish_t *f) {
     for (int k = 0; k < 3; k++) {
         if (evo_offer_at(f->evo_offer, k)) continue;
-        int total = 0;
-        for (int p = 1; p < EVO_N; p++) if (!evo_offered(f->evo_offer, p)) total += tank_evo_weight(f, p);
+        uint16_t out = f->evo_declined; int total = 0;
+        for (int pass = 0; pass < 2 && total <= 0; pass++, out = 0) {    /* (too few others left: the declined may come again) */
+            total = 0;
+            for (int p = 1; p < EVO_N; p++) if (evo_may(f, out, p)) total += tank_evo_weight(f, p);
+            if (total > 0) break;
+        }
         if (total <= 0) return;
         float r = tank_randf(t, 0, (float)total - 0.001f); int pick = 0;
         for (int p = 1; p < EVO_N && !pick; p++) {
-            if (evo_offered(f->evo_offer, p)) continue;
+            if (!evo_may(f, out, p)) continue;
             r -= tank_evo_weight(f, p);
             if (r < 0) pick = p;
         }
-        if (!pick) for (int p = EVO_N - 1; p >= 1 && !pick; p--) if (!evo_offered(f->evo_offer, p)) pick = p;
+        if (!pick) for (int p = EVO_N - 1; p >= 1 && !pick; p--) if (evo_may(f, out, p)) pick = p;
         f->evo_offer |= (uint16_t)(pick << (5 * k));
     }
+    if (tank_evo_ready(f)) f->evo_declined = 0;                          /* (the next three are out: the declined are forgotten) */
+}
+/* (DW-2) the three as one number: parts a < b < c, 1..19 -> 1 + (a-1) + C(b-1,2) + C(c-1,3) (1..969); anything else 0 */
+int tank_evo_trio_code(uint16_t three) {
+    int v[3] = { evo_offer_at(three, 0), evo_offer_at(three, 1), evo_offer_at(three, 2) };
+    for (int i = 0; i < 2; i++) for (int j = 0; j < 2 - i; j++) if (v[j] > v[j + 1]) { int x = v[j]; v[j] = v[j + 1]; v[j + 1] = x; }
+    if (v[0] < 1 || v[0] == v[1] || v[1] == v[2] || v[2] >= EVO_N) return 0;
+    const int a = v[0] - 1, b = v[1] - 1, c = v[2] - 1;
+    return 1 + a + b * (b - 1) / 2 + c * (c - 1) * (c - 2) / 6;
+}
+uint16_t tank_evo_trio_three(int code) {
+    for (int c = 3; c < EVO_N && code > 0; c++) for (int b = 2; b < c; b++) for (int a = 1; a < b; a++) {
+        const uint16_t w = (uint16_t)(a | b << 5 | c << 10);
+        if (tank_evo_trio_code(w) == code) return w;
+    }
+    return 0;
 }
 void tank_evo_family(tank_t *t, fish_t *fry, const fish_t *pa, const fish_t *pb) {
     const fish_t *par[2] = { pa, pb != pa ? pb : NULL };
@@ -5401,10 +5520,22 @@ void tank_evo_family(tank_t *t, fish_t *fry, const fish_t *pa, const fish_t *pb)
     }
 }
 uint16_t tank_evo_pack(const fish_t *f) {
-    return f->evo ? (uint16_t)((f->evo & 31) | 31u << 5 | 31u << 10) : f->evo_offer;
+    if (f->evo) return (uint16_t)((f->evo & 31) | 31u << 5 | 31u << 10);
+    if (f->evo_wait > 0) {                                                /* DECLINED (0.4.4): the wait, rounded up - a restart never shortens it */
+        double st = ceil(f->evo_wait / EVO_WAIT_STEP_S);
+        int n = st < 1 ? 1 : st > EVO_WAIT_STEPS_MAX ? EVO_WAIT_STEPS_MAX : (int)st;
+        return (uint16_t)(EVO_WAIT_MARK | n << 5);
+    }
+    return f->evo_offer;
 }
 void tank_evo_unpack(fish_t *f, uint16_t w) {
-    f->evo = 0; f->evo_offer = 0;
+    f->evo = 0; f->evo_offer = 0; f->evo_wait = 0; f->evo_declined = 0;   /* (the declined three: the save's, not the word's) */
+    if ((w & 31) == EVO_WAIT_MARK && !(w & EVO_SHOWN)) {                  /* DECLINED (0.4.4): waiting, nothing on offer */
+        int n = w >> 5 & 0x3ff;
+        if (n > EVO_WAIT_STEPS_MAX) n = EVO_WAIT_STEPS_MAX;
+        f->evo_wait = (double)n * EVO_WAIT_STEP_S;
+        return;
+    }
     if ((w >> 5 & 31) == 31 && (w >> 10 & 31) == 31) {
         if ((w & 31) && (w & 31) != 31) f->evo = (uint8_t)(w & 31);     /* (a part a later release added: kept, drawn as none here) */
         return;

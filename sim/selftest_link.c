@@ -1280,6 +1280,54 @@ int selftest_doors(void) {
             printf("selftest-doors: 7c2. a paragon is not given to a 0.4.2 tank (THEIR TANK NEEDS AN UPDATE); plain it is asked; a 0.4.3 tank is asked for it\n");
         }
         link_test_as_042(LB, false); d_step(60); }
+        /* TP2-W (0.4.4 audit r2, TP): a fish WAITING after NONE (DW-3) and B a 0.4.2 tank: what the keeper card draws and what
+           the taps do. The GIVE is dim, its tap opens THEIR TANK NEEDS AN UPDATE, OK closes it after its hold; nothing asked */
+        { link_test_as_042(LB, true); d_step(120);
+          static uint16_t wfb[TANK_W * TANK_H];
+          int wi = -1;
+          for (int i = 0; i < DA.n_fish && wi < 0; i++) if (!DA.fish[i].away && DA.fish[i].door == DOOR_NONE && progression_fish_givable(&DA, i)) wi = i;
+          DCHECK(wi >= 0, "TP2-W: no fish of A's to give");
+          if (wi >= 0) {
+            fish_t *f = &DA.fish[wi]; const uint32_t wu = f->uid; const uint8_t ks = f->stage;
+            f->stage = STAGE_ELDER; f->evo = 0; f->evo_offer = 0; tank_evo_roll(&DA, f);
+            DCHECK(tank_evo_ready(f) && progression_evo_decline(&DA, wi) && f->evo_wait > 0, "TP2-W: no decline (wait %.0f)", f->evo_wait);
+            const double w0 = f->evo_wait;
+            printf("TP2-W: waiting %.0f s, needs_new %d, givable %d\n", f->evo_wait, progression_fish_needs_new(&DA, wi), progression_fish_givable(&DA, wi));
+            render_milestones_show_fish(&DA, wi); render_milestones(&DA, wfb, TANK_W); d_shot(wfb, "w1_card_waiting_042");
+            int gx = 0, gy = 0; const bool shown = render_milestones_give(&DA, &gx, &gy);
+            printf("TP2-W: card GIVE shown %d at %d,%d\n", shown, gx, gy);
+            DCHECK(shown, "TP2-W: no GIVE on the card (a dim one is drawn)");
+            if (shown) {
+              d_step(40);
+              int r = render_milestones_tap(&DA, (float)gx, (float)gy);
+              render_milestones(&DA, wfb, TANK_W); d_shot(wfb, "w2_modal_why");
+              printf("TP2-W: tap on GIVE -> %d, modal step %d \"%s\"\n", r, render_give_modal_step(&DA), render_give_modal_line(&DA));
+              DCHECK(render_give_modal_step(&DA) == RENDER_GM_WHY && !strcmp(render_give_modal_line(&DA), "THEIR TANK NEEDS AN UPDATE"),
+                     "TP2-W: a waiting fish's GIVE to a 0.4.2 tank: step %d \"%s\"", render_give_modal_step(&DA), render_give_modal_line(&DA));
+              int ox = 0, oy = 0; const bool okb = render_give_modal_button(&DA, RENDER_GM_TAP_OK, &ox, &oy);
+              DCHECK(okb, "TP2-W: no OK on the WHY card");
+              int r1 = render_milestones_tap(&DA, (float)ox, (float)oy);
+              printf("TP2-W: OK tapped at once -> %d, step %d\n", r1, render_give_modal_step(&DA));
+              d_step((int)(GIFT_HOLD_S * 30) + 2);
+              int r2 = render_milestones_tap(&DA, (float)ox, (float)oy);
+              printf("TP2-W: OK after the hold -> %d, step %d\n", r2, render_give_modal_step(&DA));
+              DCHECK(render_give_modal_step(&DA) == RENDER_GM_OFF, "TP2-W: OK did not close the WHY card");
+              render_milestones(&DA, wfb, TANK_W); d_shot(wfb, "w3_after_ok");
+            }
+            GA.said_uid = 0; GA.want_uid = wu; d_step(30);           /* the director's way: refused at the gift step too */
+            int k = D_HOME(&DA, wu);
+            DCHECK(k >= 0 && GA.asking_uid != wu && !GB.ask.on && GA.said_uid == wu && GA.said_reason == GIFT_SAID_OLD,
+                   "TP2-W: the gift step offered a waiting fish to a 0.4.2 tank (asking %08x said %08x/%d)", GA.asking_uid, GA.said_uid, GA.said_reason);
+            if (k >= 0) {
+              render_milestones_show_fish(&DA, k); render_milestones(&DA, wfb, TANK_W); d_shot(wfb, "w4_card_said");
+              printf("TP2-W: wait after: %.0f (was %.0f); card line drawn with the gift step's no\n", DA.fish[k].evo_wait, w0);
+              DA.fish[k].evo_wait = 0; DA.fish[k].evo_declined = 0; DA.fish[k].evo_offer = 0; DA.fish[k].stage = ks;
+            }
+            GA.said_uid = 0;
+            printf("selftest-doors: TP2-W. a waiting fish: GIVE dim, THEIR TANK NEEDS AN UPDATE, OK closes, never asked\n");
+          }
+          link_test_as_042(LB, false); d_step(60); }
+
       /* 7d. the giver dies the moment its gift is taken (the fish still swimming out): nothing about it was saved
          yet - its GIVEN note is written only as it leaves (2026-11-02) - so the boot keeps the fish, and B's next TAKE
          is answered CANCEL: B's ARRIVING note goes, the fish lives once, in A. (It used to be removed by the boot and

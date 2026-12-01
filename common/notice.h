@@ -94,7 +94,7 @@
 #include "tank.h"
 
 enum { NOTICE_MILESTONE, NOTICE_TANK_MILESTONE, NOTICE_STAGE, NOTICE_LOW_BATTERY, NOTICE_UPDATED, NOTICE_LIGHTS_OUT, NOTICE_MODEL_DAMAGED, NOTICE_WRONG_BOARD,
-       NOTICE_EVOLVE, NOTICE_PARAGON };   /* (0.4.3) <NAME> IS READY TO EVOLVE (its three parts are rolled) / IS NOW A PARAGON (it kept one). Not owed across
+       NOTICE_EVOLVE, NOTICE_PARAGON, NOTICE_OLD_PARTNER };   /* (0.4.3) <NAME> IS READY TO EVOLVE (its three parts are rolled) / IS NOW A PARAGON (it kept one). Not owed across
                                              a save: a card missed is not said again, the fish card's EVOLVE button stays */
 typedef struct { int kind; int fish; uint32_t bit; float age;   /* age: the time it has been shown, in all (queued: < 0 = it stepped aside) */
                  float since; } notice_t;                        /* (0.4.2) up: the time since it came up or came back - the touch rule's clock.
@@ -119,7 +119,9 @@ bool notice_after_page(void);             /* (0.4.3 audit r2, R2-4) the notice u
 void notice_low_battery(void);             /* platform: the gauge fell to the threshold */
 void notice_updated(void);                 /* platform: the first boot of a new release (after notice_sync) */
 void notice_model_damaged(void);           /* platform: the AI model is damaged (after notice_sync): once per start */
-void notice_wrong_board(void);             /* platform: this version is another board's (after notice_sync): a cold start's */
+void notice_wrong_board(void);
+bool notice_old_partner(const tank_t *t, uint32_t peer, uint32_t release);   /* (0.4.4) the tank t just linked to runs 0.4.2 or older
+                                             (link_peer_release under 0.4.3, or 0: none sent): OLDER VERSION, once per partner a start. true = queued */             /* platform: this version is another board's (after notice_sync): a cold start's */
 int  notice_take_cue(void);                /* SND_* for a notice that just came up, else -1 */
 bool notice_card_room(const tank_t *t);     /* nothing else has the glass: a card may come up by itself (the travel bowl's IS WAITING) */
 int  notice_pending(void);                 /* queued, not counting the one up */

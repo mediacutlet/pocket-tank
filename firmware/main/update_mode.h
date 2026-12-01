@@ -37,4 +37,5 @@ void update_mode_hold_way(int q);          /* director `ota flip`: this way up, 
  * the glass. Returns if the radio was never used; restarts otherwise. */
 void provision_mode_request(void);         /* a running tank was asked for the networks: save FIRST; this restarts into the mode, which answers that scan */
 bool provision_mode_wanted(void);
+void provision_mode_keep_usb(void);        /* (the watch's image) before its panel restart: a USB reset (a fresh install) still counts after it (0.4.4, watch-dark audit F2) */
 void provision_mode_run(uint16_t *fb);

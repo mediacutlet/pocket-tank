@@ -48,22 +48,23 @@ void blackbox_tick(int64_t now_us, const bb_state_t *s);   /* ~every 10 s, and e
 void blackbox_event(int ev, const bb_state_t *s);          /* a heartbeat now, with this event */
 void blackbox_print(bool all);            /* director `blackbox [all]` */
 void blackbox_test(const char *what);     /* director `blackbox test rwdt|panic` (dev tests: the chip restarts) */
-#else   /* the big screens (TANK_P4): no black box and no RTC watchdog in 0.4.3 - they have never run there. The source
-           is left out (CMakeLists.txt) and every call is an empty inline, so the callers stay as they are */
-static inline void blackbox_boot_begin(void) {}
+#else   /* the big screens (TANK_P4): no black box in flash and no RTC watchdog in 0.4.3 - they have never run there. The
+           source is left out (CMakeLists.txt); since 0.4.4 a breadcrumb in RTC memory only (blackbox_p4.c: the run
+           before, printed at the start), the rest empty inlines, so the callers stay as they are */
+void blackbox_boot_begin(void);           /* (0.4.4 blackbox_p4.c: the breadcrumb of the run before, printed) */
 static inline void blackbox_boot_pmic(const uint8_t regs[BB_PMIC_N], uint16_t ok) { (void)regs; (void)ok; }
 static inline void blackbox_boot_board(int tries) { (void)tries; }
 static inline bool blackbox_panel_restart_take(void) { return false; }
 static inline bool blackbox_late_restart_take(void) { return false; }
 static inline void blackbox_boot_commit(bool restarting) { (void)restarting; }
-static inline void blackbox_crumb_phase(int ph) { (void)ph; }
-static inline void blackbox_frame(void) {}
-static inline void blackbox_feed(int64_t now_us) { (void)now_us; }
+void blackbox_crumb_phase(int ph);
+void blackbox_frame(void);
+void blackbox_feed(int64_t now_us);
 static inline void blackbox_rwdt_arm(void) {}
 static inline void blackbox_rwdt_disarm(void) {}
-static inline void blackbox_tick(int64_t now_us, const bb_state_t *s) { (void)now_us; (void)s; }
+void blackbox_tick(int64_t now_us, const bb_state_t *s);
 static inline void blackbox_event(int ev, const bb_state_t *s) { (void)ev; (void)s; }
-static inline void blackbox_print(bool all) { (void)all; }
+void blackbox_print(bool all);
 static inline void blackbox_test(const char *what) { (void)what; }
 #endif
 #endif

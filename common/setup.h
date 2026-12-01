@@ -103,7 +103,8 @@ bool setup_holds_notices(const tank_t *t);
 enum { SETUP_EVO_SHELLS, SETUP_EVO_SPIN, SETUP_EVO_CHOOSE, SETUP_EVO_KEEP, SETUP_EVO_PHASES };
 int  setup_evo_phase(const tank_t *t);
 /* op: "spin" the reveal from its start again; "loop" arg 1/0: it starts again a second after the last tile lands (a window
-   of nothing but the reveal); "pick" arg: the tile tried on; "keep": KEEP THIS asked; "back": the ask taken back */
+   of nothing but the reveal); "pick" arg: the tile tried on; "keep": KEEP THIS asked; "none": NONE asked (0.4.4); "back": the ask
+   taken back. (SETUP_EVO_KEEP is either question: KEEP THE ...? or NONE OF THESE?) */
 bool setup_debug_evo(tank_t *t, const char *op, int arg);
 float setup_evo_bar(const tank_t *t);     /* KEEP?'s HOLD bar as drawn, 0..1 (-1: no reveal up) - read by the selftests */
 /* THE REVEAL KEPT (render.h render_evo_held): the reveal's pages are a page of their own - no tank drawn under them */
@@ -243,6 +244,7 @@ void setup_debug_lab_wiggle(bool on);     /* ... and a handle dragged to and fro
 #define SETUP_HIT_UP    3                /* the active slot's letter: next (A -> B) */
 #define SETUP_HIT_DOWN  4                /* ... previous */
 #define SETUP_HIT_SLOT0 10               /* + 0..FISH_NAME_MAX-1: pick that slot */
+#define SETUP_HIT_NONE  30               /* THE PARAGON'S REVEAL (0.4.4): NONE on CHOOSE ONE - none of the three (asked again, a HOLD) */
 #define SETUP_HIT_BODY0 40               /* + swatch 0..LOOK_N-1 */
 #define SETUP_HIT_ROLL  6                /* the editor's ROLL: the page's genes at random */
 #define SETUP_HIT_SWAP  7                /* COLORS: trade the body and markings colors */

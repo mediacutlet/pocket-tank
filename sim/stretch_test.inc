@@ -137,7 +137,7 @@ static int selftest_stretch(void) {
         if (found != 1) ST_FAIL("S7: the fish did not come out of the bowl");
     }
     /* S8 (the save's neighbours, docs/release-0.4.3.md "Save bytes: who appends where"): a 2216-byte save - the paragon's,
-       before this tail - loads with every fish's values not set; a save LONGER than ours - a later build's tail past 2304 (the octopus's 2288..2303 since 0.4.3) -
+       before this tail - loads with every fish's values not set; a save LONGER than ours - a later build's tail past 2320 (the octopus's 2288..2303 since 0.4.3, the tree's 2308..2319 since 0.4.4) -
        is written back with those bytes as they were, and our own tail under them is still read */
 #ifndef TANK_P4   /* (the big screens' save is laid out past 2560 behind its fish tail: --selftest-ten checks it, ten fish's values there and back) */
     {   tank_init(&tank, 4343); forms_cast(4); tank_ensure_ids(&tank);
@@ -147,7 +147,7 @@ static int selftest_stretch(void) {
         const fish_t was = *f;
         if (!progression_save(&tank)) ST_FAIL("S8: the save refused");
         static uint8_t b[4096], b2[4096]; FILE *fp = fopen(sav, "rb"); size_t n = fp ? fread(b, 1, sizeof b, fp) : 0; if (fp) fclose(fp);
-        if (n != 2304) ST_FAIL("S8: the save is %zu B (want 2304)", n);
+        if (n != 2320) ST_FAIL("S8: the save is %zu B (want 2320)", n);
         fp = fopen(sav, "wb"); fwrite(b, 1, 2216, fp); fclose(fp);
         tank_init(&tank, 9); progression_wake(&tank, 0);
         int found = 0;
@@ -155,8 +155,8 @@ static int selftest_stretch(void) {
             if (tank_body_set(q) || tank_finl_set(q) || q->body_c[0] || q->finl_c[0]) ST_FAIL("S8: a 2216-byte save gave fish %d values", i);
             if (q->uid == uid && (q->shape != was.shape || q->fins != was.fins)) ST_FAIL("S8: a 2216-byte save lost the fish's named body or fins (%d / %d)", q->shape, q->fins); }
         if (found != 1) ST_FAIL("S8: the fish did not load from a 2216-byte save");
-        for (int i = 0; i < 24; i++) b[2304 + i] = (uint8_t)(0xC0 + i);
-        fp = fopen(sav, "wb"); fwrite(b, 1, 2328, fp); fclose(fp);
+        for (int i = 0; i < 24; i++) b[2320 + i] = (uint8_t)(0xC0 + i);
+        fp = fopen(sav, "wb"); fwrite(b, 1, 2344, fp); fclose(fp);
         tank_init(&tank, 9); progression_wake(&tank, 0);
         found = 0;
         for (int i = 0; i < tank.n_fish; i++) if (tank.fish[i].uid == uid) { found++;
@@ -164,7 +164,7 @@ static int selftest_stretch(void) {
         if (found != 1) ST_FAIL("S8: the fish did not load from a longer save");
         if (!progression_save(&tank)) ST_FAIL("S8: the longer save refused");
         fp = fopen(sav, "rb"); size_t n2 = fp ? fread(b2, 1, sizeof b2, fp) : 0; if (fp) fclose(fp);
-        if (n2 != 2328 || memcmp(b + 2304, b2 + 2304, 24)) ST_FAIL("S8: a later build's tail was not written back as it was (%zu B)", n2);
+        if (n2 != 2344 || memcmp(b + 2320, b2 + 2320, 24)) ST_FAIL("S8: a later build's tail was not written back as it was (%zu B)", n2);
         if (memcmp(b + 2216, b2 + 2216, 64)) ST_FAIL("S8: our own tail changed under a later build's");
         remove(sav);
     }

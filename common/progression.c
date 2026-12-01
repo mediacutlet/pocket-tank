@@ -54,7 +54,11 @@ const char *const TMS_NAMES[TMS_COUNT] = {
 _Static_assert(ALGAE_CELLS <= ALGAE_SAVE, "the film grid outgrew the 644 cells the save keeps");
 
 typedef struct {
-    uint8_t preset, stage; uint16_t pad;
+    uint8_t preset, stage;
+    /* evo_spare (0.4.4 audit r1, DW-1 / DW-2; the row's pad until then - every build wrote it 0, none read it): a declined
+       fish's extras beside its paragon word - bits 0..5 the wait's carry (EVO_WAIT_CARRY_S units the step's rounding added),
+       bits 6..15 the three it declined (tank_evo_trio_code). Read only with that fish's word (by its uid's row) */
+    uint16_t evo_spare;
     float size, trust, bold, sociable, bold0, sociable0, hunger, energy, stress, curiosity;
     float age_s, rest_dx, rest_dy;
     int32_t eaten, eaten_player;
@@ -69,9 +73,10 @@ typedef struct {
 #define SAVE_HEAD_FISH 6
 #define SAVE_TAIL_FISH (N_FISH_MAX - SAVE_HEAD_FISH)
 _Static_assert(SAVE_TAIL_FISH >= 0, "the save's head holds six fish");
-#define SAVE_MAIN_END   2304            /* where the fields every board has end today: a new field moves this up by its size
-                                           (0.4.3: the paragon, the stretch values, the castle's stage, the octopus, 2200..2303) */
-#define SAVE_P4_TAIL_AT 2560            /* the big screens' fish tail, for good: 360 B of room for the fields to come before it */
+#define SAVE_MAIN_END   2320            /* where the fields every board has end today: a new field moves this up by its size
+                                           (0.4.3: the paragon, the stretch values, the castle's stage, the octopus, 2200..2303;
+                                           0.4.4: the octopus's mound reserved 2304..2307, the festive tree 2308..2319) */
+#define SAVE_P4_TAIL_AT 2560            /* the big screens' fish tail, for good: 240 B of room for the fields to come before it */
 #define SAVE_P4_MAGIC   0x30315450u     /* "PT10" */
 typedef struct {
     uint32_t magic;
@@ -337,6 +342,15 @@ typedef struct {
    /* oc_owned: 1 while one is owned - an older build masks bit 22 off sd_unlocks and saves it so, but keeps these
                                     bytes as they were: back on this build the octopus is still the keeper's (bought stays bought) */
     char     oc_name[FISH_NAME_MAX + 1];                  /* THE OCTOPUS'S NAME (0.4.3, Strato 11-22: "the octopus needs to be nameable"): as the four above, 7 letters */
+    /* RESERVED (0.4.4): the octopus's mound - 2304..2307, kept for it by the 0.4.4 plan. Written zero here, never read */
+    uint8_t  rsv_oc_mound[4];
+    /* THE FESTIVE TREE (0.4.4, docs/festive-tree.md): its spot (0 = the default), its depth + 1 (0 = never placed: BEHIND), its
+       rank among the pieces (the seventh slot: decor_rank and volcano_rank hold six), and its own record of what the keeper has
+       (TREE_OWNED / _SHELVED / _LOCKED): an older build masks bit 23 off sd_unlocks, sd_shelved and sd_locked and saves them so,
+       but keeps these bytes as they were (the newer tail) - back on this build the tree is still theirs, where they left it
+       (bought stays bought, the octopus's oc_owned rule). Zeros in every older save: no tree */
+    float    tree_x;
+    uint8_t  tree_z1, tree_rank, tree_has, pad_tree[5];             /* (pad_tree: to the struct's 8-byte alignment - written zero, free) */
 #ifdef TANK_P4
     /* ---- THE BIG SCREENS' FISH TAIL (0.4.3; P4 builds only - a pocket tank's save ends above) ----
      * p4_room: the room the pocket tanks' NEXT fields will take (they append at SAVE_MAIN_END, on every board: this
@@ -406,7 +420,7 @@ _Static_assert(SAVE_MAGIC == 0x50544b32u, "SAVE LAYOUT LOCK: a new magic = every
 _Static_assert(sizeof SAVE_NVS_NS == 5 && sizeof SAVE_NVS_KEY == 5, "SAVE LAYOUT LOCK: the NVS namespace / key are \"tank\" / \"save\"");
 #define SAVE_AT(f, off) _Static_assert(offsetof(save_t, f) == (off), "SAVE LAYOUT LOCK: save_t." #f " moved")
 #define FISH_AT(f, off) _Static_assert(offsetof(fish_save_t, f) == (off), "SAVE LAYOUT LOCK: fish_save_t." #f " moved")
-FISH_AT(preset, 0); FISH_AT(stage, 1); FISH_AT(pad, 2); FISH_AT(size, 4); FISH_AT(trust, 8);
+FISH_AT(preset, 0); FISH_AT(stage, 1); FISH_AT(evo_spare, 2); FISH_AT(size, 4); FISH_AT(trust, 8);
 FISH_AT(bold, 12); FISH_AT(sociable, 16); FISH_AT(bold0, 20); FISH_AT(sociable0, 24);
 FISH_AT(hunger, 28); FISH_AT(energy, 32); FISH_AT(stress, 36); FISH_AT(curiosity, 40);
 FISH_AT(age_s, 44); FISH_AT(rest_dx, 48); FISH_AT(rest_dy, 52);
@@ -506,8 +520,15 @@ _Static_assert(SAVE_HEAD_FISH == 6 && PASSPORT_STRETCH == 10, "SAVE LAYOUT LOCK:
 SAVE_AT(castle_stage, 2280); SAVE_AT(pad_stage, 2281); SAVE_AT(oc_find_wait, 2284);                    /* THE CASTLE'S STAGE; THE OCTOPUS'S NEXT FIND, 0.4.3 */
 SAVE_AT(oc_growth, 2288); SAVE_AT(oc_found, 2290); SAVE_AT(oc_found_paid, 2292); SAVE_AT(oc_fav, 2294); SAVE_AT(oc_owned, 2295);   /* THE OCTOPUS, 0.4.3 */
 SAVE_AT(oc_name, 2296);                                                                                /* THE OCTOPUS'S NAME, 0.4.3 */
-_Static_assert(sizeof(save_t) >= 2304, "SAVE LAYOUT LOCK: save_t only ever grows");   /* 2304 of fields */
-/* (the next field: SAVE_AT(its_name, 2304 or its type's alignment past it); pad_stage's three bytes are written 0 and free) */
+SAVE_AT(rsv_oc_mound, 2304);                                                                           /* RESERVED: the octopus's mound, 0.4.4 */
+SAVE_AT(tree_x, 2308); SAVE_AT(tree_z1, 2312); SAVE_AT(tree_rank, 2313); SAVE_AT(tree_has, 2314); SAVE_AT(pad_tree, 2315);   /* THE FESTIVE TREE, 0.4.4 */
+_Static_assert(sizeof(save_t) >= 2320, "SAVE LAYOUT LOCK: save_t only ever grows");   /* 2320 of fields */
+/* (the next field: SAVE_AT(its_name, 2320), and SAVE_MAIN_END moves up by its size; pad_stage's three bytes and pad_tree's five (2315..2319) are written 0 and free) */
+enum { TREE_OWNED = 1, TREE_SHELVED = 2, TREE_LOCKED = 4 };   /* save_t.tree_has */
+static inline bool tree_had(uint8_t h) {   /* a tree, EXACTLY as a save writes one (0.4.4 audit TR-1: owned with its shelf's and its lock's bits,
+                                              1 / 3 / 5 / 7) - any other byte is damage and no tree, as the octopus's byte must be exactly 1 */
+    return (h & TREE_OWNED) && !(h & ~(TREE_OWNED | TREE_SHELVED | TREE_LOCKED));
+}
 /* A ROLLBACK keeps the newer build's tail (2026-10-05): a save longer than
  * this build's fields loads its head, and every save writes the bytes past
  * SAVE_FIELDS_END back as they were - so the update back up finds its tail
@@ -553,9 +574,10 @@ _Static_assert(SAVE_MAIN_END <= SAVE_P4_TAIL_AT, "the pocket tanks' fields reach
  * is 3 x ~128 = ~390 entries, plus ~10 for the settings, "bat"/"hist" and
  * the batlog's "bed": under 2/3 of the 630, so GC always has room. Past it,
  * saves can start failing for space, and any nvs_flash_init error makes
- * main.c ERASE the partition. 2304 B today (0.4.3: the paragon 2200, the creator's stretch 2216, the
+ * main.c ERASE the partition. 2320 B today (0.4.3: the paragon 2200, the creator's stretch 2216, the
  * castle's stage 2280, the octopus 2288 and its name 2296..2303, past 0.4.2's tails; the list is in
- * docs/release-0.4.3.md, "Save bytes: who appends where"; ~72 entries a copy): 1696 B of headroom. A
+ * docs/release-0.4.3.md, "Save bytes: who appends where"; 0.4.4: the octopus's mound 2304..2307 (reserved), the festive
+ * tree 2308..2319; ~73 entries a copy): 1680 B of headroom. A
  * rolled-back tank writes the newer build's length instead (SAVE_FIELDS_END).
  * MY TANKS holds the save in a slot of SHELF_SAVE_MAX (3840, shelf.h), under the 4000 the NVS math allows: that is the
  * budget. A longer save cannot go on the shelf (a rolled-back tank's newer save: shelf_swap refuses it). */
@@ -738,6 +760,23 @@ void  progression_newborn_done(tank_t *t) {
 }
 
 static void set_ms(fish_t *f, uint32_t bit) { if (!(f->ms_bits & bit)) { f->ms_bits |= bit; mark_dirty(); } }
+/* DECLINED (0.4.4 audit r1): the fish row's evo_spare. DW-1: the paragon word saves the wait in steps rounded up, so each
+   load used to restart it on a step - every awake stretch under a step between two power-offs was lost, and short glances
+   never ran a wait down. The carry is what the rounding added, in units, rounded down: read back, the wait is the one saved
+   or at most one unit (< 5 s) longer - never shorter, a restart never shortens it. DW-2: the three declined, until the roll */
+static uint16_t evo_spare(const fish_t *f, uint16_t w) {      /* w: its word, tank_evo_pack's (the wait's step, rounded up) */
+    unsigned c = 0;
+    if ((w & 31) == EVO_WAIT_MARK && !(w & EVO_SHOWN)) {
+        const double over = (double)(w >> 5 & 0x3ff) * EVO_WAIT_STEP_S - f->evo_wait;
+        if (over > 0) { c = (unsigned)(over / EVO_WAIT_CARRY_S); if (c > 63) c = 63; }   /* (rounded down: a cast, not floor) */
+    }
+    return (uint16_t)(c | (unsigned)tank_evo_trio_code(f->evo_declined) << 6);
+}
+static void evo_spare_to(fish_t *f, uint16_t sp) {
+    if (f->evo) return;
+    if (f->evo_wait > 0) f->evo_wait -= (sp & 63) * EVO_WAIT_CARRY_S;   /* (a step is 64 units: it stays above 0) */
+    if (!tank_evo_ready(f)) f->evo_declined = tank_evo_trio_three(sp >> 6);
+}
 /* ---- sand dollars ---- */
 const sd_item_t SD_ITEMS[SD_ITEM_COUNT] = {
     { SD_ITEM_PLANT, "SWORD PLANT", "BROAD, VERTICAL LEAVES", "MORE COVER FOR YOUR CRITTERS", SD_PRICE_PLANT },   /* Strato's words (2026-09-16); the second line is 28 chars, the shop modal is 352 wide for it */
@@ -752,6 +791,7 @@ const sd_item_t SD_ITEMS[SD_ITEM_COUNT] = {
     { SD_ITEM_VOLCANO, "VOLCANO",    "A CONE OF ROCK AND LAVA,",    "GLOWING BUBBLES RISE FROM IT", SD_PRICE_VOLCANO },  /* 0.3.9: DonB's bubble volcano (28 chars, as the plant's) */
     { SD_ITEM_CRAB,    "STRAWBERRY CRAB", "DIGS UP SAND DOLLARS,",      "NAPS IN THE CASTLE OR CAVE", SD_PRICE_CRAB },  /* 0.3.9: the strawberry crab (Vulcanite's crab, Strato's strawberry sheets) */
     { SD_ITEM_OCTOPUS, "OCTOPUS",         "STARTS SMALL AND GROWS UP,", "FINDS SAND DOLLARS, HIDES",  SD_PRICE_OCTOPUS },  /* 0.4.3 (docs/octopus.md): its bit is 22, its row 11 */
+    { SD_ITEM_TREE,    "FESTIVE TREE",  "ITS LIGHTS TWINKLE AND GLOW", "FOR DECEMBER, YOURS TO KEEP", SD_PRICE_TREE },  /* 0.4.4 (docs/festive-tree.md): its bit is 23, its row 12; words and icon approved by Strato 11-25 */
 };
 /* the pumpkin's season (0.3.6; Strato 2026-10-17: "it can remain on their
  * board until they upgrade ... whatever release comes after oct 31 will
@@ -760,6 +800,10 @@ const sd_item_t SD_ITEMS[SD_ITEM_COUNT] = {
  * MOVE or SELL it) whatever the build */
 bool progression_pumpkin_offered(const tank_t *t) {
     return (t->sd_unlocks & SD_ITEM_PUMPKIN) || SD_PUMPKIN_IN_SHOP;
+}
+/* the tree's season (0.4.4): the pumpkin's rule - SD_TREE_IN_SHOP, never a date; an owner keeps it and its row */
+bool progression_tree_offered(const tank_t *t) {
+    return (t->sd_unlocks & SD_ITEM_TREE) || SD_TREE_IN_SHOP;
 }
 /* A FIND'S LEDGER as loaded (audit PE-5): the save's paid count is never above its found count, and never more than one behind it.
    An honest save is at most one behind (a coin taken, the save before the next tick's pay); a damaged one (found 65535, paid 0)
@@ -1044,6 +1088,7 @@ bool progression_buy(tank_t *t, int item) {
     }
     if (t->sd_balance < it->price) return false;
     if (it->bit == SD_ITEM_PUMPKIN && !progression_pumpkin_offered(t)) return false;   /* out of season */
+    if (it->bit == SD_ITEM_TREE && !progression_tree_offered(t)) return false;         /* (the tree's season, 0.4.4) */
     if ((it->bit & SD_CRIT_BITS) && !tank_crit_room(t)) return false;   /* CRIT_CAP critters in the water: shelve one first (0.4.2) */
     t->sd_balance -= it->price; t->sd_unlocks |= it->bit;
     if (it->bit == SD_ITEM_PLANT) tank_plant_place(t);
@@ -1056,6 +1101,7 @@ bool progression_buy(tank_t *t, int item) {
     if (it->bit == SD_ITEM_SEAHORSE) { tank_seahorse_place(t); t->sh_s = 0; t->sh_hitches = 0; t->sh_trust_passed = 0; }
     if (it->bit == SD_ITEM_PUMPKIN) tank_pumpkin_place(t);
     if (it->bit == SD_ITEM_VOLCANO) tank_volcano_place(t);
+    if (it->bit == SD_ITEM_TREE) tank_tree_place(t);
     if (it->bit == SD_ITEM_CRAB) { t->cr_variant = (uint8_t)(tank_randf(t, 0, 255.999f)); tank_crab_place(t); }
     if (it->bit == SD_ITEM_OCTOPUS) { t->oc_growth = 0; t->oc_found = 0; t->oc_found_paid = 0; t->oc_fav = 0; t->oc_find_wait = -1; t->oc_sleep_owed = 0; tank_octopus_place(t); }   /* it arrives as a baby */   /* its seed pattern is drawn once, at the sale */
     if (tank_decor_placeable(item)) tank_decor_raise(t, item);   /* the piece placed last goes on top (2026-10-17) */
@@ -1507,6 +1553,7 @@ bool progression_fish_needs_new(const tank_t *t, int fish) {
     if (fish < 0 || fish >= t->n_fish) return false;
     const fish_t *f = &t->fish[fish];
     return f->evo || tank_evo_ready(f) || (f->evo_offer & 0x3ffu)   /* (a family place too: a paragon parent's part, audit r2 R2-L3) */
+        || f->evo_wait > 0                                           /* (0.4.4 audit r1 DW-3: its wait - older tanks drop it, READY at once) */
         || f->lab || s_from[fish] == STORY_FROM_LAB || tank_body_set(f) || tank_finl_set(f)
         || (f->body_c[0] && f->body_c[1]) || (f->finl_c[0] && f->finl_c[1] && f->finl_c[2]);   /* (carried values too: its young would lose them) */
 }
@@ -2699,7 +2746,7 @@ static float veg_h_loaded(float h) {
 static void relayout(tank_t *t, save_t *sv) {
     if (!sv->lay_w && strcmp(PT_BOARD, "amoled18") != 0 &&
         (lay_spot(sv->bubble_x) || lay_spot(sv->feed_spot_x) || lay_spot(sv->plant_x) || lay_spot(sv->castle_x) ||
-         lay_spot(sv->coral_x) || lay_spot(sv->cluster_x) || lay_spot(sv->pumpkin_x) || lay_spot(sv->volcano_x) ||
+         lay_spot(sv->coral_x) || lay_spot(sv->cluster_x) || lay_spot(sv->pumpkin_x) || lay_spot(sv->volcano_x) || lay_spot(sv->tree_x) ||
          lay_spot(sv->urchin_x) || lay_spot(sv->cr_x))) {
         sv->lay_w = 448; sv->lay_h = 368; sv->lay_fx0 = 0; sv->lay_fx1 = 448;   /* the 1.8's world (tank.h's rectangle) */
         sv->lay_cols = 448 / 16; sv->lay_rows = 368 / 16;
@@ -2708,7 +2755,7 @@ static void relayout(tank_t *t, save_t *sv) {
         (sv->lay_w == TANK_W && sv->lay_h == TANK_H && sv->lay_fx0 == TANK_FX0 && sv->lay_fx1 == TANK_FX1)) return;
     const float k = (float)TANK_FW / (sv->lay_fx1 - sv->lay_fx0);
     float *spots[] = { &sv->bubble_x, &sv->feed_spot_x, &sv->plant_x, &sv->castle_x, &sv->coral_x, &sv->cluster_x,
-                       &sv->pumpkin_x, &sv->volcano_x, &sv->urchin_x, &sv->cr_x };
+                       &sv->pumpkin_x, &sv->volcano_x, &sv->tree_x, &sv->urchin_x, &sv->cr_x };
     for (size_t i = 0; i < sizeof spots / sizeof spots[0]; i++)
         if (*spots[i] > 0) *spots[i] = fmaxf(1, TANK_FX0 + (*spots[i] - sv->lay_fx0) * k);   /* 0 = never placed: stays 0 */
     sv->snail_x = sv->snail_y = 0;
@@ -2816,9 +2863,9 @@ static bool load_save(tank_t *t, int64_t *saved_unix) {
                 s_lived[i] = SVF(sv, lived_s1, j) - 1.0; if (s_lived[i] < s_age[i]) s_lived[i] = s_age[i];
                 s_from[i] = SVF(sv, from_tank, j); f->lab = s_from[i] == STORY_FROM_LAB; break;
             }
-        f->evo = 0; f->evo_offer = 0;
+        f->evo = 0; f->evo_offer = 0; f->evo_wait = 0;   /* (DECLINED, 0.4.4: an older save waits for nothing) */
         for (int j = 0; j < N_FISH_MAX && f->uid; j++)   /* THE PARAGON (0.4.3): by its uid too */
-            if (SVF(sv, story_uid, j) == f->uid) { tank_evo_unpack(f, SVF(sv, evo_w, j)); break; }
+            if (SVF(sv, story_uid, j) == f->uid) { tank_evo_unpack(f, SVF(sv, evo_w, j)); evo_spare_to(f, SVF(sv, fish, j).evo_spare); break; }
         tank_evo_fit(f);                             /* (SV-5: below the paragon stage, no part and never READY) */
         { static const uint8_t none[PASSPORT_STRETCH]; passport_stretch_to(none, f); }
         for (int j = 0; j < N_FISH_MAX && f->uid; j++)   /* THE BODY AND FIN VALUES (0.4.3 item 10): by its uid too */
@@ -2885,6 +2932,11 @@ static bool load_save(tank_t *t, int64_t *saved_unix) {
     /* the sand dollar tail (zeros for an older save: the ledger back-pays) */
     t->sd_balance = sv.sd_balance; t->sd_earned = sv.sd_earned; t->sd_unlocks = sv.sd_unlocks & (SD_ITEM_ALL_BITS | SD_BG_BITS | SD_ITEM_BREED | SD_ITEM_LAB);   /* (the backgrounds' bits, 0.4.1; SELECTIVE BREEDING, 0.4.2; THE FISH LAB, 0.4.3) */
     if (sv.oc_owned == 1) t->sd_unlocks |= SD_ITEM_OCTOPUS;   /* (THE OCTOPUS, 0.4.3: owned by its own byte too - a rollback's save dropped its bit, not its bytes) */
+    if (tree_had(sv.tree_has)) {                   /* (THE FESTIVE TREE, 0.4.4: likewise - and its shelf and its lock, which a rollback's masks dropped too) */
+        t->sd_unlocks |= SD_ITEM_TREE;
+        if (sv.tree_has & TREE_SHELVED) sv.sd_shelved |= SD_ITEM_TREE;
+        if (sv.tree_has & TREE_LOCKED) sv.sd_locked |= SD_ITEM_TREE;
+    }
     t->sd_shelved = sv.sd_shelved & t->sd_unlocks & (SD_DECOR_BITS | SD_CRIT_BITS);   /* (the critters too, 0.4.2: an older build masks them off - a rollback finds them in the water, nothing lost) */
     t->bg_now = sv.bg_now < BG_N ? sv.bg_now : BG_OPEN;   /* the background (0.4.1) */   /* the shelf (0.3.9): only owned, placeable pieces are ever on it */
     t->sd_locked = sv.sd_locked & t->sd_unlocks & SD_DECOR_BITS;     /* the locks (0.3.9): the same bits */
@@ -2948,6 +3000,10 @@ static bool load_save(tank_t *t, int64_t *saved_unix) {
     tank_volcano_place(t);                            /* the volcano's spot and depth (0.3.9) */
     if (sv.volcano_z1 == DECOR_Z_FRONT + 1) t->volcano_z = DECOR_Z_FRONT;
     if (sv.volcano_x > 0) tank_decor_set(t, 9, sv.volcano_x, t->volcano_z);
+    t->decor_rank[6] = sv.tree_rank;
+    tank_tree_place(t);                               /* the tree's spot and depth (0.4.4) */
+    if (sv.tree_z1 == DECOR_Z_FRONT + 1) t->tree_z = DECOR_Z_FRONT;
+    if (sv.tree_x > 0) tank_decor_set(t, 12, sv.tree_x, t->tree_z);
     if (t->sd_unlocks & SD_ITEM_SHRIMP) {             /* the school back in the grass, its count and its progress */
         tank_shrimp_place(t, sv.shrimp_n >= SHRIMP_START ? sv.shrimp_n : SHRIMP_START);
         t->shrimp_food = sv.shrimp_food <= SHRIMP_PER_JOIN ? sv.shrimp_food : SHRIMP_PER_JOIN;
@@ -3058,6 +3114,14 @@ bool progression_blob_set_saved_unix(void *blob, size_t len, int64_t unix) {
     return true;
 }
 
+int64_t progression_blob_saved_unix(const void *blob, size_t len) {   /* (0.4.4) the boot's clock check: before anything loads */
+    if (len < SAVE_CORE_SIZE) return 0;
+    uint32_t magic; memcpy(&magic, blob, sizeof magic);
+    if (magic != SAVE_MAGIC) return 0;
+    int64_t u; memcpy(&u, (const uint8_t *)blob + offsetof(save_t, saved_unix), sizeof u);
+    return u;
+}
+
 int progression_blob_breed_paid(const void *blob, size_t len) {   /* a shelved tank's paid pair (REMOVE pays it back) */
     if (len < offsetof(save_t, breed_paid) + sizeof(uint16_t) || !(progression_blob_unlocks(blob, len) & SD_ITEM_BREED)) return 0;
     uint16_t n; uint32_t a, b;
@@ -3112,6 +3176,8 @@ uint32_t progression_blob_unlocks(const void *blob, size_t len) {
     if (magic != SAVE_MAGIC) return 0;
     memcpy(&u, (const uint8_t *)blob + offsetof(save_t, sd_unlocks), sizeof u);
     if (len > offsetof(save_t, oc_owned) && ((const uint8_t *)blob)[offsetof(save_t, oc_owned)] == 1) u |= SD_ITEM_OCTOPUS;   /* (as the load: owned by its own byte too) */
+    if (len > offsetof(save_t, tree_has) && tree_had(((const uint8_t *)blob)[offsetof(save_t, tree_has)])) u |= SD_ITEM_TREE;   /* (the festive tree's the same, 0.4.4:
+                                                                                         a tank on the shelf sold whole counts it in its refund and its pieces) */
     return u;
 }
 
@@ -3280,6 +3346,7 @@ void progression_tick(tank_t *t, float dt) {
     progression_cap_check(t, "progression_tick");   /* (any path, once a tick: a compare) */
     if (t->cap_over && fish_held(t) < t->cap_over) t->cap_over = (int8_t)(fish_held(t) > POP_CAP ? fish_held(t) : 0);   /* (an older save's extra fish, gone: the cap again) */
     breed_check(t);                                          /* SELECTIVE BREEDING: a pair whose fish left is refunded (a compare) */
+    if (t->ms_new) { t->ms_new = false; mark_dirty(); }          /* (0.4.4 audit r1 SB-1: a badge tank.c gave - saved as set_ms saves) */
     float aged = dt * progression_time_scale;                    /* growth: every awake second, lit or not */
     float tended = t->night ? 0 : aged;                          /* drift: pressure only while lit and lived-in */
     int n_dart = 0; bool changed_someone = false, reef_visit = false;
@@ -3292,7 +3359,11 @@ void progression_tick(tank_t *t, float dt) {
         apply_growth(f);
         /* THE PARAGON (0.4.3): old enough, at home, the light on, not hungry - its three are rolled, once (the card and the
            fish card's EVOLVE follow from tank_evo_ready) */
-        if (f->stage == STAGE_ELDER && !f->evo && s_age[i] >= EVO_AGE && !tank_evo_ready(f)
+        /* DECLINED (0.4.4): the wait after NONE runs on the same awake seconds (at home; never in sleep: progression_slept
+           leaves it) - its end is saved, then the roll above waits for the light and a meal as the first one did */
+        if (f->evo_wait > 0 && (f->evo || f->stage != STAGE_ELDER)) f->evo_wait = 0;
+        if (f->evo_wait > 0) { f->evo_wait -= aged; if (f->evo_wait <= 0) { f->evo_wait = 0; mark_dirty(); } }
+        if (f->stage == STAGE_ELDER && !f->evo && f->evo_wait <= 0 && s_age[i] >= EVO_AGE && !tank_evo_ready(f)
             && !tank_light_off(t) && f->hunger < EVO_HUNGER_MAX) { tank_evo_roll(t, f); mark_dirty(); }
         /* trait drift, slow: calm + fed -> bolder; startled -> shyer; and it
          * settles back toward the temper it was born with (2026-10-29: calm +
@@ -3524,6 +3595,10 @@ static bool save_tank(tank_t *t) {
     memcpy(sv.decor_rank, t->decor_rank, sizeof sv.decor_rank);
     sv.volcano_rank = t->decor_rank[5];
     sv.volcano_x = t->volcano_x > 0 ? t->volcano_x : 0; sv.volcano_z1 = (uint8_t)(t->volcano_z + 1);
+    if (t->sd_unlocks & SD_ITEM_TREE) {               /* the tree (0.4.4; none owned: zeros) */
+        sv.tree_x = t->tree_x > 0 ? t->tree_x : 0; sv.tree_z1 = (uint8_t)(t->tree_z + 1); sv.tree_rank = t->decor_rank[6];
+        sv.tree_has = (uint8_t)(TREE_OWNED | ((t->sd_shelved & SD_ITEM_TREE) ? TREE_SHELVED : 0) | ((t->sd_locked & SD_ITEM_TREE) ? TREE_LOCKED : 0));
+    }
     sv.shrimp_n = (t->sd_unlocks & SD_ITEM_SHRIMP) ? t->shrimp_n : 0; sv.shrimp_food = t->shrimp_food;
     sv.shrimp_cool = t->shrimp_cool > 0 ? t->shrimp_cool : 0; sv.shrimp_eaten = t->shrimp_eaten;
     sv.urchin_x = (t->sd_unlocks & SD_ITEM_URCHIN) && t->urchin_x > 0 ? t->urchin_x : 0;
@@ -3559,7 +3634,7 @@ static bool save_tank(tank_t *t) {
         for (int g = 0; g < GENE_N; g++) gs[GS_CARRIED + g] = f->carried[g];
         gs[GS_MUTATED] = f->mutated; gs[GS_FROM_B] = f->from_b; gs[GS_FROM_CARRIED] = f->from_carried;
         SVF(sv, fish_uid, i) = f->uid; SVF(sv, parent_uid, i)[0] = f->parent_uid[0]; SVF(sv, parent_uid, i)[1] = f->parent_uid[1];
-        SVF(sv, lived_s1, i) = s_lived[i] < 4e9 ? (uint32_t)s_lived[i] + 1 : 4000000001u; SVF(sv, from_tank, i) = s_from[i]; SVF(sv, story_uid, i) = f->uid; SVF(sv, evo_w, i) = tank_evo_pack(f); passport_stretch_from(SVF(sv, stretch, i), f);   /* ITS STORY (0.4.2) */
+        SVF(sv, lived_s1, i) = s_lived[i] < 4e9 ? (uint32_t)s_lived[i] + 1 : 4000000001u; SVF(sv, from_tank, i) = s_from[i]; SVF(sv, story_uid, i) = f->uid; SVF(sv, evo_w, i) = tank_evo_pack(f); s->evo_spare = evo_spare(f, SVF(sv, evo_w, i)); passport_stretch_from(SVF(sv, stretch, i), f);   /* ITS STORY (0.4.2) */
         SVF(sv, fish_print, i) = fish_print(f->preset, f->bold0, f->sociable0);
         if (f->away) sv_bit_set(sv, link_away, i);
         if (f->away && f->born_away) sv_bit_set(sv, link_born_away, i);
@@ -3623,8 +3698,24 @@ bool progression_evo_sparkle(const tank_t *t, int idx) {
     if (idx < 0 || idx >= t->n_fish) return false;
     const fish_t *f = &t->fish[idx];
     return f->stage == STAGE_ELDER && !f->evo && !f->away && !tank_evo_ready(f)
-        && s_age[idx] >= EVO_AGE - EVO_SPARKLE_S;        /* (past EVO_AGE too: waiting for the light or its meal, still sparkling) */
+        && s_age[idx] >= EVO_AGE - EVO_SPARKLE_S         /* (past EVO_AGE too: waiting for the light or its meal, still sparkling) */
+        && f->evo_wait <= EVO_SPARKLE_S;                 /* (DECLINED, 0.4.4, Strato 11-28: no sparkle while it waits, only its last hour) */
 }
+/* DECLINED (0.4.4, Strato 11-25 / 11-28): none of the three - a random wait of EVO_DECLINE_MIN_S..EVO_DECLINE_MAX_S awake
+   seconds, drawn once from the tank's own stream and saved at once with the choice (as KEEP is): a restart, a power cut or a
+   load reads the wait back from the paragon word, never draws again */
+bool progression_evo_decline(tank_t *t, int idx) {
+    if (idx < 0 || idx >= t->n_fish) return false;
+    fish_t *f = &t->fish[idx];
+    if (!tank_evo_ready(f) || f->away) return false;             /* (as KEEP: only at home, TP-7) */
+    if (f->door == DOOR_ASKED || f->door == DOOR_PASSING) return false;   /* (as KEEP: not in the doorway, R2-L2) */
+    f->evo_wait = EVO_DECLINE_MIN_S + (double)tank_randf(t, 0, 1) * (EVO_DECLINE_MAX_S - EVO_DECLINE_MIN_S);
+    f->evo_declined = f->evo_offer & 0x7fffu;                    /* (DW-2, Strato 11-30: the next three leave these out - tank_evo_roll) */
+    f->evo_offer = 0;                                            /* the next offer: a fresh roll of three, none of these */
+    mark_dirty(); progression_save(t);
+    return true;
+}
+double progression_evo_wait_s(const tank_t *t, int idx) { return idx >= 0 && idx < t->n_fish ? t->fish[idx].evo_wait : 0; }
 bool progression_evo_keep(tank_t *t, int idx, int place) {
     if (idx < 0 || idx >= t->n_fish || place < 0 || place > 2) return false;
     fish_t *f = &t->fish[idx];

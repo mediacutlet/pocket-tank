@@ -60,7 +60,9 @@ typedef struct {
 enum { NET_IDLE = 0, NET_BUSY, NET_DONE, NET_FAILED };
 enum { NET_ERR_NONE = 0, NET_ERR_NO_SIGNAL, NET_ERR_PASSWORD, NET_ERR_NO_NET, NET_ERR_BAD_MANIFEST,
        NET_ERR_DOWNLOAD, NET_ERR_VERIFY, NET_ERR_SPACE, NET_ERR_ABORTED, NET_ERR_RADIO,
-       NET_ERR_BOARD };            /* the image's board marker named another board (2026-10-02): refused, nothing written past its first sector */
+       NET_ERR_BOARD,              /* the image's board marker named another board (2026-10-02): refused, nothing written past its first sector */
+       NET_ERR_LATER,              /* (0.4.4, the big screens) no update check over Wi-Fi on this board yet: NOT YET (only a big screen's port says it) */
+       NET_ERR_RADIO_UPDATE };     /* (0.4.4, the big screens) the radio chip's own update is still to come: no Wi-Fi until it is in */
 
 /* THE SAVED NETWORKS (0.4.2: up to three, wifi_nets.h - kept in the order the tank tries them, the one used last
  * first). _get is that first one, as it was when the tank kept one. _set ADDS (a name already saved takes the new
@@ -102,7 +104,10 @@ void net_port_off(void);                                    /* the radio off, th
 int  net_port_fail_reason(void);
 /* the message page's title (tests ask which message is up) */
 const char *update_message_title(void);
-const char *update_message_line1(void);                     /* ... and its first line (a network's name, on the pages that name one) */
+const char *update_message_line1(void);
+#ifdef TANK_P4
+void update_show_wait(void);                                /* (0.4.4) a busy page while update mode lets go of the Wi-Fi (BACK TO TANK) */
+#endif                     /* ... and its first line (a network's name, on the pages that name one) */
 const char *update_ssid(void);                              /* the network update mode is working with (tests) */
 
 /* ---- the UPDATES page in the tank ---- */
@@ -221,6 +226,11 @@ void render_update(uint16_t *fb, int stride, double clock);
  * internet for the time - a few seconds that would otherwise be dark, and a
  * dark glass after a press gets pressed again. Nothing to tap. */
 void render_clock_sync(uint16_t *fb, int stride, double clock);
+#ifdef TANK_P4
+/* (0.4.4, the big screens; common/home_net.h) the same page, its small line saying what the check does: LOOKING FOR
+   <NETWORK> / CHECKING THE TIME while it runs, NO NETWORK FOUND (or another ending) for its hold */
+void render_clock_sync_line(uint16_t *fb, int stride, double clock, const char *line);
+#endif
 int  update_outcome(void);
 bool update_active(void);
 int  update_page(void);                                     /* UPD_PG_* (tests) */

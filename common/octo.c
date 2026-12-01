@@ -52,7 +52,8 @@ static inline float arm_w(const octo_look_t *lk, float t, int far) {
     return far ? w * 0.86f : w;
 }
 static inline float pow22(float a) {              /* a in 0..1 */
-    const float f = a * 64.0f; const int i = (int)f;
+    const float f = a * 64.0f; const int i = f < 63.0f ? (int)f : 63;   /* (0.4.4: a = 1 read g_pow[65], one past the table - UBSan on
+                                                                       Bananna's tank; at 63 the step's end is g_pow[64], the same value) */
     return g_pow[i] + (g_pow[i + 1] - g_pow[i]) * (f - (float)i);
 }
 static inline uint32_t hash2(int i, int j) {

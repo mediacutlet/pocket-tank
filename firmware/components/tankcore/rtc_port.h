@@ -10,6 +10,7 @@
 bool rtc_port_init(i2c_master_bus_handle_t bus);
 bool rtc_port_stopped(void);                  /* the chip had lost its time at this boot */
 bool rtc_port_unread(void);                   /* the chip did not answer at this boot (its time unknown: never seed the save's into it) */
+bool rtc_port_mode12(void);                   /* (0.4.4) the chip was in 12-hour mode at this boot (cleared: stopped, or unread if that failed) */
 bool rtc_port_store(void);                    /* the system clock -> the chip (no chip, or a clock before 2024: nothing). false: a chip
                                                  that was not written (its write failed, or a clock before 2024) - 0.4.1: the owed
                                                  mark is cleared only once the chip has the time */
@@ -21,4 +22,7 @@ bool rtc_port_store(void);                    /* the system clock -> the chip (n
  * later, so the tank's timeline only moves forward and a power cut reads as
  * no time at all - never as an absence nobody can vouch for. */
 void rtc_port_seed(int64_t not_before);
+/* THE TAB5 (0.4.4): its clock chip's wake ALARM, `minutes` from now (rtc_judge.h rtcj_rx_alarm) - the power controller switches a board that was
+ * switched off back on. False on every other board (no such chip), or a write that failed */
+bool rtc_port_wake_in(int minutes);
 #endif

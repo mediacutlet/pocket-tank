@@ -85,6 +85,9 @@ typedef struct {
     double gone_since;         /* left a roster not by a sale: in flight since (0 = in a roster) */
     int  leave_stage; uint32_t leave_ms, leave_paid; float leave_age; bool leave_valid, leave_away;   /* as it LEFT its last tank */
     double away_since; double max_away;   /* one of ours next door: since when, the longest stretch */
+    double leave_wait; bool leave_wait_valid;   /* SLP 0.4.4: its paragon wait as it LEFT its last tank */
+    bool wait_over, reoffer_pending; int reoffer_tank; double reoffer_at;
+    uint16_t decl_none; bool decl_none_valid;   /* SLP r2 (RC9 DW-2): the three it declined at its last NONE here */
     char log[600];
 } ub_t;
 static ub_t U[UMAX]; static int un;
@@ -118,6 +121,11 @@ static const swap_note_t *swn(const swap_book_t *b) {   /* (audit r1 fix: the bo
 static int nopen(const swap_book_t *b) { int n = 0; for (int k = 0; k < SWAP_NOTES; k++) n += b->notes[k].st != SWN_NONE; return n; }
 static struct { int asked, picked, last_yes, traded_i, traded_r, no_thanks, last_no, cut_mid, not_full, staged_called_off, sale_need_moved,
                 bogus_cards, cards_checked, pair_swapped, pair_refunded; } sw;
+/* ---- SLP (0.4.4 audit r1): THE PARAGON WAIT (NONE) across the link, the FESTIVE TREE on both ---- */
+static struct { int declines, decl_refused, decl_cut, decl_cut_kept, keeps, shortened, expired, reoffers, ready_cards, gives_w, swaps_w, visits_w, arrived_w,
+                arrived_checked, cross_w_parent, cross_w_fry, tree_bought, frames_waiting, sparkle_last_hour, wait_home_moves, reoffer_ready, reoffer_cards; long wait_frames_away; } pw;
+static int g_prefer_wait;                         /* (the picks prefer a fish that waits: GIVE, SWAP, a visit) */
+static bool waits(const fish_t *f) { return f->evo_wait > 0; }
 typedef struct { uint32_t uid; uint32_t ms; uint8_t stage; uint8_t evo; bool ready; } cardfish_t;
 static cardfish_t CPREV[2][N_FISH_MAX]; static int CPN[2] = { -1, -1 }; static bool CBOOT[2];
 static struct { uint32_t uid; int tank; uint32_t ms; uint8_t stages; bool evo, ready; } CE[UMAX]; static int cen;
@@ -153,7 +161,8 @@ typedef struct { int n; uint32_t uid[N_FISH_MAX]; uint32_t paid[N_FISH_MAX]; flo
                  /* round 2 */
                  uint8_t shift; int8_t rslot; int nvis, nvis_pending, swim; bool spawning; float danced; int give_k; bool staged;
                  int8_t grow_met, grow_cf, change_met, change_cf; bool all, all_cf;   /* GROW / CHANGE met (-1 no row) as the keeper sees, and with every fish of ours HERE */
-                 uint32_t ms[N_FISH_MAX]; uint8_t stage[N_FISH_MAX], mutated[N_FISH_MAX]; } snap_t;
+                 uint32_t ms[N_FISH_MAX]; uint8_t stage[N_FISH_MAX], mutated[N_FISH_MAX];
+                 double wait[N_FISH_MAX]; uint8_t evo[N_FISH_MAX]; uint16_t offer[N_FISH_MAX]; uint32_t unlocks; uint16_t decl[N_FISH_MAX]; } snap_t;   /* (SLP 0.4.4) */
 static void gates(const tank_t *t, int8_t *grow, int8_t *change, bool *staged, bool *all) {
     fry_req_t r[FRY_REQ_MAX]; bool st_ = false;
     int n = progression_next_fry(t, r, &st_);
@@ -167,7 +176,9 @@ static void snap(int k, snap_t *s) {
     bool any_away = false;
     for (int i = 0; i < t->n_fish; i++) { s->uid[i] = t->fish[i].uid; s->paid[i] = t->sd_paid_fish[i]; s->age[i] = progression_age_s(t, i);
         s->starve[i] = progression_dbg_starve(i); s->away[i] = t->fish[i].away; s->born_away[i] = t->fish[i].born_away;
-        s->ms[i] = t->fish[i].ms_bits; s->stage[i] = (uint8_t)t->fish[i].stage; s->mutated[i] = t->fish[i].mutated; any_away |= t->fish[i].away; }
+        s->ms[i] = t->fish[i].ms_bits; s->stage[i] = (uint8_t)t->fish[i].stage; s->mutated[i] = t->fish[i].mutated; any_away |= t->fish[i].away;
+        s->wait[i] = t->fish[i].evo_wait; s->evo[i] = t->fish[i].evo; s->offer[i] = t->fish[i].evo_offer; s->decl[i] = t->fish[i].evo_declined; }
+    s->unlocks = t->sd_unlocks;
     s->tms = t->tank_ms_bits; s->gen = t->roster_gen; s->earned = t->sd_earned; s->feedings = t->player_feedings; s->sale_need = progression_dbg_sale_need();
     s->shift = t->roster_shift; s->rslot = t->removed_slot; s->nvis = s->nvis_pending = s->swim = 0;
     for (int j = 0; j < N_VISIT_MAX; j++) { s->nvis += t->vis_used[j]; s->nvis_pending += t->vis_pending[j]; }
@@ -256,6 +267,14 @@ static void keeper(int k, float dt) {
         BOOK(ok, "card-not-earned-here", "tank %c: %s card for slot %d (%08x \"%s\", bit %x, stage %d) - not earned in this tank:%s", 'A' + k, card_name(c->kind), c->fish,
              f->uid, f->name, c->bit, f->stage, ub(f->uid)->log);
     }
+    if (c && c->kind == NOTICE_EVOLVE && c->fish >= 0 && c->fish < t->n_fish) {   /* SLP 0.4.4: READY TO EVOLVE only for a fish that is READY (never one that waits) */
+        const fish_t *f = &t->fish[c->fish];
+        if (c->age == 0 && cue >= 0) { pw.ready_cards++; ub_t *u = ub(f->uid); u->reoffer_at = -tsec(); if (u->reoffer_pending || u->wait_over) { u->reoffer_pending = u->wait_over = false; pw.reoffer_cards++; ulog(u, "%c READY card again", 'A' + k); } }
+        BOOK(!waits(f), "ready-card-while-waiting", "tank %c: READY TO EVOLVE up for slot %d (%08x) with %.0f s of its wait left (age %.2f)", 'A' + k, c->fish, f->uid, f->evo_wait, c->age);
+        BOOK(tank_evo_ready(f) || f->evo, "ready-card-not-ready", "tank %c: READY TO EVOLVE up for slot %d (%08x), not READY (evo %d offer %04x wait %.0f, age %.2f)", 'A' + k, c->fish, f->uid, f->evo, f->evo_offer, f->evo_wait, c->age);
+    }
+    if (c && c->age == 0 && c->kind == NOTICE_OLD_PARTNER)   /* SLP 0.4.4: both tanks are this release - OLDER VERSION is never true here */
+        BOOK(0, "old-partner-card", "tank %c: OLDER VERSION came up for a partner on this release", 'A' + k);
     if (c && c->age == 0 && cue >= 0) {
         if (c->kind == NOTICE_TANK_MILESTONE) {
             int b = __builtin_ctz(c->bit);
@@ -283,6 +302,14 @@ static void keeper(int k, float dt) {
         }
     }
     if (c && c->age > NOTICE_HOLD_S + 0.2f) notice_dismiss();
+    if (getenv("SEAM_WATCH")) {                    /* (SLP 0.4.4 debug: one fish's READY, its trip, the notice up) */
+        static char last[2][300]; uint32_t w = (uint32_t)strtoul(getenv("SEAM_WATCH"), NULL, 16); int x = -1;
+        for (int i = 0; i < t->n_fish; i++) if (t->fish[i].uid == w) x = i;
+        if (x >= 0) { char b[300]; const notice_t *cc = notice_current();
+            snprintf(b, sizeof b, "slot %d ready %d away %d door %d wait %.0f offer %04x | up %s/%d age %.1f | queued %d | light_off %d nb %d", x, tank_evo_ready(&t->fish[x]), t->fish[x].away, t->fish[x].door,
+                     t->fish[x].evo_wait, t->fish[x].evo_offer, cc ? card_name(cc->kind) : "-", cc ? cc->fish : -9, cc ? cc->age : 0, notice_pending(), tank_light_off(t), nb);
+            if (strcmp(b, last[k])) { printf("  WATCH t=%.2f %c %s\n", tsec(), 'A' + k, b); snprintf(last[k], sizeof last[k], "%s", b); } }
+    }
 }
 /* ---- round 2: the round-1 fixes' books (c04f87e) ---- */
 static bool in_frame;                              /* books() from a frame (not a keeper action) */
@@ -306,6 +333,7 @@ static void books2(int k, const snap_t *a, const snap_t *b, bool left, bool came
     for (int i = 0; i < a->n; i++) if (s_find(b, a->uid[i]) < 0) {
         nleft++; jleft = i;
         ub_t *u = ub(a->uid[i]);
+        u->leave_wait = a->wait[i]; u->leave_wait_valid = true;
         u->leave_valid = true; u->leave_stage = a->stage[i]; u->leave_ms = a->ms[i]; u->leave_paid = a->paid[i]; u->leave_age = a->age[i]; u->leave_away = a->away[i];
         if (!u->sold) u->gone_since = tsec();
         u->away_since = 0;
@@ -385,6 +413,87 @@ static void books2(int k, const snap_t *a, const snap_t *b, bool left, bool came
         }
     }
     if (!b->spawning && !t->courting && D[k].run) { double d = tsec() - D[k].run_t0; if (d > st.longest_two_vis_loop) st.longest_two_vis_loop = d; D[k].run = 0; }
+}
+#ifndef SNAP_READY
+#define SNAP_READY(s_, x_) ((s_)->stage[x_] >= STAGE_ELDER && !(s_)->evo[x_] && evo_offer_at((s_)->offer[x_], 0) && evo_offer_at((s_)->offer[x_], 1) && evo_offer_at((s_)->offer[x_], 2))
+#endif
+static void books3(int k, const snap_t *a, const snap_t *b) {   /* SLP 0.4.4: the paragon word and its wait, every fish, every frame */
+    tank_t *t = &T[k];
+    for (int i = 0; i < N_FISH_SLOTS; i++) {
+        if (i >= t->n_fish && (i < N_FISH_MAX || !t->vis_used[i - N_FISH_MAX])) continue;
+        const fish_t *f = &t->fish[i]; const bool vis = i >= N_FISH_MAX;
+        BOOK(f->evo < EVO_N, "evo-part", "tank %c slot %d (%08x): evo %d", 'A' + k, i, f->uid, f->evo);
+        for (int q = 0; q < 3; q++) BOOK(evo_offer_at(f->evo_offer, q) < EVO_N, "evo-offer-place", "tank %c slot %d (%08x): offer %04x place %d", 'A' + k, i, f->uid, f->evo_offer, q);
+        BOOK(f->evo_wait >= 0 && f->evo_wait <= EVO_DECLINE_MAX_S + EVO_WAIT_STEP_S, "wait-range", "tank %c slot %d (%08x): wait %.0f s", 'A' + k, i, f->uid, f->evo_wait);
+        if (waits(f)) {
+            if (!vis) pw.frames_waiting++;
+            BOOK(f->stage == STAGE_ELDER || vis, "wait-not-elder", "tank %c slot %d (%08x): stage %d waits %.0f s", 'A' + k, i, f->uid, f->stage, f->evo_wait);
+            BOOK(!f->evo && !(f->evo_offer & 0x7fffu), "wait-with-parts", "tank %c slot %d (%08x): waits %.0f s with evo %d offer %04x", 'A' + k, i, f->uid, f->evo_wait, f->evo, f->evo_offer);
+            BOOK(!tank_evo_ready(f), "wait-and-ready", "tank %c slot %d (%08x): READY while it waits", 'A' + k, i, f->uid);
+        }
+        { fish_t g = *f; tank_evo_unpack(&g, tank_evo_pack(f));   /* the word it saves and travels with reads back as the fish */
+          bool ok = g.evo == f->evo && (waits(f) ? (g.evo_wait >= f->evo_wait - 1e-6 && g.evo_wait <= f->evo_wait + EVO_WAIT_STEP_S + 1e-6) : (g.evo_wait == 0 && g.evo_offer == f->evo_offer));
+          BOOK(ok, "evo-word", "tank %c slot %d (%08x): evo %d offer %04x wait %.1f -> word %04x -> evo %d offer %04x wait %.1f", 'A' + k, i, f->uid, f->evo, f->evo_offer, f->evo_wait,
+               tank_evo_pack(f), g.evo, g.evo_offer, g.evo_wait); }
+        if (!vis && progression_evo_sparkle(t, i)) { BOOK(f->evo_wait <= EVO_SPARKLE_S, "sparkle-while-waiting", "tank %c slot %d (%08x): sparkles with %.0f s left", 'A' + k, i, f->uid, f->evo_wait);
+            if (waits(f)) pw.sparkle_last_hour++; }
+    }
+    /* the wait follows its fish: never up at home, never runs next door, never ends early */
+    for (int i = 0; i < b->n; i++) { int j = s_find(a, b->uid[i]); if (j < 0) continue;
+        if (b->away[i] || a->away[j]) { if (a->wait[j] > 0) pw.wait_frames_away++;
+            BOOK(b->wait[i] <= a->wait[j] + 1e-6 && a->wait[j] - b->wait[i] < 0.5, "wait-ran-away", "tank %c: %08x wait %.2f -> %.2f across next door (away %d -> %d)", 'A' + k, b->uid[i], a->wait[j], b->wait[i], a->away[j], b->away[i]); }
+        else BOOK(b->wait[i] <= a->wait[j] + 1e-6, "wait-grew", "tank %c: %08x wait %.2f -> %.2f at home:%s", 'A' + k, b->uid[i], a->wait[j], b->wait[i], ub(b->uid[i])->log);
+        if (a->wait[j] > 0 && b->wait[i] == 0) {
+            if (b->stage[i] == STAGE_ELDER && !b->evo[i]) { pw.expired++; ub(b->uid[i])->wait_over = true;
+                BOOK(a->wait[j] < 1.0, "wait-ended-early", "tank %c: %08x's wait ended with %.1f s left:%s", 'A' + k, b->uid[i], a->wait[j], ub(b->uid[i])->log); }
+            ulog(ub(b->uid[i]), "%c wait over", 'A' + k); }
+        if (a->wait[j] == 0 && b->wait[i] > 0) BOOK(0, "wait-from-nowhere", "tank %c: %08x began to wait (%.0f s) in a frame, no NONE:%s", 'A' + k, b->uid[i], b->wait[i], ub(b->uid[i])->log);
+    }
+    for (int i = 0; i < b->n; i++) { int j = s_find(a, b->uid[i]); if (j < 0) continue;   /* the fresh roll after the wait: READY again */
+        ub_t *u = ub(b->uid[i]);
+        if (u->wait_over && !SNAP_READY(a, j) && SNAP_READY(b, i) && u->reoffer_at == -tsec()) { u->wait_over = false; pw.reoffer_ready++; pw.reoffer_cards++; }   /* (its card came up in this very frame) */
+        else if (u->wait_over && !SNAP_READY(a, j) && SNAP_READY(b, i)) { u->wait_over = false; u->reoffer_pending = true; u->reoffer_tank = k; u->reoffer_at = tsec(); pw.reoffer_ready++; ulog(u, "%c READY again", 'A' + k); }
+        if (!SNAP_READY(b, i)) u->reoffer_pending = false;   /* (kept, declined again, or gone: no card owed) */
+    }
+    /* an arrival brings the wait it left with (rounded up to EVO_WAIT_STEP_S, never shortened) */
+    for (int i = 0; i < b->n; i++) if (s_find(a, b->uid[i]) < 0) {
+        ub_t *u = ub(b->uid[i]); const fish_t *f = &t->fish[i];
+        if (waits(f)) pw.arrived_w++;
+        if (u->leave_wait_valid && u->gift) { pw.arrived_checked++;
+            BOOK(f->evo_wait >= u->leave_wait - 0.5 && f->evo_wait <= ceil((u->leave_wait + 60) / EVO_WAIT_STEP_S) * EVO_WAIT_STEP_S + 0.5, "wait-not-as-left", "tank %c: %08x arrived waiting %.0f s, it left waiting %.0f s:%s",
+                 'A' + k, b->uid[i], f->evo_wait, u->leave_wait, u->log); }
+        if (!u->gift) BOOK(!waits(f), "new-fish-waits", "tank %c: new fish %08x (stage %d) waits %.0f s", 'A' + k, b->uid[i], f->stage, f->evo_wait);
+        u->leave_wait_valid = false;
+    }
+    /* the festive tree stays bought */
+    if ((a->unlocks & SD_ITEM_TREE) && !(b->unlocks & SD_ITEM_TREE)) BOOK(0, "tree-lost", "tank %c: the festive tree's bit went (unlocks %08x -> %08x)", 'A' + k, a->unlocks, b->unlocks);
+}
+/* SLP r2 (RC9, DW-2 / DW-5): the declined three - an elder's only, never a visitor's or an arrival's; changed in a frame only by
+   the re-offer (READY, none of them while enough others weigh) */
+static struct { long frames_decl; int reoffer_checked, reoffer_repeat_ok_fallback, arrivals_decl_checked, reboot_decl_checked, none_checked, cut_checked; } dw;
+static int decl_overlap(uint16_t o, uint16_t d) { int n = 0; for (int q = 0; q < 3; q++) { int p = evo_offer_at(o, q); if (p && (evo_offer_at(d, 0) == p || evo_offer_at(d, 1) == p || evo_offer_at(d, 2) == p)) n++; } return n; }
+static int decl_others(const fish_t *f, uint16_t d) { int n = 0; for (int p = 1; p < EVO_N; p++) if (tank_evo_weight(f, p) > 0 && !(evo_offer_at(d, 0) == p || evo_offer_at(d, 1) == p || evo_offer_at(d, 2) == p)) n++; return n; }
+static void books4(int k, const snap_t *a, const snap_t *b) {
+    tank_t *t = &T[k];
+    for (int i = 0; i < N_FISH_SLOTS; i++) {
+        if (i >= t->n_fish && (i < N_FISH_MAX || !t->vis_used[i - N_FISH_MAX])) continue;
+        const fish_t *f = &t->fish[i]; const bool vis = i >= N_FISH_MAX;
+        if (vis) { BOOK(f->evo_declined == 0, "decl-visitor", "tank %c visitor %08x carries declined %04x (a passport has none)", 'A' + k, f->uid, f->evo_declined); continue; }
+        if (!f->evo_declined) continue;
+        dw.frames_decl++;
+        BOOK(f->stage == STAGE_ELDER && !f->evo && !tank_evo_ready(f) && tank_evo_trio_code(f->evo_declined) > 0, "decl-shape",
+             "tank %c slot %d (%08x): declined %04x with stage %d evo %d offer %04x ready %d", 'A' + k, i, f->uid, f->evo_declined, f->stage, f->evo, f->evo_offer, tank_evo_ready(f));
+    }
+    for (int i = 0; i < b->n; i++) { int j = s_find(a, b->uid[i]);
+        if (j < 0) { BOOK(b->decl[i] == 0, "decl-arrival", "tank %c: %08x arrived with declined %04x:%s", 'A' + k, b->uid[i], b->decl[i], ub(b->uid[i])->log); dw.arrivals_decl_checked++; continue; }
+        if (a->decl[j] == b->decl[i]) continue;
+        const bool ready = SNAP_READY(b, i);
+        BOOK(b->decl[i] == 0 && ready, "decl-changed", "tank %c: %08x declined %04x -> %04x in a frame (ready %d, offer %04x):%s", 'A' + k, b->uid[i], a->decl[j], b->decl[i], ready, b->offer[i], ub(b->uid[i])->log);
+        if (ready) { dw.reoffer_checked++;
+            const int ov = decl_overlap(b->offer[i], a->decl[j]), others = decl_others(&t->fish[i], a->decl[j]);
+            if (ov && others < 3) dw.reoffer_repeat_ok_fallback++;
+            else BOOK(ov == 0, "decl-reoffer-repeats", "tank %c: %08x re-offered %04x, %d of the declined %04x again (%d others weigh):%s", 'A' + k, b->uid[i], b->offer[i] & 0x7fff, ov, a->decl[j], others, ub(b->uid[i])->log); }
+    }
 }
 static void books(int k, const snap_t *a, const snap_t *b) {
     tank_t *t = &T[k];
@@ -477,6 +586,8 @@ static void books(int k, const snap_t *a, const snap_t *b) {
         if (!here) st.stall_frames++;
     }
     books2(k, a, b, left, came);
+    books3(k, a, b);
+    books4(k, a, b);
 }
 void sim_clock_freeze(int on); void sim_clock_shift(int64_t s);
 static void frame(void) {
@@ -543,11 +654,16 @@ static void relink(void) {
 }
 static int home_ok(int k, bool givable) {      /* a fish of k home, clear of the doors (or -1) */
     int n = T[k].n_fish, s = (int)(rnd() % (unsigned)(n ? n : 1));
+    if (g_prefer_wait && rndf() < 0.6f)          /* (SLP 0.4.4: a fish that waits, first) */
+        for (int q = 0; q < n; q++) { int i = (s + q) % n; fish_t *f = &T[k].fish[i];
+            if (waits(f) && !f->away && f->door == DOOR_NONE && (!givable || progression_fish_givable(&T[k], i))) return i; }
     for (int q = 0; q < n; q++) { int i = (s + q) % n; fish_t *f = &T[k].fish[i];
         if (!f->away && f->door == DOOR_NONE && (!givable || progression_fish_givable(&T[k], i))) return i; }
     return -1;
 }
-static int vis_of(int k) { for (int j = 0; j < N_VISIT_MAX; j++) if (T[k].vis_used[j] && !T[k].fish[N_FISH_MAX + j].homeward) return N_FISH_MAX + j; return -1; }
+static int vis_of(int k) {
+    if (g_prefer_wait) for (int j = 0; j < N_VISIT_MAX; j++) if (T[k].vis_used[j] && !T[k].fish[N_FISH_MAX + j].homeward && waits(&T[k].fish[N_FISH_MAX + j])) return N_FISH_MAX + j;
+    for (int j = 0; j < N_VISIT_MAX; j++) if (T[k].vis_used[j] && !T[k].fish[N_FISH_MAX + j].homeward) return N_FISH_MAX + j; return -1; }
 
 static snap_t ea, eb;
 #define ACT_BEGIN(k) do { use(k); snap(k, &ea); } while (0)
@@ -557,7 +673,7 @@ static void seed_books(int k) {                   /* every fish here now is this
 }
 static void ev_visit(int k) {
     use(k); int i = home_ok(k, false); if (i < 0) return;
-    fish_t *f = &T[k].fish[i]; f->goal.id = GOAL_EXPLORE; f->door = DOOR_HEADING; f->door_edge = (int8_t)(k ? LINK_LEFT : LINK_RIGHT); f->door_refused = 0;
+    fish_t *f = &T[k].fish[i]; if (waits(f)) pw.visits_w++; f->goal.id = GOAL_EXPLORE; f->door = DOOR_HEADING; f->door_edge = (int8_t)(k ? LINK_LEFT : LINK_RIGHT); f->door_refused = 0;
     st.visits++;
 }
 static void ev_home(int k) { use(k); int v = vis_of(k); if (v >= 0) { T[k].fish[v].homeward = true; st.homes++; } }
@@ -570,6 +686,7 @@ static void ev_give(int k, bool away) {
     else i = home_ok(k, true);
     if (i < 0) return;
     G[k].want_uid = T[k].fish[i].uid; G[k].want_door = GIFT_DOOR_ANY; G[k].want_peer = 0;
+    if (waits(&T[k].fish[i])) pw.gives_w++;
     if (away) st.gives_away++; else st.gives++;
     bool yes = rndf() < 0.75f;
     for (int n = 0; n < 30 * 8; n++) { frame(); if (G[o].ask.on) break; }
@@ -615,6 +732,11 @@ static void ev_give_cut(int k) {
    random moment after the last yes (the notes' recovery). Returns true when a trade happened */
 static int swap_pick(int k, uint32_t peer) {      /* a fish of k a keeper may put in a swap with peer: the GIVE card's own rules + sw_can_go's */
     int n = T[k].n_fish, s = (int)(rnd() % (unsigned)(n ? n : 1));
+    if (g_prefer_wait && rndf() < 0.6f) for (int q = 0; q < n; q++) { int i = (s + q) % n; fish_t *f = &T[k].fish[i];   /* (SLP 0.4.4: a fish that waits, first) */
+        if (!waits(f) || !progression_fish_swappable(&T[k], i) || !progression_fish_givable(&T[k], i)) continue;
+        if (f->away && link_swap_away_peer(L[k], f->uid) != peer) continue;
+        if (!f->away && (f->door != DOOR_NONE || link_swap_outward(L[k], f->uid))) continue;
+        return i; }
     for (int q = 0; q < n; q++) { int i = (s + q) % n; fish_t *f = &T[k].fish[i];
         if (!progression_fish_swappable(&T[k], i) || !progression_fish_givable(&T[k], i)) continue;
         if (f->away && link_swap_away_peer(L[k], f->uid) != peer) continue;   /* (a third tank: dim) */
@@ -633,6 +755,7 @@ static bool ev_swap_x(int k, int mode, bool cut, uint32_t fa, uint32_t fb) {   /
     int i = swap_pick(k, T[o].uid); if (fa) { i = -1; for (int q = 0; q < T[k].n_fish; q++) if (T[k].fish[q].uid == fa) i = q; }
     if (i < 0) return false;
     uint32_t a = T[k].fish[i].uid;
+    if (waits(&T[k].fish[i])) pw.swaps_w++;
     SWB[k].want_uid = a; SWB[k].want_peer = T[o].uid; sw.asked++;
     for (int n = 0; n < 30 * 5 && SWB[o].in.st != SI_ASKED; n++) { hold_visitors(); frame(); }
     if (SWB[o].in.st != SI_ASKED) return false;
@@ -671,6 +794,52 @@ static bool ev_swap_x(int k, int mode, bool cut, uint32_t fa, uint32_t fb) {   /
     return traded;
 }
 static bool ev_swap(int k, int mode, bool cut) { return ev_swap_x(k, mode, cut, 0, 0); }
+/* SLP 0.4.4: NONE on CHOOSE ONE. An elder of k at home is made READY (the tick's own roll), its READY card comes; the keeper
+   takes NONE (decline), keeps a part, or leaves it READY. A decline: now and then a power cut at once (it was saved with the
+   choice), now and then the wait cut short to minutes (the director's `evo <fish> wait <minutes>`) so it runs out in the soak */
+static void ev_decline(int k) {
+    use(k); tank_t *t = &T[k];
+    int n = t->n_fish, s = (int)(rnd() % (unsigned)(n ? n : 1)), i = -1;
+    for (int q = 0; q < n && i < 0; q++) { int x = (s + q) % n; fish_t *f = &t->fish[x];
+        if (!f->away && f->door == DOOR_NONE && !f->evo && !waits(f) && !f->born_away && progression_newborn() != x) i = x; }
+    if (i < 0) return;
+    fish_t *f = &t->fish[i]; uint32_t uid = f->uid;
+    if (progression_age_s(t, i) < EVO_AGE + 60) { ACT_BEGIN(k); progression_set_age(t, i, EVO_AGE + 60); ACT_END(k); }
+    for (int q = 0; q < 30 * 4; q++) { frame(); use(k); int x = slot_of(k, uid); if (x < 0 || tank_evo_ready(&t->fish[x])) break; }
+    use(k); i = slot_of(k, uid); if (i < 0) return;
+    f = &t->fish[i];
+    if (!tank_evo_ready(f)) { if (f->stage == STAGE_ELDER && !f->evo && !waits(f) && !f->away) { tank_evo_roll(t, f); } }
+    if (!tank_evo_ready(f)) return;
+    run_s(1 + rndf() * 6);                        /* (its READY card comes up and is read) */
+    use(k); i = slot_of(k, uid); if (i < 0) return; f = &t->fish[i];
+    float r = rndf();
+    if (r < 0.12f) { if (progression_evo_keep(t, i, (int)(rnd() % 3))) { pw.keeps++; ulog(ub(uid), "%c KEEP", 'A' + k); } return; }
+    if (r < 0.2f) return;                         /* (LATER: it stays READY) */
+    const uint16_t o0 = f->evo_offer & 0x7fffu;
+    if (!progression_evo_decline(t, i)) { pw.decl_refused++; return; }
+    dw.none_checked++; BOOK(tank_evo_trio_code(f->evo_declined) == tank_evo_trio_code(o0) && tank_evo_trio_code(o0) > 0, "decl-at-none", "tank %c: %08x NONE on %04x kept declined %04x", 'A' + k, uid, o0, f->evo_declined);
+    { ub_t *u0 = ub(uid); u0->decl_none = f->evo_declined; u0->decl_none_valid = true; }
+    pw.declines++; ulog(ub(uid), "%c NONE %.0f s", 'A' + k, f->evo_wait);
+    BOOK(f->evo_wait >= EVO_DECLINE_MIN_S && f->evo_wait <= EVO_DECLINE_MAX_S, "decline-draw", "tank %c: %08x declined, wait %.0f s", 'A' + k, uid, f->evo_wait);
+    BOOK(!progression_dirty(), "decline-not-saved", "tank %c: NONE for %08x not on the flash", 'A' + k, uid);
+    double w0 = f->evo_wait;
+    if (rndf() < 0.25f) {                         /* a power cut right after the HOLD */
+        pw.decl_cut++; ev_reboot_cut(k); use(k); int x = slot_of(k, uid);
+        if (x >= 0) { pw.decl_cut_kept += waits(&T[k].fish[x]); dw.cut_checked++;
+            BOOK(tank_evo_trio_code(T[k].fish[x].evo_declined) == tank_evo_trio_code(o0), "decl-cut", "tank %c: %08x declined %04x, a cut: declined %04x", 'A' + k, uid, o0, T[k].fish[x].evo_declined);
+            BOOK(waits(&T[k].fish[x]) && T[k].fish[x].evo_wait >= w0 - 60 && T[k].fish[x].evo_wait <= w0 + EVO_WAIT_STEP_S + 1, "decline-cut", "tank %c: %08x declined (%.0f s), a cut: wait %.0f s, offer %04x",
+                 'A' + k, uid, w0, T[k].fish[x].evo_wait, T[k].fish[x].evo_offer); }
+    }
+    use(k); int x = slot_of(k, uid);
+    if (x >= 0 && waits(&T[k].fish[x]) && rndf() < 0.6f) { T[k].fish[x].evo_wait = 30 + rndf() * 900; pw.shortened++; }   /* (the director's wait <minutes>) */
+}
+/* SLP 0.4.4: the festive tree bought on both tanks (its bit and its own byte), kept through every reboot of the soak */
+static void buy_trees(void) {
+    for (int k = 0; k < 2; k++) { use(k); if (T[k].sd_unlocks & SD_ITEM_TREE) continue; T[k].sd_balance += SD_PRICE_TREE;
+        snap_t a, b; snap(k, &a);
+        if (progression_buy(&T[k], 12)) pw.tree_bought++; else T[k].sd_balance -= SD_PRICE_TREE;
+        snap(k, &b); BOOK(b.earned == a.earned, "tree-earned", "tank %c: buying the tree moved sd_earned", 'A' + k); }
+}
 static void ev_birth(int k) {
     use(k); if (progression_fish_held(&T[k]) >= POP_CAP || progression_newborn() >= 0) return;
     if (rndf() < 0.3f) T[k].mutate_next = true;
@@ -682,6 +851,7 @@ static void ev_give(int k, bool away);
 static void ev_cross(int k) {                    /* a visitor here courts our best: the fry ours, or its home's */
     use(k); int v = vis_of(k); if (v < 0 || T[k].fry_partner || progression_newborn() >= 0) return;
     uint32_t par = T[k].fish[v].uid;
+    const bool par_waits = waits(&T[k].fish[v]);
     T[k].fry_partner = par; T[k].fry_asked = false; T[k].fry_home_room = -1;
     for (int n = 0; n < 60; n++) { use(k); int w = -1; for (int j = 0; j < N_VISIT_MAX; j++) if (T[k].vis_used[j] && T[k].fish[N_FISH_MAX + j].uid == par) w = N_FISH_MAX + j;
         if (w < 0) return; T[k].fish[w].homeward = false; T[k].vis_since[w - N_FISH_MAX] = T[k].clock; frame(); }
@@ -691,6 +861,7 @@ static void ev_cross(int k) {                    /* a visitor here courts our be
     int n0 = T[k].n_fish; st.cross_try++;
     ACT_BEGIN(k); progression_force_arrival(&T[k]); ACT_END(k);
     if (T[k].fry_give_k >= 0) st.cross_home++; else if (T[k].n_fish > n0) st.cross_kept++;
+    if (par_waits && (T[k].fry_give_k >= 0 || T[k].n_fish > n0)) pw.cross_w_parent++;
     T[k].fry_force = -1;
     if (T[k].fry_give_k >= 0) {                  /* its home: while the fry is still next door, now and then a reboot (P5) or a GIVE of it */
         int o = 1 - k, got = -1;
@@ -723,14 +894,19 @@ static void ev_reboot2(int k, int force_cut) {
     bool cut = force_cut >= 0 ? force_cut == 1 : rndf() < 0.4f;   /* a power cut: what the last 30 s did not save is lost */
     bool saved_ok = !cut && progression_save(&T[k]);
     if (getenv("SEAM_TRACE")) for (int i = 0; i < T[k].n_fish; i++) printf("  trace t=%.2f %c reboot%s (saved %d): slot %d %08x away %d born_away %d newborn %d\n", tsec(), 'A' + k, cut ? " CUT" : "", saved_ok, i, T[k].fish[i].uid, T[k].fish[i].away, T[k].fish[i].born_away, progression_newborn());
+    uint32_t dU[N_FISH_MAX]; uint16_t dD[N_FISH_MAX]; int dn = T[k].n_fish; for (int i = 0; i < dn; i++) { dU[i] = T[k].fish[i].uid; dD[i] = T[k].fish[i].evo_declined; }
     uint32_t uid = T[k].uid;
+    const bool tree0 = (T[k].sd_unlocks & SD_ITEM_TREE) != 0;   /* (SLP 0.4.4: bought, saved at once) */
     for (int i = 0; i < T[k].n_fish; i++) st.reboot_fry_away += T[k].fish[i].born_away && T[k].fish[i].away;
     K[k].booted = true;
     deaf[k] = true; run_s(0.5f);                 /* (dead: hears nothing; the radio drops what it sent) */
     deaf[k] = false;
     boot_tank(k, rnd() | 1, false);
     if (getenv("SEAM_TRACE")) for (int i = 0; i < T[k].n_fish; i++) printf("  trace t=%.2f %c booted: slot %d %08x away %d born_away %d newborn %d\n", tsec(), 'A' + k, i, T[k].fish[i].uid, T[k].fish[i].away, T[k].fish[i].born_away, progression_newborn());
+    if (saved_ok) for (int q = 0; q < dn; q++) for (int i = 0; i < T[k].n_fish; i++) if (T[k].fish[i].uid == dU[q] && T[k].fish[i].stage == STAGE_ELDER) { dw.reboot_decl_checked += dD[q] != 0;
+        BOOK(tank_evo_trio_code(T[k].fish[i].evo_declined) == tank_evo_trio_code(dD[q]) || tank_evo_ready(&T[k].fish[i]), "decl-reboot", "tank %c: %08x declined %04x -> %04x across a saved reboot", 'A' + k, dU[q], dD[q], T[k].fish[i].evo_declined); }
     BOOK(T[k].uid == uid, "reboot-uid", "tank %c came back as %08x", 'A' + k, T[k].uid);
+    BOOK(!tree0 || (T[k].sd_unlocks & SD_ITEM_TREE), "tree-lost-reboot", "tank %c: the festive tree gone after a %s", 'A' + k, cut ? "power cut" : "reboot");
     seed_books(k);
     for (int i = 0; i < T[k].n_fish; i++) {         /* what a power cut rolled back is owed (and may be said, paid) again */
         ub_t *u = ub(T[k].fish[i].uid); fish_t *f = &T[k].fish[i];
@@ -1203,6 +1379,237 @@ static int case_swap_cut_inside(void) {
         for (int d = 0; d < 14; d++) printf(" %s", tab[who][d]); printf("\n"); }
     return bad;
 }
+/* SLP 0.4.4 (Discord 11-28, iamsebastijan; release-0.4.4.md "To test ourselves"): a tank at six fish - on the big screens, under
+   their cap of ten - is given a fish. Every receiver count from 2 to POP_CAP - 1: asked, accepted, arrived */
+static int case_six_gift(void) {
+    int bad = 0;
+    for (int nb = 2; nb < POP_CAP; nb++) {
+        wipe_dirs();
+        for (int k = 0; k < 2; k++) boot_tank(k, 0x6600u + (uint32_t)k * 31 + (uint32_t)nb * 7, true);
+        for (int q = 0; q < 2; q++) add_adult_gift(0, 0x6610u + (uint32_t)q + (uint32_t)nb * 3, 0x2323u * (uint32_t)(q + 1));   /* A: four, so one may go */
+        for (int q = 0; T[1].n_fish < nb && q < 12; q++) add_adult_gift(1, 0x6630u + (uint32_t)q + (uint32_t)nb * 13, 0x4545u * (uint32_t)(q + 1));
+        for (int k = 0; k < 2; k++) { use(k); seed_books(k); for (int i = 0; i < T[k].n_fish; i++) { progression_set_age(&T[k], i, STAGE_ADULT_AGE + 60); T[k].fish[i].trust = 7; T[k].fish[i].door_seen = T[k].clock + 1e5; } }
+        relink(); run_s(10);
+        use(0); int i = home_ok(0, true); if (i < 0) { printf("  S12: FAIL staging (nothing givable)\n"); bad++; continue; }
+        uint32_t uid = T[0].fish[i].uid;
+        use(1); bool full = !progression_fry_room(&T[1]); int held = progression_fish_held(&T[1]);
+        use(0); bool peer_full = link_peer_full(L[0], T[1].uid);
+        G[0].want_uid = uid; G[0].want_door = GIFT_DOOR_ANY; G[0].want_peer = 0;
+        bool asked = false; for (int n = 0; n < 30 * 8 && !asked; n++) { frame(); asked = G[1].ask.on; }
+        if (asked) { run_s(2); use(1); G[1].ask.answer = 1; }
+        for (int n = 0; n < 30 * 40 && slot_of(1, uid) < 0; n++) { hold_visitors(); frame(); }
+        use(0); int said = G[0].said_uid == uid ? G[0].said_reason : -1;
+        printf("  S12: B holds %d (fish %d, cap %d, fry room %d, beacon FULL %d): GIVE from A asked %d, arrived %d, A's card said %d\n", held, T[1].n_fish, POP_CAP, !full, peer_full, asked, slot_of(1, uid) >= 0, said);
+        if (!full && slot_of(1, uid) < 0) { printf("  S12: FINDING: a gift to a tank with room (%d of %d) did not arrive\n", held, POP_CAP); bad++; }
+    }
+    return bad;
+}
+/* SLP 0.4.4: NONE in every slot of a full tank (the big screens' fish 7..10 ride in the save's tail, evo_w_t), then a reboot and a
+   power cut: the wait comes back rounded up, never shorter, never gone; the fish never READY at the boot */
+static int case_wait_slots(void) {
+    int bad = 0;
+    two_full_tanks(0x7300u);
+    for (int i = 0; i < T[0].n_fish; i++) {
+        use(0); tank_t *t = &T[0]; fish_t *f = &t->fish[i];
+        if (f->away || f->door != DOOR_NONE) continue;
+        progression_set_age(t, i, EVO_AGE + 60); progression_tick(t, 0.01f);
+        if (!tank_evo_ready(f)) tank_evo_roll(t, f);
+        if (!progression_evo_decline(t, i)) { printf("  S13: slot %d: NONE refused\n", i); continue; }
+    }
+    use(0); double w0[N_FISH_MAX]; uint32_t u0[N_FISH_MAX]; int n0 = T[0].n_fish;
+    for (int i = 0; i < n0; i++) { w0[i] = T[0].fish[i].evo_wait; u0[i] = T[0].fish[i].uid; }
+    for (int cut = 0; cut < 2; cut++) {
+        ev_reboot2(0, cut); use(0);
+        int ok = 0, n = 0;
+        for (int i = 0; i < n0; i++) { int x = slot_of(0, u0[i]); if (x < 0 || w0[i] <= 0) continue; n++;
+            double w = T[0].fish[x].evo_wait;
+            bool good = w >= w0[i] - 120 && w <= w0[i] + EVO_WAIT_STEP_S + 1 && !tank_evo_ready(&T[0].fish[x]);
+            ok += good;
+            if (!good) { printf("  S13: FINDING: slot %d (%08x) waited %.0f s, after a %s %.0f s, READY %d\n", i, u0[i], w0[i], cut ? "power cut" : "reboot", w, tank_evo_ready(&T[0].fish[x])); bad++; }
+            w0[i] = w; }
+        printf("  S13: %d fish declined in a tank of %d (cap %d): after a %s, %d of %d waits back whole\n", n, T[0].n_fish, POP_CAP, cut ? "power cut" : "reboot", ok, n);
+        if (n < POP_CAP - 1) { printf("  S13: FAIL staging: only %d fish declined (want %d or more: a full tank)\n", n, POP_CAP - 1); bad++; }
+    }
+    return bad;
+}
+/* ---- LK (0.4.4 audit r1): a big screen at six fish taking a gift; the decline wait and a 0.4.2 / 0.4.3 partner ---- */
+static int lk_find(int k, uint32_t uid) { for (int i = 0; i < T[k].n_fish; i++) if (T[k].fish[i].uid == uid) return i; return -1; }
+static int lk_give(int k, int i, float wait_s, int *said) {   /* 1 = arrived next door, 0 = asked but refused/none, -1 = never asked */
+    use(k); int o = 1 - k; uint32_t u = T[k].fish[i].uid; *said = -1;
+    G[k].want_uid = u; G[k].want_door = GIFT_DOOR_ANY; G[k].want_peer = 0;
+    bool asked = false;
+    for (int n = 0; n < 30 * 8; n++) { frame(); use(o); if (G[o].ask.on) { asked = true; break; } use(k); if (G[k].said_uid == u && G[k].said_until > T[k].clock) { *said = G[k].said_reason; break; } }
+    if (!asked) { use(k); if (*said < 0 && G[k].said_uid == u) *said = G[k].said_reason; return -1; }
+    use(o); G[o].ask.answer = 1;
+    for (int n = 0; n < (int)(wait_s * 30); n++) { frame(); use(o); if (lk_find(o, u) >= 0) return 1; }
+    use(k); if (G[k].said_uid == u) *said = G[k].said_reason;
+    return 0;
+}
+static int case_lk_a(void) {   /* LK-A (told, in make check): a big screen at six fish takes a gift; KEEP AT LEAST TWO; at the cap: never over */
+    int bad = 0, said;
+    if (POP_CAP <= 6) { printf("  LK-A: a pocket tank's cap is %d: the big screens' case only (S12 asks every count here)\n", POP_CAP); return 0; }
+    /* LK-A: B (the big screen) at six fish; A (the giver) at three */
+    wipe_dirs();
+    for (int k = 0; k < 2; k++) boot_tank(k, 0x4400u + (uint32_t)k * 13, true);
+    for (int k = 0; k < 2; k++) { use(k); for (int i = 0; i < T[k].n_fish; i++) progression_set_age(&T[k], i, STAGE_ADULT_AGE + 60); }
+    for (int j = 0; T[1].n_fish < 6 && j < 20; j++) add_adult_gift(1, 950 + j, 0x13570000u + j);
+    add_adult_gift(0, 990, 0x24680000u);
+    for (int k = 0; k < 2; k++) { use(k); for (int i = 0; i < T[k].n_fish; i++) T[k].fish[i].door_seen = T[k].clock + 36000; drain_welcomes(&T[k]); }
+    relink(); run_s(5);
+    use(1); printf("  LK-A: POP_CAP %d; B %d fish (held %d, fry_room %d), A %d fish; doors %d/%d\n", POP_CAP, T[1].n_fish, progression_fish_held(&T[1]), progression_fry_room(&T[1]), T[0].n_fish, T[0].door_open[LINK_RIGHT], T[1].door_open[LINK_LEFT]);
+    use(0); int gi = home_ok(0, true);
+    if (gi < 0) { printf("  LK-A: FAIL no givable fish in A\n"); return 1; }
+    int r = lk_give(0, gi, 60, &said);
+    use(1); printf("  LK-A: A (3 fish) gives one to B (6 fish): %s (said %d); B now %d fish, A %d\n", r > 0 ? "ARRIVED" : r == 0 ? "asked, never arrived" : "never asked", said, T[1].n_fish, T[0].n_fish);
+    if (POP_CAP > 6 && r <= 0) { printf("  LK-A: FINDING: a tank at six fish under a cap of %d refused a gift\n", POP_CAP); bad++; }
+    /* ... A now at two: KEEP AT LEAST TWO (the giver's own rule) */
+    use(0); int g2 = -1; for (int i = 0; i < T[0].n_fish; i++) if (!T[0].fish[i].away) g2 = i;
+    printf("  LK-A: A at %d fish: fish %d givable %d (keeps-two %d)\n", T[0].n_fish, g2, g2 >= 0 && progression_fish_givable(&T[0], g2), g2 >= 0 && progression_keeps_two(&T[0], g2));
+    if (T[0].n_fish <= 2 && g2 >= 0 && progression_keeps_two(&T[0], g2)) { printf("  LK-A: FINDING: a tank of two may give one (KEEP AT LEAST TWO)\n"); bad++; }
+    /* ... B filled to its cap: FULL */
+    for (int j = 0; T[1].n_fish < POP_CAP && j < 20; j++) add_adult_gift(1, 970 + j, 0x35790000u + j);
+    add_adult_gift(0, 991, 0x24680001u); add_adult_gift(0, 992, 0x24680002u);
+    for (int k = 0; k < 2; k++) { use(k); for (int i = 0; i < T[k].n_fish; i++) T[k].fish[i].door_seen = T[k].clock + 36000; drain_welcomes(&T[k]); }
+    run_s(3);
+    use(0); gi = home_ok(0, true);
+    r = gi >= 0 ? lk_give(0, gi, 30, &said) : -2;
+    use(1); printf("  LK-A: B at its cap (%d): gift %s (said %d: 3 = FULL?)\n", T[1].n_fish, r > 0 ? "ARRIVED (OVER THE CAP)" : r == 0 ? "asked, refused" : "never asked", said);
+    if (r > 0) { printf("  LK-A: FINDING: a full tank took a gift\n"); bad++; }
+    return bad;
+}
+static int case_lk_b(void) {   /* LK-B: a waiting fish GIVEN to a 0.4.2 tank (LK-1 / SLP-1 / PE-L1: red in r1, fixed in RC9 - a told case since r2) */
+    int bad = 0, said, r;
+    /* LK-B: a declined paragon (the wait) given to a 0.4.2 tank (link_test_as_042 on B) vs a READY one */
+    wipe_dirs();
+    for (int k = 0; k < 2; k++) boot_tank(k, 0x4500u + (uint32_t)k * 13, true);
+    use(1); printf("  LK-B: B fresh: %d fish\n", T[1].n_fish);
+    use(1); link_test_as_042(L[1], true);
+    for (int j = 0; j < 2; j++) add_adult_gift(0, 960 + j, 0x46800000u + j);
+    use(0);
+    for (int i = 0; i < T[0].n_fish; i++) { progression_set_age(&T[0], i, STAGE_ADULT_AGE + 60); T[0].fish[i].door_seen = T[0].clock + 36000; }
+    drain_welcomes(&T[0]);
+    int wi = 0, ri = 1;
+    progression_set_age(&T[0], wi, EVO_AGE + 60); progression_set_age(&T[0], ri, EVO_AGE + 60);
+    T[0].fish[wi].stage = T[0].fish[ri].stage = STAGE_ELDER;
+    tank_evo_roll(&T[0], &T[0].fish[wi]); tank_evo_roll(&T[0], &T[0].fish[ri]);
+    bool rdy = tank_evo_ready(&T[0].fish[wi]) && tank_evo_ready(&T[0].fish[ri]);
+    bool dec = progression_evo_decline(&T[0], wi);
+    printf("  LK-B: both READY %d; declined %d (wait %.1f h); needs_new: waiting %d, READY %d\n", rdy, dec, T[0].fish[wi].evo_wait / 3600, progression_fish_needs_new(&T[0], wi), progression_fish_needs_new(&T[0], ri));
+    uint32_t wu = T[0].fish[wi].uid, ru = T[0].fish[ri].uid;
+    int nq0 = notice_pending();
+    relink(); run_s(4);
+    use(0); const notice_t *nt = notice_current();
+    { int seen[16] = {0}; for (int n = 0; n < 30 * 40; n++) { frame(); use(0); const notice_t *x = notice_current(); if (x && x->kind < 16) seen[x->kind]++; }
+      printf("  LK-B: A's notices over 40 s (frames up, by kind):"); for (int q = 0; q < 16; q++) if (seen[q]) printf(" %d:%d", q, seen[q]); printf("\n"); }
+    printf("  LK-B: A linked to a 0.4.2 tank: notices queued %d -> %d, up now: kind %d (OLD_PARTNER %d)\n", nq0, notice_pending(), nt ? nt->kind : -1, NOTICE_OLD_PARTNER);
+    use(0); ri = lk_find(0, ru);
+    r = lk_give(0, ri, 40, &said);
+    printf("  LK-B: the READY elder to the 0.4.2 tank: %s (said %d; GIFT_SAID_OLD %d)\n", r > 0 ? "ARRIVED" : r == 0 ? "asked, not arrived" : "never asked", said, GIFT_SAID_OLD);
+    use(0); wi = lk_find(0, wu);
+    double w0 = wi >= 0 ? T[0].fish[wi].evo_wait : -1;
+    r = lk_give(0, wi, 60, &said);
+    use(1); int bi = lk_find(1, wu);
+    printf("  LK-B: the WAITING elder (%.1f h left) to the 0.4.2 tank: %s (said %d)%s\n", w0 / 3600, r > 0 ? "ARRIVED" : r == 0 ? "asked, not arrived" : "never asked", said,
+           r > 0 ? " - a real 0.4.2 tank has no paragon word: the wait is gone there" : "");
+    if (r > 0) { printf("  LK-B: FAIL (LK-1 back): a waiting fish goes to a 0.4.2 tank where a READY one may not\n"); bad++; }
+    (void)bi;
+    return bad;
+}
+
+/* ---- LK round 2 (0.4.4 audit r2, DW-3): what the keeper sees giving a waiting fish to a 0.4.2 tank, and mid-gift ---- */
+#include "render.h"
+static void lk2_stage(void) {
+    wipe_dirs();
+    for (int k = 0; k < 2; k++) boot_tank(k, 0x4700u + (uint32_t)k * 17, true);
+    use(1); link_test_as_042(L[1], true);
+    for (int j = 0; j < 3; j++) add_adult_gift(0, 970 + j, 0x46900000u + j);
+    use(0);
+    for (int i = 0; i < T[0].n_fish; i++) { progression_set_age(&T[0], i, STAGE_ADULT_AGE + 60); T[0].fish[i].door_seen = T[0].clock + 36000; }
+    drain_welcomes(&T[0]);
+    relink(); run_s(4);
+}
+static const char *lk2_step(int s) { static const char *N[] = { "OFF", "CONFIRM", "PICK", "ASKING", "SAID", "WHY" }; return s >= 0 && s <= 5 ? N[s] : "other"; }
+static int case_lk_c(void) {
+    int bad = 0;
+    lk2_stage();
+    use(0);
+    int wi = 0, pi = 1;
+    progression_set_age(&T[0], wi, EVO_AGE + 60); T[0].fish[wi].stage = STAGE_ELDER;
+    tank_evo_roll(&T[0], &T[0].fish[wi]);
+    bool dec = progression_evo_decline(&T[0], wi);
+    /* C1: the keeper taps GIVE on the waiting fish (only a 0.4.2 tank linked) */
+    render_give_modal_close();
+    render_give_tap(&T[0], wi);
+    int st = render_give_modal_step(&T[0]);
+    printf("  LK-C1: waiting fish (declined %d, wait %.1f h, door L %d R %d): GIVE tapped -> modal %s \"%s\"; ask on B %d\n", dec, T[0].fish[wi].evo_wait / 3600,
+           T[0].door_open[0], T[0].door_open[1], lk2_step(st), render_give_modal_line(&T[0]), G[1].ask.on);
+    if (st != RENDER_GM_WHY || strcmp(render_give_modal_line(&T[0]), "THEIR TANK NEEDS AN UPDATE")) { printf("  LK-C1: FAIL: the keeper is not told THEIR TANK NEEDS AN UPDATE\n"); bad++; }
+    render_give_modal_close();
+    /* C1b: a plain elder for comparison */
+    render_give_tap(&T[0], pi); st = render_give_modal_step(&T[0]);
+    printf("  LK-C1b: plain adult: modal %s \"%s\"\n", lk2_step(st), render_give_modal_line(&T[0]));
+    render_give_modal_close();
+    /* C2: mid-gift. A plain elder (nothing rolled) is asked for by the 0.4.2 tank and accepted; once it is leaving, it is
+       rolled READY and its keeper taps NONE (the wait). It must stay home: GIFT_SAID_OLD, nothing arrives over there */
+    use(0);
+    int mi = 2; uint32_t mu = T[0].fish[mi].uid;
+    T[0].fish[mi].stage = STAGE_ELDER; T[0].fish[mi].evo = 0; T[0].fish[mi].evo_offer = 0; T[0].fish[mi].evo_wait = 0;
+    progression_set_age(&T[0], mi, EVO_AGE - 3600);     /* (too young to roll on its own) */
+    printf("  LK-C2: mid-gift elder needs_new %d before the ask; B %d fish\n", progression_fish_needs_new(&T[0], mi), T[1].n_fish);
+    G[0].want_uid = mu; G[0].want_door = GIFT_DOOR_ANY; G[0].want_peer = 0;
+    bool asked = false, leaving = false; int n;
+    for (n = 0; n < 30 * 8; n++) { frame(); use(1); if (G[1].ask.on) { asked = true; break; } }
+    use(1); if (asked) G[1].ask.answer = 1;
+    for (n = 0; n < 30 * 8 && asked; n++) { frame(); use(0); if (G[0].leaving_uid == mu) { leaving = true; break; } }
+    use(0); mi = lk_find(0, mu);
+    int bnarr = (use(1), G[1].n_arr); use(0);
+    printf("  LK-C2: asked %d, leaving %d (after %d frames), B ARRIVING notes %d, fish door %d\n", asked, leaving, n, bnarr, mi >= 0 ? T[0].fish[mi].door : -9);
+    if (leaving && mi >= 0) {
+        progression_set_age(&T[0], mi, EVO_AGE + 60);
+        tank_evo_roll(&T[0], &T[0].fish[mi]);
+        bool d2 = progression_evo_decline(&T[0], mi);
+        printf("  LK-C2: on its way out: READY->NONE declined %d, wait %.1f h, needs_new %d\n", d2, T[0].fish[mi].evo_wait / 3600, progression_fish_needs_new(&T[0], mi));
+    }
+    int arrived = 0;
+    for (n = 0; n < 30 * 40; n++) { frame(); use(1); if (lk_find(1, mu) >= 0) { arrived = 1; break; } }
+    use(0); mi = lk_find(0, mu);
+    char line[64] = "";
+    printf("  LK-C2: after 40 s: home %d (wait %.1f h, door %d), leaving_uid %d, said %d (OLD %d); B has it %d, B fish %d, B ARRIVING notes %d, B ask.on %d; A GIVEN notes %d\n",
+           mi >= 0, mi >= 0 ? T[0].fish[mi].evo_wait / 3600 : -1, mi >= 0 ? T[0].fish[mi].door : -9, G[0].leaving_uid == mu, G[0].said_uid == mu ? G[0].said_reason : -1, GIFT_SAID_OLD,
+           arrived, T[1].n_fish, G[1].n_arr, G[1].ask.on, G[0].n_given);
+    (void)line;
+    if (!asked || !leaving) { printf("  LK-C2: FAIL: (the staging) the 0.4.2 tank never asked / the gift never left (asked %d, leaving %d): C2 tests nothing\n", asked, leaving); bad++; }
+    if (arrived || mi < 0) { printf("  LK-C2: FAIL: a fish that took a wait on its way out still left for the 0.4.2 tank\n"); bad++; }
+    if (G[1].n_arr) { printf("  LK-C2: FAIL: the 0.4.2 tank still holds an ARRIVING note (a place held for a fish that never comes)\n"); bad++; }
+    if (G[0].n_given) { printf("  LK-C2: FAIL: A holds a GIVEN note for a fish it kept\n"); bad++; }
+    /* C3: the wait just over, the light off (no roll yet): the declined three are held, needs_new is false */
+    use(0); wi = lk_find(0, T[0].fish[wi].uid);
+    if (wi >= 0) {
+        T[0].fish[wi].evo_wait = 1.0;
+        T[0].light_override = true; T[0].light_on = false;
+        run_s(3); use(0);
+        printf("  LK-C3: wait over, light off: wait %.1f s, offer %04x, declined %04x, needs_new %d (GIVE to a 0.4.2 tank %s)\n",
+               T[0].fish[wi].evo_wait, T[0].fish[wi].evo_offer, T[0].fish[wi].evo_declined, progression_fish_needs_new(&T[0], wi),
+               progression_fish_needs_new(&T[0], wi) ? "refused" : "allowed: the declined three are lost there");
+    }
+
+    /* C4: the same waiting fish, B now 0.4.4: what arrives (the wait's step, rounded up; no carry, no declined three) */
+    use(0); T[0].light_override = false; T[0].light_on = true;
+    {   int xi = -1; for (int i = 0; i < T[0].n_fish && xi < 0; i++) if (T[0].fish[i].uid != mu && progression_fish_givable(&T[0], i)) xi = i;
+        if (xi >= 0) {
+            progression_set_age(&T[0], xi, EVO_AGE + 60); T[0].fish[xi].stage = STAGE_ELDER; T[0].fish[xi].evo = 0; T[0].fish[xi].evo_offer = 0; T[0].fish[xi].evo_wait = 0;
+            tank_evo_roll(&T[0], &T[0].fish[xi]); progression_evo_decline(&T[0], xi);
+            T[0].fish[xi].evo_wait -= 200;              /* (a part of a step run down) */
+            const double w0 = T[0].fish[xi].evo_wait; const uint16_t d0 = T[0].fish[xi].evo_declined; const uint32_t xu = T[0].fish[xi].uid;
+            use(1); link_test_as_042(L[1], false); relink(); run_s(4);
+            use(0); xi = lk_find(0, xu); int said; int r = xi >= 0 ? lk_give(0, xi, 60, &said) : -2;
+            use(1); int bi = lk_find(1, xu);
+            printf("  LK-C4: waiting fish (%.0f s, declined %04x) to a 0.4.4 tank: %s; there: wait %.0f s (+%.0f), declined %04x, READY %d\n", w0, d0,
+                   r > 0 ? "ARRIVED" : "not given", bi >= 0 ? T[1].fish[bi].evo_wait : -1, bi >= 0 ? T[1].fish[bi].evo_wait - w0 : 0, bi >= 0 ? T[1].fish[bi].evo_declined : 0, bi >= 0 && tank_evo_ready(&T[1].fish[bi]));
+        }
+    }
+    return bad;
+}
 int selftest_seam(void) {
     const char *seed_s = getenv("SEAM_SEED"); rs = seed_s ? (uint32_t)strtoul(seed_s, NULL, 0) : 0x5ea11u;
     const char *ev_s = getenv("SEAM_EVENTS"); int events = ev_s ? atoi(ev_s) : 1400;
@@ -1221,6 +1628,10 @@ int selftest_seam(void) {
     if (getenv("SEAM_NO_GATES")) g_gates = false;
     printf("selftest-seam: two progressions, %lu + %lu bytes swapped per tank\n", NB, ND);
     int found = 0;
+    if (getenv("SEAM_LK2")) { found = case_lk_c(); printf("selftest-seam: LK-C (audit r2) only: %d\n", found); return found ? 1 : 0; }
+    if (getenv("SEAM_ONLY_LKB")) { found = case_lk_b(); printf("selftest-seam: LK-B only: %d\n", found); return found ? 1 : 0; }
+    if (getenv("SEAM_ONLY_S13")) { int r = case_wait_slots(); printf("selftest-seam: S13 only: %d\n", r); return r; }
+    if (getenv("SEAM_ONLY_S10")) { int r = case_swap_grew_visiting(); printf("selftest-seam: S10 only: %d\n", r); return r; }
     if (!getenv("SEAM_NO_CASES")) { found += case_stale_born_away(); found += case_bond_stall();
         found += case_gift_passport();
         found += case_bond_give();
@@ -1229,6 +1640,11 @@ int selftest_seam(void) {
         found += case_dance_loop();
         found += case_fry_home_cut();
         if (!getenv("SEAM_NO_SWAP_CASES")) { found += case_swap_cards(); found += case_swap_sale_books(); found += case_swap_grew_visiting(); if (getenv("SEAM_SWAP_CUTS")) found += case_swap_cut_inside(); }   /* (SLP 0.4.3) */
+        if (!getenv("SEAM_NO_SIX")) found += case_six_gift();   /* (SLP 0.4.4 audit r1: S12, a gift to a tank at every count to POP_CAP - 1; on by default since the audit, SEAM_NO_SIX=1 skips S12, S13 and LK-A) */
+        if (!getenv("SEAM_NO_SIX")) found += case_wait_slots();   /* (SLP 0.4.4 audit r1: S13, NONE in every slot of a full tank, a reboot and a cut) */
+        if (!getenv("SEAM_NO_SIX")) found += case_lk_a();   /* (LK 0.4.4 audit r1: LK-S1, the Home Tank at six fish) */
+        if (!getenv("SEAM_NO_LK")) found += case_lk_b();   /* (LK 0.4.4 audit r1: LK-B, a waiting fish GIVEN to a 0.4.2 tank - FINDING LK-1, fixed in RC9: in make check since r2) */
+        if (!getenv("SEAM_NO_LK")) found += case_lk_c();   /* (LK 0.4.4 audit r2: C1 the GIVE card for a waiting fish and a 0.4.2 tank, C2 NONE taken while the gift is leaving; C3, C4 print) */
         printf("selftest-seam: the told cases: %d finding(s)\n", found); caps = 0; un = 0; memset(K, 0, sizeof K); memset(&st, 0, sizeof st); memset(&sw, 0, sizeof sw); cen = 0; nk = 0; fails = 0; memset(kcount, 0, sizeof kcount);
         for (int k = 0; k < 2; k++) { char cmd[700]; snprintf(cmd, sizeof cmd, "rm -rf '%s' && mkdir -p '%s/frame'", dirs[k], dirs[k]); (void)system(cmd); }
         cold(0); cur = -1; memcpy(CB[0], PB, NB); if (ND) memcpy(CD[0], PD, ND); }
@@ -1244,10 +1660,14 @@ int selftest_seam(void) {
     for (int k = 0; k < 2; k++) { use(k); for (int i = 0; i < T[k].n_fish; i++) { progression_set_age(&T[k], i, STAGE_ADULT_AGE + 60); T[k].fish[i].trust = 7; } }
     relink(); run_s(15);
     use(0); BOOK(T[0].door_open[LINK_RIGHT], "link", "the doors did not open");
+    if (getenv("SEAM_DECLINE")) { g_prefer_wait = 1; buy_trees(); }   /* (SLP 0.4.4) */
+    if (getenv("SEAM_FILL")) { int fill = atoi(getenv("SEAM_FILL")); for (int k = 0; k < 2; k++) for (int q = 0; T[k].n_fish < fill && q < 20; q++) add_adult_gift(k, 0x7700u + (uint32_t)(k * 40 + q), 0x5151u * (uint32_t)(k * 21 + q + 1));
+        for (int k = 0; k < 2; k++) { use(k); seed_books(k); for (int i = 0; i < T[k].n_fish; i++) { if (progression_age_s(&T[k], i) < STAGE_ADULT_AGE) progression_set_age(&T[k], i, STAGE_ADULT_AGE + 60); T[k].fish[i].trust = 7; } } run_s(5); }
     for (int e = 0; e < events; e++) {
         int k = (int)(rnd() & 1);
         float r = rndf();
-        if      (r < 0.20f) ev_visit(k);
+        if (getenv("SEAM_DECLINE") && rndf() < 0.14f) ev_decline(k);   /* (SLP 0.4.4: NONE, KEEP or LATER on an elder made READY) */
+        else if (r < 0.20f) ev_visit(k);
         else if (r < 0.27f) ev_home(k);
         else if (r < 0.30f) ev_deport(k);
         else if (r < 0.42f) ev_give(k, false);
@@ -1272,6 +1692,10 @@ int selftest_seam(void) {
     for (int i = 0; i < un; i++) if (U[i].owed && U[i].home >= 0) {
         int k = U[i].home; bool away = false; for (int q = 0; q < T[k].n_fish; q++) if (T[k].fish[q].uid == U[i].uid) away = T[k].fish[q].away;
         if (!away) BOOK(U[i].welcomes == 1, "welcome-count", "%08x (tank %c) welcomed %d times:%s", U[i].uid, 'A' + k, U[i].welcomes, U[i].log);
+    }
+    for (int i = 0; i < un; i++) if (U[i].reoffer_pending && U[i].home == U[i].reoffer_tank && tsec() - U[i].reoffer_at > 60) {   /* SLP 0.4.4: READY again, its card came */
+        int k = U[i].home, x = slot_of(k, U[i].uid);
+        if (x >= 0 && !T[k].fish[x].away && tank_evo_ready(&T[k].fish[x])) BOOK(0, "reoffer-no-card", "%08x (tank %c) READY again %.0f s ago, no READY TO EVOLVE card:%s", U[i].uid, 'A' + k, tsec() - U[i].reoffer_at, U[i].log);
     }
     for (int i = 0; i < un; i++) if (U[i].gone_since > 0 && !U[i].sold) {   /* every fish that left a roster, not sold, is in one again */
         bool any = false; for (int k = 0; k < 2; k++) for (int q = 0; q < T[k].n_fish; q++) any |= T[k].fish[q].uid == U[i].uid;
@@ -1302,6 +1726,13 @@ int selftest_seam(void) {
            st.stale_mate, st.stall_frames, st.given_away_born, st.churn, st.notice_churn, st.reboot_fry_away);
     printf("selftest-seam SLP swaps: asked %d, picked %d, last yes %d, traded %d, NO THANKS %d, last NO %d, cut mid-trade %d, partner not full %d; swap departures that called a staged fry off %d, moved the fry wait %d; fish cards checked %d, not earned here %d; swaps of a pair fish %d\n",
            sw.asked, sw.picked, sw.last_yes, sw.traded_i, sw.no_thanks, sw.last_no, sw.cut_mid, sw.not_full, sw.staged_called_off, sw.sale_need_moved, sw.cards_checked, sw.bogus_cards, sw.pair_swapped);
+    printf("selftest-seam SLP 0.4.4 paragon wait: NONE %d (refused %d; cut at once %d, still waiting after %d), KEEP %d, shortened %d, waits run out %d (READY again %d, its card %d), READY cards %d; GIVE of one waiting %d, SWAP %d, visits %d;\n"
+           "  arrivals waiting %d (checked against the wait they left with %d); cross fry with a waiting visitor parent %d; frames a fish waited %d (sparkling in its last hour %d, its wait frozen next door %ld); trees bought %d\n",
+           pw.declines, pw.decl_refused, pw.decl_cut, pw.decl_cut_kept, pw.keeps, pw.shortened, pw.expired, pw.reoffer_ready, pw.reoffer_cards, pw.ready_cards, pw.gives_w, pw.swaps_w, pw.visits_w, pw.arrived_w, pw.arrived_checked,
+           pw.cross_w_parent, pw.frames_waiting, pw.sparkle_last_hour, pw.wait_frames_away, pw.tree_bought);
+    printf("selftest-seam SLP r2 declined three: NONE checked %d, cuts %d, frames a fish held them %ld, re-offers checked %d (fallback repeats %d), arrivals checked %d, saved reboots checked %d\n",
+           dw.none_checked, dw.cut_checked, dw.frames_decl, dw.reoffer_checked, dw.reoffer_repeat_ok_fallback, dw.arrivals_decl_checked, dw.reboot_decl_checked);
+    for (int k = 0; k < 2; k++) { use(k); printf("  tank %c at the end: %d fish, cap %d, tree %d, unlocks %08x\n", 'A' + k, T[k].n_fish, POP_CAP, !!(T[k].sd_unlocks & SD_ITEM_TREE), T[k].sd_unlocks); }
     for (int q = 0; q < nk; q++) printf("  [%s] x%d\n", kname[q], kcount[q]);
     printf("selftest-seam: %s (%d book failures, %d cap, %d swim, %d told-case findings)\n", fails || caps || swim_hooks || found ? "FAILED" : "PASS", fails, caps, swim_hooks, found);
     return fails || caps || swim_hooks || found ? 1 : 0;

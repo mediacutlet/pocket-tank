@@ -96,6 +96,11 @@ bool battery_take_save(bat_t *b);       /* true once when h should be written: c
 void battery_clock_owed(bat_t *b, bool owed);
 void battery_clock_moved(bat_t *b, int64_t delta_s, int how);
 void battery_clock_unknown(bat_t *b);
+/* (0.4.4) a sync set the clock to now_unix, from was_unix (0 = it had stopped: not known). An edge stamped AFTER now was
+ * taken on a clock that ran ahead (C1704: the line hid itself, its stamp in the clock's future, until the clock caught up
+ * and then read short): it moves back with the step if that places it, else it is dropped. Otherwise as before: moved as
+ * BAT_CLOCK_PAID with a known step, battery_clock_unknown without one. */
+void battery_clock_synced(bat_t *b, int64_t now_unix, int64_t was_unix);
 void battery_info(const bat_t *b, int64_t now_unix, int pct, int mv, int state, bat_info_t *out);
 /* "45M", "2H 15M", "3D 4H" (minutes; < 0 = "-") */
 void battery_fmt_dur(char *buf, int n, int min);

@@ -187,13 +187,16 @@ static int selftest_decline(void) {
     if (setup_evo_phase(&tank) != SETUP_EVO_CHOOSE || f->evo_offer != three || f->evo_wait) DC_FAIL("D6: BACK: phase %d offer %04x (was %04x) wait %.0f", setup_evo_phase(&tank), f->evo_offer, three, f->evo_wait);
     {   /* (integration review) NONE answers over its whole face: its edge pixels, corners included; LATER's and KEEP THIS's own
            edge pixels stay theirs; the gaps split 3 + 3 */
+        /* (this fork: the probes stand at evo_hit's slops through UI(), upstream's 9, 3 and 4 px on its boards - the labels'
+           3 px are theirs. On a 320 x 240 board NONE's slop is UI(10), 7 px, above and below, and the gaps are UI(6), 4 px, split
+           2 + 2: upstream's 9 px fell on a tile above NONE and on nothing below it, its 3 px to the side on LATER and KEEP THIS) */
         const float cy = EVP_BTN_Y + EVP_BTN_H / 2, x0 = EVP_NONE_X, x1 = EVP_NONE_X + EVP_NONE_W - 1, y0 = EVP_BTN_Y, y1 = EVP_BTN_Y + EVP_BTN_H - 1;
         const struct { float x, y; int want; const char *what; } hp[] = {
             { x0, cy, SETUP_HIT_NONE, "NONE's left edge" }, { x1, cy, SETUP_HIT_NONE, "NONE's right edge" },
             { x0, y0, SETUP_HIT_NONE, "NONE's top left" }, { x1, y1, SETUP_HIT_NONE, "NONE's bottom right" },
-            { x0, y0 - 9, SETUP_HIT_NONE, "just above NONE" }, { x1, y1 + 9, SETUP_HIT_NONE, "just below NONE" },
-            { x0 - 3, cy, SETUP_HIT_NONE, "NONE's 3 px left" }, { x1 + 3, cy, SETUP_HIT_NONE, "NONE's 3 px right" },
-            { x0 - 4, cy, SETUP_HIT_BACK, "the gap's LATER half" }, { x1 + 4, cy, SETUP_HIT_NEXT, "the gap's KEEP half" },
+            { x0, y0 - (UI(10) - 1), SETUP_HIT_NONE, "just above NONE" }, { x1, y1 + (UI(10) - 1), SETUP_HIT_NONE, "just below NONE" },
+            { x0 - UI(6) / 2, cy, SETUP_HIT_NONE, "NONE's 3 px left" }, { x1 + UI(6) / 2, cy, SETUP_HIT_NONE, "NONE's 3 px right" },
+            { x0 - UI(6) / 2 - 1, cy, SETUP_HIT_BACK, "the gap's LATER half" }, { x1 + UI(6) / 2 + 1, cy, SETUP_HIT_NEXT, "the gap's KEEP half" },
             { EVP_BACK_X + EVP_BACK_W - 1, cy, SETUP_HIT_BACK, "LATER's right edge" }, { EVP_KEEP_X, cy, SETUP_HIT_NEXT, "KEEP THIS's left edge" },
         };
         for (unsigned k = 0; k < sizeof hp / sizeof hp[0]; k++) {

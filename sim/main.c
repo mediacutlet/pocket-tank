@@ -2997,8 +2997,8 @@ static long saves_read(uint8_t *buf, size_t max) {
  * with a world). A CYD's own save never has a spot past 320 - its pieces are
  * clamped to its floor - so on the board this never fires. */
 static void cyd_expect_relayout(uint8_t *e) {
-    static const size_t SPOT[] = { 1404, 24, 1604, 1616, 1624, 1640, 1892, 1912, 1676, 1924 };   /* bubble, feed, plant, castle,
-                                                                                                    coral, cluster, pumpkin, volcano, urchin, crab */
+    static const size_t SPOT[] = { 1404, 24, 1604, 1616, 1624, 1640, 1892, 1912, 2308, 1676, 1924 };   /* bubble, feed, plant, castle, coral,
+                                                                                                          cluster, pumpkin, volcano, tree, urchin, crab */
     if (e[1940] || e[1941]) return;                                              /* it says its world: saves_check's */
     bool past = false;
     for (size_t i = 0; i < sizeof SPOT / sizeof *SPOT; i++) { float x = sv_f32(e, SPOT[i]); if (x > 0 && (x < TANK_FX0 || x > TANK_FX1)) past = true; }

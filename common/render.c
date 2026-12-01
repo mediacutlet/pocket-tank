@@ -16196,6 +16196,24 @@ void render_milestones_row(int row, int *name_x, int *y) {
  * The milestones page's detail modal, over the live tank: the badge art at
  * 2x (a fish's own sprite for a stage), the name, the caption, and a thin
  * bar along the foot that runs out with the notice's time. */
+#ifdef CONFIG_POCKET_TANK_320X240
+/* (this fork) the notice's warning triangle (AI MODEL DAMAGED, WRONG VERSION, OLDER VERSION) on a 320 x 240 board: the design
+   scaled, as the other notices' pictures are (the moon, the tick, the pill). Drawn as the design's 34 rows from Y + 14, its
+   base crossed the title, which the second caption line those three carry lifts to UI(70). Its strokes keep their 2 px and
+   the mark its 3, so the mark's rows are the design's gaps scaled - the dot UI(3) over the base, the bar UI(3) over the dot -
+   and the bar has what is left: UI() of each of the design's numbers stood the dot on the base. The assert: the base's last
+   row UI(6) or more over the title, the dot UI(3) clear of the base, the bar 4 rows or more, and its first row a pixel
+   clear of the strokes beside it (their inner pixels at half - 1 from the middle, the bar's outer ones at 1) */
+#define NOTE_WARN_Y     UI(14)                                       /* the apex under the box's top */
+#define NOTE_WARN_H     UI(34)                                       /* the base's last row under the apex */
+#define NOTE_WARN_HW    UI(20)                                       /* the base's half width */
+#define NOTE_WARN_BAR_Y UI(11)                                       /* the mark's bar: its first row under the apex */
+#define NOTE_WARN_DOT_Y (NOTE_WARN_H - 1 - UI(3) - 3)                /* the mark's dot, 3 x 3: its first row (the design's 27) */
+#define NOTE_WARN_BAR_H (NOTE_WARN_DOT_Y - UI(3) - NOTE_WARN_BAR_Y)  /* the bar's rows (the design's 13) */
+_Static_assert(NOTE_WARN_Y + NOTE_WARN_H + 1 + UI(6) <= UI(70) && NOTE_WARN_DOT_Y + 3 + UI(3) <= NOTE_WARN_H - 1 &&
+               NOTE_WARN_BAR_H >= 4 && NOTE_WARN_BAR_Y * NOTE_WARN_HW / NOTE_WARN_H >= 4,
+               "the notice's warning triangle clear of the title, its mark inside it");
+#endif
 void render_notice(const tank_t *t, uint16_t *fb, int stride, int kind, int fish, uint32_t bit, float frac_left) {
     ctx_t c = ctx_page(fb, stride);
     const int X = MSP_MODAL_X, W = MSP_MODAL_W, Y = MSP_MODAL_Y, H = MSP_MODAL_H;
@@ -16222,6 +16240,16 @@ void render_notice(const tank_t *t, uint16_t *fb, int stride, int kind, int fish
             caption2 = "YOUR FISH ARE SAFE";
         }
         /* a warning triangle with an exclamation mark: the shape says it, not the hue */
+#ifdef CONFIG_POCKET_TANK_320X240
+        const int TH = NOTE_WARN_H, HW = NOTE_WARN_HW, PX = X + W / 2, PY = Y + NOTE_WARN_Y;   /* (this fork: the design scaled, NOTE_WARN_* above) */
+        for (int r = 0; r <= TH; r++) {
+            int half = r * HW / TH;
+            rect_fill(&c, PX - half, PY + r, 2, 1, MSP_TEAL); rect_fill(&c, PX + half - 1, PY + r, 2, 1, MSP_TEAL);
+        }
+        rect_fill(&c, PX - HW, PY + TH - 1, 2 * HW + 1, 2, MSP_TEAL);
+        rect_fill(&c, PX - 1, PY + NOTE_WARN_BAR_Y, 3, NOTE_WARN_BAR_H, MSP_TEAL);      /* ! */
+        rect_fill(&c, PX - 1, PY + NOTE_WARN_DOT_Y, 3, 3, MSP_TEAL);
+#else
         const int TH = 34, PX = X + W / 2, PY = Y + 14;      /* apex at the top, base TH below */
         for (int r = 0; r <= TH; r++) {
             int half = r * 20 / TH;
@@ -16230,6 +16258,7 @@ void render_notice(const tank_t *t, uint16_t *fb, int stride, int kind, int fish
         rect_fill(&c, PX - 20, PY + TH - 1, 41, 2, MSP_TEAL);
         rect_fill(&c, PX - 1, PY + 11, 3, 13, MSP_TEAL);      /* ! */
         rect_fill(&c, PX - 1, PY + 27, 3, 3, MSP_TEAL);
+#endif
     } else if (kind == 5) {                                   /* NOTICE_LIGHTS_OUT (2026-10-03): the first double-tap that turned the light off */
         snprintf(title, sizeof title, "LIGHTS OUT");
         snprintf(caption, sizeof caption, "YOU DOUBLE-TAPPED THE GLASS");

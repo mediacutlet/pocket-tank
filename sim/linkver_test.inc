@@ -47,10 +47,34 @@ int selftest_linkver(void) {
     link_init(A, ME, &h, 7, 1000); link_test_as_042(A, true); link_mode(A, true); link_arm(A, LINK_LEFT); link_arm(A, LINK_RIGHT);
     bv_n = 0; for (uint32_t t = 1000; t < 6000 && !bv_n; t += 10) link_tick(A, t);
     VCHECK(bv_n == 25, "a tank acting as 0.4.2 sent %d bytes (want 25)", bv_n);
+    /* OLDER VERSION (0.4.4, Strato 11-28: "Only 0.4.2 and older"): the card for a partner that sends no release or one under
+       0.4.3, whatever this tank's own release (never for a 0.4.3 partner when this tank is 0.4.4 or later); once a start
+       for each, never for a linked tank that is not the shown one (the sim's second tank) */
+    {   const uint32_t R042 = 0x00040200u, R043 = 0x00040300u, R044 = 0x00040400u, P1 = 0x0a0a0a01u;
+        const int q0 = notice_pending();
+        VCHECK(!notice_old_partner(NULL, P1, R043), "OLDER VERSION said for a 0.4.3 tank");
+        VCHECK(!notice_old_partner(NULL, P1, R044), "OLDER VERSION said for a 0.4.4 tank");
+        VCHECK(!notice_old_partner(NULL, P1, WANT), "OLDER VERSION said for a tank of this release");
+        VCHECK(notice_old_partner(NULL, P1, R042), "no OLDER VERSION for a 0.4.2 tank");
+        VCHECK(!notice_old_partner(NULL, P1, R042), "OLDER VERSION said twice for one partner");
+        VCHECK(notice_old_partner(NULL, P1 + 1, 0), "no OLDER VERSION for a tank that sends no release (0.4.2 and before)");
+        VCHECK(!notice_old_partner(NULL, 0, R042), "OLDER VERSION said for no tank");
+        VCHECK(notice_pending() == q0 + 2, "OLDER VERSION queued %d cards (want 2)", notice_pending() - q0);
+        static tank_t shown, other; notice_sync(&shown);
+        VCHECK(!notice_old_partner(&other, P1 + 3, R042), "OLDER VERSION said for the other tank's link");
+        VCHECK(notice_old_partner(&shown, P1 + 3, R042), "no OLDER VERSION for the shown tank's link");
+        /* through the beacon: a 0.4.3 partner's (as a 0.4.4 tank reads it) brings none; the same tank with no release in it does */
+        { uint8_t f3[LINK_FRAME_MAX]; memcpy(f3, full, (size_t)nfull); f3[25] = 0; f3[26] = 4; f3[27] = 3;
+          link_init(B, 0x0bbbbbbbu, &h, 9, 1000); link_rx(B, f3, nfull, -40, 1100);
+          VCHECK(link_peer_release(B, ME) == R043 && !notice_old_partner(&shown, P1 + 4, link_peer_release(B, ME)),
+                 "a 0.4.3 partner's beacon (%08x) brought OLDER VERSION", (unsigned)link_peer_release(B, ME));
+          link_init(B, 0x0bbbbbbbu, &h, 9, 1000); link_rx(B, f3, nfull - 3, -40, 1100);
+          VCHECK(link_peer_release(B, ME) == 0 && notice_old_partner(&shown, P1 + 5, link_peer_release(B, ME)),
+                 "a partner with no release in its beacon brought no OLDER VERSION"); } }
     if (getenv("LINKVER_HEX")) { for (int i = 0; i < nfull; i++) printf("%02x", full[i]); printf("\n"); }   /* (for 0.4.2's b042 rx) */
     free(A); free(B);
     if (fails) return 1;
-    printf("selftest-linkver: the beacon carries %s (28 B, was 25); read back as %08x; cut short, zero, or 0.4.2's own beacon: not known, the rest as before\n", PT_RELEASE, (unsigned)WANT);
+    printf("selftest-linkver: the beacon carries %s (28 B, was 25); read back as %08x; cut short, zero, or 0.4.2's own beacon: not known, the rest as before; OLDER VERSION once a partner, only under 0.4.3\n", PT_RELEASE, (unsigned)WANT);
     return 0;
 #undef VCHECK
 }

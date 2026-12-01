@@ -22,7 +22,7 @@
  *                   not among them is out of range on connect too
  *   the check       POCKET_TANK_FAKE_UPDATE: "0.9.9" (default: an update is
  *                   offered), "none" (up to date), "cable" (needs the cable),
- *                   "fail" (no answer), or any release number
+ *                   "fail" (no answer), "later" (a big screen's 0.4.4 port: NOT YET), or any release number
  *   the install     6 s of progress; POCKET_TANK_FAKE_UPDATE=downloadfail
  *                   stops it at 40% */
 #include "update.h"
@@ -165,6 +165,7 @@ void net_sim_advance(float dt) {                     /* the sim's clock */
     const char *fake = getenv("POCKET_TANK_FAKE_UPDATE");
     switch (s_op) {
     case OP_SCAN:
+        if (fake && !strcmp(fake, "radioupdate")) { s_state = NET_FAILED; s_err = NET_ERR_RADIO_UPDATE; break; }   /* (0.4.4) a big screen's radio chip not yet updated */
         if (s_t >= 1.2f) {
             s_state = NET_DONE;
             const wifi_nets_t *w = net_port_nets(); wifi_names_clear(&s_saw);   /* everything heard, not only the list's first NET_SCAN_MAX */
@@ -190,6 +191,8 @@ void net_sim_advance(float dt) {                     /* the sim's clock */
             memset(&s_m, 0, sizeof s_m);
             const char *rel = fake && *fake ? fake : "0.9.9";
             if (!strcmp(rel, "fail")) { s_state = NET_FAILED; s_err = NET_ERR_NO_NET; break; }
+            if (!strcmp(rel, "radio")) { s_state = NET_FAILED; s_err = NET_ERR_RADIO; break; }   /* (the radio refused: NO RADIO) */
+            if (!strcmp(rel, "later")) { s_state = NET_FAILED; s_err = NET_ERR_LATER; break; }   /* (0.4.4) a big screen's port before its update check */
             if (!strcmp(rel, "none")) rel = PT_RELEASE;
             if (!strcmp(rel, "cable")) { rel = "0.9.9"; s_m.needs_cable = true; }
             if (!strcmp(rel, "downloadfail") || !strcmp(rel, "boardimage")) rel = "0.9.9";

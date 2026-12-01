@@ -4,7 +4,7 @@
 # the static-archive link order resolves (tankcore -> nvs_flash).
 set(COMMON ${CMAKE_CURRENT_LIST_DIR}/../../../common)
 idf_component_register(
-    SRCS "${COMMON}/tank.c" "${COMMON}/advisor.c" "${COMMON}/render.c" "${COMMON}/backgrounds.c" "${COMMON}/icons.c" "${COMMON}/icons4.c" "${COMMON}/progression.c" "${COMMON}/setup.c"
+    SRCS "${COMMON}/tank.c" "${COMMON}/advisor.c" "${COMMON}/render.c" "${COMMON}/backgrounds.c" "${COMMON}/icons.c" "${COMMON}/vicons.c" "${COMMON}/icons4.c" "${COMMON}/progression.c" "${COMMON}/setup.c"
          "${COMMON}/audio.c" "${COMMON}/notice.c" "${COMMON}/sounds.c" "${COMMON}/battery.c" "${COMMON}/update.c" "${COMMON}/wifi_nets.c" "${COMMON}/advanced.c" "${COMMON}/shelf.c" "${COMMON}/boot_show.c" "${COMMON}/passport.c" "${COMMON}/link.c" "${COMMON}/tank_link.c" "${COMMON}/collection.c" "${COMMON}/gift.c" "${COMMON}/sdgift.c" "${COMMON}/swap.c" "${COMMON}/jelly.c" "${COMMON}/octo.c" "${COMMON}/octopus.c" "${COMMON}/school.c" "${COMMON}/piranha_spike.c" "${COMMON}/lib_thumbs.c" "${COMMON}/lib_pics.c" "${COMMON}/xt_notice.c"
          "persist_port_esp.c" "rtc_port_pcf85063.c"
     INCLUDE_DIRS "${COMMON}" "."
@@ -23,6 +23,20 @@ endif()
 set_source_files_properties("${COMMON}/progression.c" "${COMMON}/advanced.c" "${COMMON}/shelf.c" "${COMMON}/passport.c"
     "${COMMON}/link.c" "${COMMON}/tank_link.c" "${COMMON}/collection.c" "${COMMON}/gift.c" "${COMMON}/sdgift.c" "${COMMON}/swap.c"
     PROPERTIES COMPILE_OPTIONS "-Os")
+# (0.4.4, the big screens' Wi-Fi: lwIP joins the radio image) the saved networks, the save's flash port and the clock
+# chip's are cold too (the 0.4.3 size report's cut 6), and the battery's sums, the notices' (a few lines a frame at most)
+# and the shelf notice's (Strato 11-27, "size cuts, checked for frame rate"): for size in the radio image only
+if(CONFIG_POCKET_TANK_RADIO_HOSTED)
+    set_source_files_properties("${COMMON}/wifi_nets.c" "persist_port_esp.c" "rtc_port_pcf85063.c" "${COMMON}/battery.c" "${COMMON}/notice.c"
+                                "${COMMON}/xt_notice.c" PROPERTIES COMPILE_OPTIONS "-Os")
+endif()
+# (0.4.4, Strato 11-27: "size cuts, checked for frame rate") the setup pages' code (the welcome, the name wheel, the
+# placement page, the lab, the reveal) for size on the 10.1's radio image only (the Tab5 has the room; ~13.8 KB): these
+# pages are drawn over the live tank every frame, so this goes in ONLY if the bench's step 10 shows no drop
+# (docs/home-wifi-bench-0.4.4.md). A commit of its own, to drop if it does.
+if(CONFIG_POCKET_TANK_RADIO_HOSTED AND NOT CONFIG_POCKET_TANK_TAB5)
+    set_source_files_properties("${COMMON}/setup.c" PROPERTIES COMPILE_OPTIONS "-Os")
+endif()
 # the world's shape is compiled in (common/tank.h): the bowl for the round board.
 # PUBLIC: every component that sees tank.h must see the same world.
 if(CONFIG_POCKET_TANK_ROUND)
@@ -51,3 +65,7 @@ endif()
 if(CONFIG_POCKET_TANK_P4_LCD8) # BETA (2026-11-22): the Waveshare 8 inch - the 10.1's world and board, its own panel table
     target_compile_definitions(${COMPONENT_LIB} PUBLIC TANK_P4_LCD8 TANK_P4_BETA)
 endif()
+
+# the code-drawn icons (0.4.4): plain IEEE floats - not the component's -ffast-math, no fused multiply-adds - so a board
+# draws the pixels the sim pins (--selftest-vicons; the boot log's "card icons: ... as the sim pins them" checks it once)
+set_source_files_properties("${COMMON}/vicons.c" PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")

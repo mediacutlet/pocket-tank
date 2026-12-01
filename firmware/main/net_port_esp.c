@@ -61,6 +61,20 @@
 #include "freertos/semphr.h"
 #include <string.h>
 #include <stdlib.h>
+/* THE BIG SCREENS (0.4.4, docs/home-wifi-0.4.4.md): this same port over the C6 (esp_wifi_remote through esp_hosted,
+ * CONFIG_POCKET_TANK_RADIO_HOSTED). The store, the scan, the connect and the time are the pocket boards' code as it
+ * stands; what differs is in NET_HOSTED blocks: the radio is radio_hosted.c's (never deinit, kept for the boot), the
+ * station never runs while the tank link is up (common/home_net.h), and the update check and download are NET_TLS's -
+ * not on the big screens yet (they answer NET_ERR_LATER). The pocket boards compile none of the NET_HOSTED code. */
+#ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
+#define NET_HOSTED 1
+#define NET_TLS    0                                        /* stage 2 (the update check) turns this on */
+#include "radio_hosted.h"
+#include "home_net.h"
+#else
+#define NET_HOSTED 0
+#define NET_TLS    1
+#endif
 
 static const char *TAG = "net";
 #define WIFI_NVS_NS   "wifi"
@@ -227,6 +241,7 @@ bool net_port_set_manifest_url(const char *url) {           /* NULL / "" = back 
  * flash would not keep is tried once, never shown - given to Turbo it would be
  * gone at the next boot - and the next boot tries again (0.4.1 audit F2: a
  * refused write was a new code, a SHA-256 and an NVS write every frame). */
+#if NET_TLS
 static char s_code[NET_CODE_LEN + 1];
 static int8_t s_code_st;                                    /* 0 not yet, 1 read or kept, -1 made and NOT kept */
 bool net_port_board_code(char out[NET_CODE_LEN + 1]) {
@@ -257,6 +272,10 @@ static void crew_set(int on) {
     nvs_handle_t h; if (nvs_open(WIFI_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
     nvs_set_u8(h, "crew", on ? 1 : 0); nvs_commit(h); nvs_close(h);
 }
+#else   /* (a big screen before its update check: no board code and no crew, as in 0.4.3 - the code is only for the crew check) */
+bool net_port_board_code(char out[NET_CODE_LEN + 1]) { out[0] = 0; return false; }
+int net_port_crew(void) { return 0; }
+#endif
 
 /* ---- the radio ---- */
 enum { OP_NONE, OP_SCAN, OP_CONNECT, OP_CHECK, OP_INSTALL };
@@ -266,8 +285,14 @@ static TaskHandle_t  s_task;
 static EventGroupHandle_t s_ev;
 #define EV_GOT_IP       (1 << 0)
 #define EV_DISCONNECTED (1 << 1)
-static esp_netif_t  *s_netif;
+#if !NET_HOSTED
+static esp_netif_t  *s_netif;                              /* (hosted: radio_hosted.c keeps it) */
+#endif
 static bool          s_up, s_connected;
+#if NET_HOSTED
+static home_net_sta_t s_hn;                                 /* (common/home_net.h) the station's off, fail closed */
+static int           s_refuse = NET_ERR_RADIO;              /* why radio_up said no (the page's message) */
+#endif
 static int           s_disc_reason;
 static char          s_ssid[NET_SSID_MAX + 1], s_pass[NET_PASS_MAX + 1];
 static net_ap_t      s_aps[NET_SCAN_MAX]; static int s_n_aps;
@@ -278,8 +303,11 @@ static bool on_network(const char *ssid, int *chan) {
     wifi_ap_record_t ap; *chan = esp_wifi_sta_get_ap_info(&ap) == ESP_OK ? ap.primary : 0;
     return true;
 }
-static update_manifest_t s_m; static char s_app_url[NET_URL_MAX + 1];
+static update_manifest_t s_m;
+#if NET_TLS
+static char s_app_url[NET_URL_MAX + 1];
 static esp_https_ota_handle_t s_ota;
+#endif
 
 static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data) {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
@@ -293,6 +321,32 @@ static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data) {
 }
 static bool radio_up(void) {
     if (s_up) return true;
+#if NET_HOSTED
+    /* the C6's Wi-Fi, through radio_hosted.c: started once a boot, never deinit (common/home_net.h has the rules). Not while
+       the radio update has business with the C6; the radio claimed (never while the link has it); the C6 asked its
+       hosted version BEFORE any Wi-Fi request (a new board's factory firmware is not asked for a station). s_refuse:
+       the page's reason. The C6 keeps no password in its flash: radio_hosted.c inits its Wi-Fi with nvs_enable 0
+       (hosted 3.1's esp_wifi_set_storage does not reach the C6), and the off clears its station config. */
+    home_net_c6_t c6;
+    s_refuse = NET_ERR_RADIO;
+    radio_lock_init();                                       /* (update mode and the boot's time check run before radio_hosted_boot) */
+    if (radio_hosted_c6_flash(&c6) != HN_C6_MAY) { s_refuse = NET_ERR_RADIO_UPDATE; return false; }
+    if (!radio_hosted_claim(HN_STATION)) { ESP_LOGW(TAG, "radio: %s has it - no station now", radio_hosted_owner() == HN_HANDOVER ? "the radio chip's update" : "the tank link"); return false; }
+    ESP_LOGI(TAG, "radio up: internal heap %u KB, psram %u KB free before", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024, (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024);
+    if (!radio_hosted_up()) { radio_hosted_release(HN_STATION); return false; }
+    const int v = home_net_c6_hosted(&c6, radio_hosted_ver_said(), radio_hosted_ver().major);
+    if (v != HN_C6_MAY) {
+        ESP_LOGW(TAG, "radio: the C6 runs hosted %lu.x, not our relay's - no station (%s)", (unsigned long)radio_hosted_ver().major,
+                 v == HN_C6_NEVER ? "its update will not come" : "its update is still to come");
+        s_refuse = v == HN_C6_NEVER ? NET_ERR_RADIO : NET_ERR_RADIO_UPDATE; radio_hosted_release(HN_STATION); return false;
+    }
+    if (!radio_hosted_sta()) { radio_hosted_release(HN_STATION); return false; }
+    esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi, NULL);
+    esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_wifi, NULL);
+    s_up = s_hn.up = true;
+    ESP_LOGI(TAG, "radio up: internal heap %u KB free after", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024);
+    return true;
+#else
     ESP_LOGI(TAG, "radio up: internal heap %u KB, psram %u KB free before", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024, (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024);
     if (esp_netif_init() != ESP_OK) return false;
     if (esp_event_loop_create_default() != ESP_OK) return false;
@@ -308,6 +362,7 @@ static bool radio_up(void) {
     s_up = true;
     ESP_LOGI(TAG, "radio up: internal heap %u KB free after", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024);
     return true;
+#endif
 }
 
 /* one scan, blocking (about two seconds): the list for the page (the strongest NET_SCAN_MAX names), and which of
@@ -317,6 +372,9 @@ static bool radio_up(void) {
    while it is the one used last. false = the radio would not scan */
 static bool scan_once(void) {
     wifi_scan_config_t sc = { .show_hidden = false, .scan_type = WIFI_SCAN_TYPE_ACTIVE };
+#if NET_HOSTED
+    sc.scan_time.active.min = 0; sc.scan_time.active.max = 120;   /* (a bounded sweep, ~1.6 s: the boot's time check is capped) */
+#endif
     wifi_names_clear(&s_saw); memset(s_saw_chan, 0, sizeof s_saw_chan);
     if (esp_wifi_scan_start(&sc, true) != ESP_OK) return false;
     const wifi_nets_t *w = nets_cache();
@@ -408,8 +466,12 @@ static void do_connect_n(int attempts, int wait_ms, int64_t deadline_us, bool bo
     int err = NET_ERR_NO_SIGNAL;
     s_tries = 0; s_last_reason = 0; s_last_timed_out = false; s_seen = false;
     for (int attempt = 0; !s_abort; attempt++) {                  /* routers refuse first tries; the page's TRY AGAIN does five more */
+#if NET_HOSTED
+        if (!home_net_try_more(attempt, attempts, s_seen, s_last_reason == WIFI_REASON_NO_AP_FOUND, quick, boot && deadline_us)) break;   /* (home_net.h) */
+#else
         if (quick && !s_seen && attempt >= quick) break;          /* the quick look: still nobody there */
         if (attempt >= attempts && !(boot && deadline_us && s_last_reason == WIFI_REASON_NO_AP_FOUND)) break;
+#endif
         int wait = wait_ms;
         if (deadline_us) {
             int64_t left_ms = (deadline_us - esp_timer_get_time()) / 1000;
@@ -449,6 +511,7 @@ void net_port_esp_connect_budget(int attempts, int wait_ms) { s_attempts = attem
  * boot wants neither (the keeper is looking at a dark glass, and the first
  * sync must not move the clock before the save is loaded). One 48-byte
  * question, the server's transmit time back; three servers, 2 s each. */
+#if !NET_HOSTED
 static bool ntp_ask(const char *host, int64_t *unix_out) {
     struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_DGRAM }, *res = NULL;
     if (getaddrinfo(host, "123", &hints, &res) != 0 || !res) { ESP_LOGW(TAG, "time: %s did not resolve", host); return false; }
@@ -470,6 +533,69 @@ static bool ntp_ask(const char *host, int64_t *unix_out) {
     if (!ok) ESP_LOGW(TAG, "time: no answer from %s", host);
     return ok;
 }
+#else
+/* (0.4.4) THE TIME ON A BIG SCREEN: the same 48-byte question, through lwIP's own UDP and DNS calls instead of the socket
+ * API - the sockets alone would bring lwIP's socket layer into the radio image (~12 KB: the 10.1's slot has not got them;
+ * docs/home-wifi-0.4.4.md). Each call runs on lwIP's own thread (tcpip_callback); the answer comes back through a
+ * semaphore. One host at a time; every ask has its number (s_nj.gen) and a late answer to an earlier one is dropped. The
+ * name and the answer get 4 s together (the sockets: the name's lookup, then 2 s for the answer). */
+#include "lwip/tcpip.h"
+#include "lwip/udp.h"
+#include "lwip/dns.h"
+#include "lwip/pbuf.h"
+enum { NJ_WAIT, NJ_GOT, NJ_NONAME, NJ_FAIL };
+static struct { const char *host; struct udp_pcb *pcb; volatile int st; volatile uint32_t gen; uint8_t r[48]; } s_nj;
+static SemaphoreHandle_t s_ntp_sem;
+static void nj_done(uint32_t g, int st) { if (g != s_nj.gen || s_nj.st != NJ_WAIT) return; s_nj.st = st; xSemaphoreGive(s_ntp_sem); }   /* (an earlier ask's: dropped) */
+static void nj_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *a, u16_t port) {   /* (lwIP's thread) */
+    (void)pcb; (void)a; (void)port;
+    if (!p) return;
+    const uint32_t g = (uint32_t)(uintptr_t)arg;
+    if (g == s_nj.gen && s_nj.st == NJ_WAIT && p->tot_len >= sizeof s_nj.r) { pbuf_copy_partial(p, s_nj.r, sizeof s_nj.r, 0); nj_done(g, NJ_GOT); }
+    pbuf_free(p);
+}
+static void nj_send(uint32_t g, const ip_addr_t *to) {      /* (lwIP's thread) */
+    struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, 48, PBUF_RAM);
+    if (!p || !s_nj.pcb || udp_connect(s_nj.pcb, to, 123) != ERR_OK) { if (p) pbuf_free(p); nj_done(g, NJ_FAIL); return; }   /* (connected: only
+                                                                     the server asked is heard) */
+    memset(p->payload, 0, 48); ((uint8_t *)p->payload)[0] = 0x23;   /* LI 0, version 4, mode 3 = a client */
+    if (udp_send(s_nj.pcb, p) != ERR_OK) nj_done(g, NJ_FAIL);
+    pbuf_free(p);
+}
+static void nj_named(const char *name, const ip_addr_t *ip, void *arg) {   /* (lwIP's thread) the name's answer */
+    (void)name;
+    const uint32_t g = (uint32_t)(uintptr_t)arg;
+    if (g != s_nj.gen || s_nj.st != NJ_WAIT) return;          /* (an earlier ask's) */
+    if (!ip) { nj_done(g, NJ_NONAME); return; }
+    nj_send(g, ip);
+}
+static void nj_start(void *arg) {                           /* (lwIP's thread) */
+    const uint32_t g = (uint32_t)(uintptr_t)arg;
+    if (g != s_nj.gen) return;                               /* (its ask gave up before lwIP got to it) */
+    if (!(s_nj.pcb = udp_new())) { nj_done(g, NJ_FAIL); return; }
+    udp_recv(s_nj.pcb, nj_recv, arg);
+    ip_addr_t ip; const err_t e = dns_gethostbyname(s_nj.host, &ip, nj_named, arg);
+    if (e == ERR_OK) nj_send(g, &ip); else if (e != ERR_INPROGRESS) nj_done(g, NJ_NONAME);
+}
+static void nj_stop(void *arg) { (void)arg; if (s_nj.pcb) { udp_remove(s_nj.pcb); s_nj.pcb = NULL; } }   /* (lwIP's thread: before the next start) */
+/* lwIP's sockets are not registered with the VFS on a big screen (main/CMakeLists.txt's --wrap): nothing here opens one */
+void __wrap_esp_vfs_lwip_sockets_register(void);
+void __wrap_esp_vfs_lwip_sockets_register(void) { }
+static bool ntp_ask(const char *host, int64_t *unix_out) {
+    if (!s_ntp_sem && !(s_ntp_sem = xSemaphoreCreateBinary())) return false;
+    xSemaphoreTake(s_ntp_sem, 0);
+    s_nj.host = host; s_nj.st = NJ_WAIT; const uint32_t g = ++s_nj.gen;
+    bool ok = false;
+    if (tcpip_callback(nj_start, (void *)(uintptr_t)g) == ERR_OK) {
+        if (xSemaphoreTake(s_ntp_sem, pdMS_TO_TICKS(4000)) == pdTRUE && s_nj.st == NJ_GOT)   /* the answer checked: home_net.h */
+            ok = home_net_ntp_reply(s_nj.r, sizeof s_nj.r, HOME_NET_CEILING(__DATE__), unix_out);
+        ++s_nj.gen;                                          /* (anything later is an earlier ask's) */
+        tcpip_callback(nj_stop, NULL);
+    }
+    if (!ok) ESP_LOGW(TAG, "time: %s %s", host, s_nj.st == NJ_NONAME ? "did not resolve" : s_nj.st == NJ_GOT ? "answered, not believed" : "no answer");
+    return ok;
+}
+#endif
 /* A dark glass is waiting: three tries of 10 s, all of it inside 30 s
  * (Strato, 2026-10-23; it was two of 8 s, and one when the first sweep
  * missed the router); a router not seen is swept for until the 30 s are
@@ -508,10 +634,22 @@ static void use_net(const wifi_net_t *e) { snprintf(s_ssid, sizeof s_ssid, "%s",
  *    nothing it can join stays on the quick look instead of spending the whole budget at every wake.
  * s_looks: the scans made; s_cands: the networks tried after them (net_time_why) */
 static int s_looks, s_cands;
+#if NET_HOSTED
+/* (0.4.4, home_net.h) the big screens' early give-up, the page's line and the check's ending */
+static bool s_early;
+static volatile bool s_joined;
+static int s_end = HN_END_GOT;
+void net_time_set_early(bool early) { s_early = early; }
+void net_time_look_line(char *out, size_t cap) { const wifi_nets_t *w = nets_cache(); home_net_look_line(out, cap, w->n, w->n ? w->net[0].ssid : "", s_joined); }
+int net_time_end(void) { return s_end; }
+#define EARLY s_early
+#else
+#define EARLY false
+#endif
 static void sync_connect(int64_t deadline_us, bool quick) {
     const int n = nets_cache()->n;
     use_net(&nets_cache()->net[0]); s_looks = 0; s_cands = 0;
-    if (n <= 1) { do_connect_n(SYNC_TRIES, SYNC_WAIT_MS, deadline_us, true, quick ? SYNC_QUICK_TRIES : 0); return; }
+    if (n <= 1) { do_connect_n(SYNC_TRIES, SYNC_WAIT_MS, deadline_us, true, quick || EARLY ? SYNC_QUICK_TRIES : 0); return; }
     do_connect_n(SYNC_TRIES, SYNC_WAIT_MS, deadline_us, true, 1);
     if (s_state == NET_DONE || s_err == NET_ERR_RADIO || s_abort) return;
     const bool first_seen = s_seen;
@@ -523,7 +661,11 @@ static void sync_connect(int64_t deadline_us, bool quick) {
         const wifi_nets_t *w = nets_cache();
         const int i = wifi_nets_next(w, &s_saw, &tried), left = wifi_nets_left(w, &s_saw, &tried);
         if (i < 0) {                                         /* nobody (else) in range */
+#if NET_HOSTED
+            if (home_net_scan_stop(quick, s_early, (int)((deadline_us - esp_timer_get_time()) / 1000), SYNC_LOOK_PAUSE_MS, SYNC_LOOK_MIN_MS)) break;
+#else
             if (quick || (deadline_us - esp_timer_get_time()) / 1000 < SYNC_LOOK_PAUSE_MS + SYNC_LOOK_MIN_MS) break;
+#endif
             vTaskDelay(pdMS_TO_TICKS(SYNC_LOOK_PAUSE_MS)); looked = false;
             continue;
         }
@@ -541,11 +683,19 @@ static void sync_connect(int64_t deadline_us, bool quick) {
 }
 bool net_time_sync(int64_t *unix_out, int64_t *at_us, bool quick) {
     if (!nets_cache()->n) { snprintf(s_why, sizeof s_why, "no network saved"); return false; }
+#if NET_HOSTED
+    if (!home_net_may_start(&s_hn)) { snprintf(s_why, sizeof s_why, "the radio is still busy (an earlier op)"); return false; }
+#endif
     int64_t t0 = esp_timer_get_time(), deadline = t0 + SYNC_BUDGET_US;
     if (!s_ev) s_ev = xEventGroupCreate();
     s_abort = false; s_state = NET_BUSY;
     bool ok = false;
+#if NET_HOSTED
+    s_joined = false; s_end = HN_END_RADIO;
+    if (!radio_up()) snprintf(s_why, sizeof s_why, "%s", s_refuse == NET_ERR_RADIO_UPDATE ? "the radio chip's update is still to come" : "the radio would not start");
+#else
     if (!radio_up()) snprintf(s_why, sizeof s_why, "the radio would not start");
+#endif
     else {
         sync_connect(deadline, quick);
         if (s_state != NET_DONE) {
@@ -557,6 +707,9 @@ bool net_time_sync(int64_t *unix_out, int64_t *at_us, bool quick) {
             if (quick && !s_seen && s_err != NET_ERR_RADIO) { size_t n = strlen(s_why); snprintf(s_why + n, sizeof s_why - n, " (a quick look)"); }
         }
         else {
+#if NET_HOSTED
+            s_joined = true;                                     /* (the page: CHECKING THE TIME) */
+#endif
             static const char *HOSTS[] = { "pool.ntp.org", "time.google.com", "time.cloudflare.com" };
             for (size_t i = 0; i < sizeof HOSTS / sizeof *HOSTS && !ok; i++) {
                 if (i && esp_timer_get_time() > deadline) break;  /* the first server is always asked */
@@ -565,11 +718,15 @@ bool net_time_sync(int64_t *unix_out, int64_t *at_us, bool quick) {
             if (ok) snprintf(s_why, sizeof s_why, "on the network at try %d", s_tries);
             else snprintf(s_why, sizeof s_why, "on the network (try %d), but no time server answered", s_tries);
         }
+#if NET_HOSTED
+        s_end = home_net_end(ok, s_err == NET_ERR_RADIO, s_joined, s_seen);   /* (radio_up refused: HN_END_RADIO, set above) */
+#endif
     }
     net_port_off();
     ESP_LOGI(TAG, "time from the internet: %s in %d ms (%s)", ok ? "got it" : "FAILED", (int)((esp_timer_get_time() - t0) / 1000), s_why);
     return ok;
 }
+#if NET_TLS
 static uint32_t parse_release(const char *s) {
     int a = 0, b = 0, c = 0, d = 0; if (sscanf(s, "%d.%d.%d.%d", &a, &b, &c, &d) < 2) return 0;
     return ((uint32_t)a << 24) | ((uint32_t)b << 16) | ((uint32_t)c << 8) | (uint32_t)d;   /* version.h: four bytes since 0.3.8.1 */
@@ -744,12 +901,48 @@ static void do_install(void) {
     ESP_LOGI(TAG, "installed: %s boots next", slot->label);
     s_state = NET_DONE;
 }
+#else
+/* (0.4.4, the big screens) the update check and the download are not here yet: they answer NOT YET (update.c) */
+static void do_check(void) { ESP_LOGI(TAG, "update check: not over Wi-Fi on this board yet"); s_err = NET_ERR_LATER; s_state = NET_FAILED; }
+static void do_install(void) { s_err = NET_ERR_LATER; s_state = NET_FAILED; }
+#endif
+#if NET_HOSTED
+/* the station's off, finished (net_port_off, or the worker for an off it was owed): off the network, the C6's station
+   config cleared - it forgets the network and its password, and a reconnect it had queued by itself (hosted 3.0.9's
+   coprocessor reconnects when a config arrives mid-connect) finds nothing to join - then a last disconnect after a
+   moment, the password out of this RAM too, and the radio given back: started and unjoined, for the link */
+static void off_finish(void) {
+    if (s_up) {
+        esp_wifi_disconnect();
+        wifi_config_t none = { 0 }; esp_wifi_set_config(WIFI_IF_STA, &none);
+        vTaskDelay(pdMS_TO_TICKS(300));
+        esp_wifi_disconnect();
+        esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi);
+        esp_event_handler_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, on_wifi);
+        ESP_LOGI(TAG, "station off (the radio stays up, unjoined) | internal heap %u KB free", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024);
+        radio_hosted_release(HN_STATION);
+    }
+    memset(s_pass, 0, sizeof s_pass);
+    home_net_finished(&s_hn); s_up = false; s_connected = false;
+}
+#endif
 static void worker(void *arg) {
     (void)arg;
     for (;;) {
         uint32_t op = 0;
         xTaskNotifyWait(0, 0xffffffff, &op, portMAX_DELAY);
         if (op == OP_NONE) continue;
+#if NET_HOSTED
+        if (!radio_up()) { s_err = s_refuse; s_state = NET_FAILED; }
+        else switch (op) {
+        case OP_SCAN: do_scan(); break;
+        case OP_CONNECT: do_connect(); break;
+        case OP_CHECK: do_check(); break;
+        case OP_INSTALL: do_install(); break;
+        default: break;
+        }
+        if (home_net_worker_done(&s_hn)) { ESP_LOGW(TAG, "station: the worker is back - it finishes the off it was owed"); off_finish(); s_op = OP_NONE; s_state = NET_IDLE; }
+#else
         if (!radio_up()) { s_err = NET_ERR_RADIO; s_state = NET_FAILED; continue; }
         switch (op) {
         case OP_SCAN: do_scan(); break;
@@ -758,11 +951,21 @@ static void worker(void *arg) {
         case OP_INSTALL: do_install(); break;
         default: break;
         }
+#endif
     }
 }
 static void begin(int op) {
     if (!s_ev) s_ev = xEventGroupCreate();
+#if NET_HOSTED
+    if (!home_net_may_start(&s_hn)) { s_op = op; s_err = NET_ERR_RADIO; s_state = NET_FAILED; ESP_LOGW(TAG, "radio: an earlier op still has it"); return; }
+    s_hn.wbusy = true;                                       /* (before the worker can run: an off from here on waits for it) */
+#endif
+#if NET_HOSTED
+    if (!s_task && xTaskCreatePinnedToCore(worker, "net", 12288, NULL, 5, &s_task, 1) != pdPASS) {   /* (the review's 4: net_port_off deletes it) */
+        s_task = NULL; s_hn.wbusy = false; s_op = op; s_err = NET_ERR_RADIO; s_state = NET_FAILED; ESP_LOGE(TAG, "radio: no room for the network's task"); return; }
+#else
     if (!s_task) xTaskCreatePinnedToCore(worker, "net", 12288, NULL, 5, &s_task, 1);
+#endif
     s_op = op; s_state = NET_BUSY; s_err = NET_ERR_NONE; s_abort = false;
     xTaskNotify(s_task, (uint32_t)op, eSetValueWithOverwrite);
 }
@@ -779,14 +982,33 @@ void net_port_check_start(void) { begin(OP_CHECK); }
 int  net_port_check_state(const update_manifest_t **m) { if (s_op != OP_CHECK) return NET_IDLE; if (s_state == NET_DONE) *m = &s_m; return s_state; }
 void net_port_install_start(void) { s_percent = 0; begin(OP_INSTALL); }
 int  net_port_install_state(int *percent) { if (s_op != OP_INSTALL) return NET_IDLE; *percent = s_percent; return s_state; }
+#if NET_HOSTED
+void net_port_abort(void) { s_abort = true; if (s_op == OP_CONNECT && s_hn.up) esp_wifi_disconnect(); }   /* (only the station's own radio) */
+#else
 void net_port_abort(void) { s_abort = true; if (s_op == OP_CONNECT) esp_wifi_disconnect(); }
+#endif
 int  net_port_fail_reason(void) { return s_err; }
 void net_port_off(void) {
     s_abort = true;
+#if NET_HOSTED
+    /* (common/home_net.h: THE STATION OFF, FAIL CLOSED) update mode's BACK TO TANK goes on into the tank without a restart,
+       so the station must be off - and the C6 unable to rejoin by itself - before the link can have the radio. The
+       disconnect ends a connect's wait at once (its loop sees the abort); then the worker gets 30 s. Done: the worker is
+       deleted (its 12 KB of internal RAM back) and the off finished here. Still busy (a C6 that stopped answering: hosted's
+       requests wait 5 s each): NOTHING is cleared under it - the claim stays (LINK refuses), the next op and the time check
+       refuse, and the worker finishes the off itself when it returns. */
+    if (s_up) esp_wifi_disconnect();
+    for (int i = 0; i < 600 && s_hn.wbusy; i++) vTaskDelay(pdMS_TO_TICKS(50));
+    if (!home_net_off_now(&s_hn)) { ESP_LOGW(TAG, "station: the worker is still busy after 30 s - the off is owed, the radio stays claimed"); return; }
+    if (s_task) { vTaskDelete(s_task); s_task = NULL; }      /* (idle in its wait: it holds nothing) */
+    off_finish();
+#else
     if (s_task) {                                            /* let a download notice the abort before the driver goes */
         for (int i = 0; i < 100 && s_state == NET_BUSY; i++) vTaskDelay(pdMS_TO_TICKS(50));
         vTaskDelete(s_task); s_task = NULL;
     }
+#endif
+#if !NET_HOSTED
     if (s_up) {
         esp_wifi_disconnect(); esp_wifi_stop(); esp_wifi_deinit();
         esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi);
@@ -796,5 +1018,6 @@ void net_port_off(void) {
         s_up = false; s_connected = false;
         ESP_LOGI(TAG, "radio off: internal heap %u KB free", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024);
     }
+#endif
     s_op = OP_NONE; s_state = NET_IDLE;
 }

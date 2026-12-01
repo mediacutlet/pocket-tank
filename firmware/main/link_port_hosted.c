@@ -37,6 +37,7 @@
 #include "link_spike.h"
 #include "radio_hosted.h"
 #include "now_relay.h"
+#include "home_net.h"
 
 static const char *TAG = "link";
 #define LP_CHANNEL 1                        /* the default; `link chan <n>` moves it */
@@ -204,10 +205,26 @@ static bool start_relay(nr_state_t *st) {
     nr_up_t u = { NR_VERSION, s_chan, 0 };
     if (!radio_hosted_ask(NR_MSG_UP, &u, sizeof u, st, 3000)) return false;
     if (!st->up) { ESP_LOGE(TAG, "radio: no ESP-NOW on the C6 (%d)", st->err); return false; }
+    {   /* (0.4.4, docs/home-wifi-0.4.4.md) the C6 still joined to a network - the station's off lost a race with the C6's own
+           reconnect - pins the radio to the router's channel, where the pocket tanks do not hear it: leave the network, ask
+           for the link's channel again, and fail the start if it is still refused (LINK says so; never a link on a channel
+           nobody listens on) */
+        wifi_ap_record_t ap;
+        if (st->err == NR_ERR_CHANNEL || esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+            ESP_LOGW(TAG, "radio: the C6 is on a network's channel (%d) - leaving it for channel %d", st->channel, s_chan);
+            esp_wifi_disconnect();
+            wifi_config_t none = { 0 }; esp_wifi_set_config(WIFI_IF_STA, &none);
+            vTaskDelay(pdMS_TO_TICKS(300));
+            nr_up_t c = { NR_VERSION, s_chan, 0 };
+            if (!radio_hosted_ask(NR_MSG_CHAN, &c, sizeof c, st, 2000) || st->err) {
+                ESP_LOGE(TAG, "radio: channel %d still refused (%d) - no link", s_chan, st->err);
+                radio_hosted_ask(NR_MSG_DOWN, NULL, 0, NULL, 1500); return false; }   /* (the review's 2: ESP-NOW was up - down before the claim goes) */
+        }
+    }
     /* (0.4.3, review 8's M2) up is not on the air: the relay sends a probe at UP (and again at each ask) - a radio that never
        sends is a start that failed, so LINK says so (GET HELP where nothing can help) instead of a link page that never links */
     for (int k = 0; k < 4 && st->version >= 2 && !st->radio_ok; k++) { vTaskDelay(pdMS_TO_TICKS(400)); radio_hosted_ask(NR_MSG_PING, NULL, 0, st, 1500); }
-    if (st->version >= 2 && !st->radio_ok) { ESP_LOGE(TAG, "radio: the C6's radio sends nothing"); return false; }
+    if (st->version >= 2 && !st->radio_ok) { ESP_LOGE(TAG, "radio: the C6's radio sends nothing"); radio_hosted_ask(NR_MSG_DOWN, NULL, 0, NULL, 1500); return false; }   /* (0.4.4, the review's 2) */
     ESP_LOGI(TAG, "radio up: ch %d%s | C6 %02x:%02x:%02x:%02x:%02x:%02x (v%d) | heap %u -> %u KB", st->channel,
              st->err == NR_ERR_CHANNEL ? " (the network's: the asked one was refused)" : "",
              st->mac[0], st->mac[1], st->mac[2], st->mac[3], st->mac[4], st->mac[5], st->version, h0, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024);
@@ -226,6 +243,7 @@ static void radio_task(void *arg) {
         if (job == JOB_START) { nr_state_t st; s_begin = start_relay(&st) ? LP_BEGIN_UP : LP_BEGIN_FAIL; }
         else if (job == JOB_STOP) {
             radio_hosted_ask(NR_MSG_DOWN, NULL, 0, NULL, 1500);
+            if (!s_port && s_begin == LP_BEGIN_IDLE) radio_hosted_release(HN_LINK);   /* (0.4.4: the goodbye is out - the radio is free) */
             ESP_LOGI(TAG, "radio down | heap int %u KB", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024);
         } else if (job == JOB_CHAN) {
             nr_up_t u = { NR_VERSION, s_chan, 0 }; nr_state_t st;
@@ -257,33 +275,35 @@ int link_port_begin(void) {
     if (s_port) return LP_BEGIN_UP;
     if (s_begin != LP_BEGIN_IDLE) return LP_BEGIN_WAIT;   /* (under way, or answered and not yet polled: the poll takes the answer - the 11-24
                                                              review: a second start reset the first one's ring and lost its answer) */
-    if (!port_tasks()) return LP_BEGIN_FAIL;
+    if (!radio_hosted_claim(HN_LINK)) { ESP_LOGW(TAG, "radio: the Wi-Fi station has it - no link now"); return LP_BEGIN_FAIL; }   /* (0.4.4, home_net.h) */
+    if (!port_tasks()) { radio_hosted_release(HN_LINK); return LP_BEGIN_FAIL; }
     s_head = s_n = 0; memset(s_mac, 0, sizeof s_mac);
     s_tx = s_tx_fail = s_rx = s_stale = s_full = 0; s_row = 0;
     s_begin = LP_BEGIN_WAIT;
-    if (!post(JOB_START)) { s_begin = LP_BEGIN_IDLE; return LP_BEGIN_FAIL; }
+    if (!post(JOB_START)) { s_begin = LP_BEGIN_IDLE; radio_hosted_release(HN_LINK); return LP_BEGIN_FAIL; }
     return LP_BEGIN_WAIT;
 }
 int link_port_begin_poll(void) {
     const int b = s_begin;
     if (b == LP_BEGIN_UP) { s_begin = LP_BEGIN_IDLE; s_up = true; s_port = true; }
-    else if (b == LP_BEGIN_FAIL) s_begin = LP_BEGIN_IDLE;
+    else if (b == LP_BEGIN_FAIL) { s_begin = LP_BEGIN_IDLE; radio_hosted_release(HN_LINK); }   /* (0.4.4: the radio is free again) */
     return b == LP_BEGIN_IDLE ? (s_port ? LP_BEGIN_UP : LP_BEGIN_FAIL) : b;
 }
 bool link_port_alive(void) { return s_port && radio_hosted_alive(); }
 /* the synchronous start is kept for callers that may wait (none on the tank task) */
 bool link_port_start(void) {
     if (s_port) return true;
-    if (!port_tasks()) return false;
+    if (!radio_hosted_claim(HN_LINK)) { ESP_LOGW(TAG, "radio: the Wi-Fi station has it - no link now"); return false; }   /* (0.4.4, home_net.h) */
+    if (!port_tasks()) { radio_hosted_release(HN_LINK); return false; }
     nr_state_t st;
-    if (!start_relay(&st)) return false;
+    if (!start_relay(&st)) { radio_hosted_release(HN_LINK); return false; }
     s_up = true; s_port = true;
     return true;
 }
 void link_port_stop(void) {
     if (!s_port) return;
     s_up = false; s_port = false;                 /* the link stops sending now; the C6 hears its goodbye from the radio task */
-    if (!post(JOB_STOP)) ESP_LOGW(TAG, "radio: no goodbye");
+    if (!post(JOB_STOP)) { ESP_LOGW(TAG, "radio: no goodbye"); radio_hosted_release(HN_LINK); }
 }
 void link_port_send(void *ctx, uint32_t to, const uint8_t *buf, int len) {
     (void)ctx;

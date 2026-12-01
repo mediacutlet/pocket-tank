@@ -7,6 +7,7 @@
  *   D  THE FISH LAB: the unlock and a pour, the power cut at every write: paid and the fish, or neither
  *   E  THE OCTOPUS bought / THE CASTLE upgraded: the power cut at every write
  *   F  the sparkle hour and the roll across a night (sleep counts at a quarter): ready at the first lit tick
+ *   N  DECLINED (0.4.4): NONE saved at once, the cut at every write; its wait across restarts and a deep sleep
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -362,6 +363,303 @@ static void case_k(void) {
     }
     printf("pw K: KEEP cut at every write: %d kept, %d READY again with the same three, %d split\n", ok, again, bad);
 }
+/* N (0.4.4, DECLINED): NONE + HOLD saves at once, as KEEP does: the power cut at every write - waiting (a wait in 4..72 h, no
+   offer, not READY), or READY with the same three. Never a split (offer gone, no wait), never a second draw at the boot. Then the
+   wait across boots: awake time counts and is kept (to its 5-minute step, never shorter), a deep sleep leaves it, the restart
+   draws nothing; at its end the fish is offered again, fresh */
+static void case_n(void) {
+    int waiting = 0, again = 0, bad = 0;
+    for (int cut = 0; cut < 6; cut++) {
+        board("n"); attach_book(); boot(); progression_setup_done(&T);
+        T.light_override = true; T.light_on = true;
+        for (int i = 0; i < T.n_fish; i++) T.fish[i].hunger = 2;
+        progression_set_age(&T, 0, EVO_AGE + 5);
+        progression_tick(&T, 1.0f); tank_tick(&T, 0.04f, advisor_rules);
+        if (!tank_evo_ready(&T.fish[0])) { PW_FAIL("N: no ready fish"); return; }
+        T.fish[0].evo_offer |= EVO_SHOWN; progression_save(&T);
+        const uint32_t u = T.fish[0].uid; const uint16_t off = T.fish[0].evo_offer;
+        shelf_port_sim_cut(cut);
+        const bool did = progression_evo_decline(&T, 0); const double w = T.fish[0].evo_wait;
+        const int left = shelf_port_sim_cut(-1);
+        if (!did || w < EVO_DECLINE_MIN_S || w > EVO_DECLINE_MAX_S) { PW_FAIL("N: decline %d drew %.0f s", did, w); return; }
+        boot();
+        const int i = slot_of(u);
+        const fish_t *f = i >= 0 ? &T.fish[i] : NULL;
+        if (f && !f->evo && !tank_evo_ready(f) && !f->evo_offer && f->evo_wait >= w && f->evo_wait < w + EVO_WAIT_STEP_S) waiting++;
+        else if (f && !f->evo && tank_evo_ready(f) && f->evo_offer == off && f->evo_wait == 0) again++;
+        else { bad++; PW_FAIL("N: NONE cut at write %d: fish %d evo %d ready %d offer %04x (was %04x) wait %.0f (drew %.0f)", cut, i, f ? f->evo : -1,
+                              f && tank_evo_ready(f), f ? f->evo_offer : 0, off, f ? f->evo_wait : -1, w); }
+        if (left > 0 && did) break;
+    }
+    printf("pw N: NONE cut at every write: %d waiting, %d READY again with the same three, %d split\n", waiting, again, bad);
+    if (!waiting || !again) PW_FAIL("N: the cuts never reached both sides (waiting %d, READY %d)", waiting, again);
+    /* across boots */
+    board("n2"); attach_book(); boot(); progression_setup_done(&T);
+    T.light_override = true; T.light_on = true;
+    for (int i = 0; i < T.n_fish; i++) T.fish[i].hunger = 2;
+    progression_set_age(&T, 0, EVO_AGE + 5); progression_tick(&T, 1.0f);
+    if (!progression_evo_decline(&T, 0)) { PW_FAIL("N2: decline refused"); return; }
+    const uint32_t u = T.fish[0].uid;
+    T.fish[0].evo_wait = 3 * 3600 + 100;                   /* (staged: 3 h 100 s left) */
+    for (int k = 0; k < 3600; k++) { for (int i = 0; i < T.n_fish; i++) T.fish[i].hunger = 2; progression_tick(&T, 1.0f); }   /* an awake hour */
+    progression_save(&T); boot();
+    int i = slot_of(u); double w = i >= 0 ? T.fish[i].evo_wait : -1;
+    printf("pw N2: 3 h 100 s left, an awake hour, a restart: %.3f s left (want 7300, at most one carry unit more: DW-1)\n", w);
+    if (w < 7300 || w >= 7300 + EVO_WAIT_CARRY_S) PW_FAIL("N2: after an awake hour and a restart the wait is %.3f s, want 7300 .. %.3f", w, 7300 + EVO_WAIT_CARRY_S);
+    const double w1 = w;
+    progression_slept(&T, 10 * 3600.0f);                   /* a night of deep sleep: not awake time */
+    progression_save(&T); boot(); i = slot_of(u); w = i >= 0 ? T.fish[i].evo_wait : -1;
+    printf("pw N2: ten hours asleep, a boot: %.3f s left (want %.3f: unchanged)\n", w, w1);
+    if (w != w1) PW_FAIL("N2: sleep or the second restart moved the wait: %.3f s left, want %.3f", w, w1);
+    if (i < 0 || progression_evo_sparkle(&T, i) || tank_evo_ready(&T.fish[i])) PW_FAIL("N2: two hours out it sparkles (%d) or is READY", i >= 0 && progression_evo_sparkle(&T, i));
+    T.light_override = true; T.light_on = true;
+    int spk_at = -1, ready_at = -1;
+    const int at = (int)ceil(w1);
+    for (int k = 0; k < 7600 && ready_at < 0; k++) {
+        for (int j = 0; j < T.n_fish; j++) T.fish[j].hunger = 2;
+        progression_tick(&T, 1.0f);
+        if (spk_at < 0 && progression_evo_sparkle(&T, i)) spk_at = k;
+        if (tank_evo_ready(&T.fish[i])) ready_at = k;
+    }
+    printf("pw N2: awake again: sparkles from second %d (want %d: its last hour), offered at second %d (want %d)\n", spk_at, at - 3600, ready_at, at);
+    if (spk_at < at - 3602 || spk_at > at - 3598) PW_FAIL("N2: the sparkle came at %d s, want %d (the last awake hour)", spk_at, at - 3600);
+    if (ready_at < at - 2 || ready_at > at + 2) PW_FAIL("N2: offered again at %d s, want %d", ready_at, at);
+}
+/* W (0.4.4 audit r1 DW-1, DW-2, DW-3, DW-5, SB-1; from the audit's V2 case W and PE part B): the paragonfix-044 fixes, on real saves
+   and boots. W1: a declined fish's wait across short awake glances, each ended by a power-off (save, 30 min, boot) or a restart:
+   the wait runs down by the awake time, never faster, and loses at most EVO_WAIT_CARRY_S a boot (before: every stretch under
+   5 min was lost - 60 glances of 240 s left a 4 h wait at 4 h). W2: the re-offer leaves out the three just declined, across a
+   power-off; twice in a row; given away and back while waiting. W3: tank_make_fish leaves no wait. W4: FIRST HOLD-APPROACH saved */
+static void w_fed(void) { for (int i = 0; i < T.n_fish; i++) T.fish[i].hunger = 2; }
+static void w_awake(int secs) { for (int k = 0; k < secs; k++) { w_fed(); progression_tick(&T, 1.0f); } }
+static void w_lit(void) { T.light_override = true; T.light_on = true; }
+static void w_new(const char *nm) { board(nm); attach_book(); boot(); progression_setup_done(&T); w_lit(); w_fed(); }
+static bool w_ready0(void) {               /* fish 0 READY, its spin seen */
+    progression_set_age(&T, 0, EVO_AGE + 5); T.fish[0].evo = 0; T.fish[0].evo_wait = 0; T.fish[0].evo_offer = 0; T.fish[0].evo_declined = 0;
+    w_awake(1); T.fish[0].evo_offer |= EVO_SHOWN; return tank_evo_ready(&T.fish[0]);
+}
+#define SAVE_HEAD_FISH_PW 6   /* (progression.c SAVE_HEAD_FISH: the save's head rows; past them the big screens' fish tail) */
+/* tank_evo_roll as rel-0.4.4 had it (08961f2f), for W6 */
+static bool w6_offered(uint16_t o, int p) { return evo_offer_at(o, 0) == p || evo_offer_at(o, 1) == p || evo_offer_at(o, 2) == p; }
+static void w6_old_roll(tank_t *t, fish_t *f) {
+    for (int k = 0; k < 3; k++) {
+        if (evo_offer_at(f->evo_offer, k)) continue;
+        int total = 0;
+        for (int p = 1; p < EVO_N; p++) if (!w6_offered(f->evo_offer, p)) total += tank_evo_weight(f, p);
+        if (total <= 0) return;
+        float r = tank_randf(t, 0, (float)total - 0.001f); int pick = 0;
+        for (int p = 1; p < EVO_N && !pick; p++) { if (w6_offered(f->evo_offer, p)) continue; r -= tank_evo_weight(f, p); if (r < 0) pick = p; }
+        if (!pick) for (int p = EVO_N - 1; p >= 1 && !pick; p--) if (!w6_offered(f->evo_offer, p)) pick = p;
+        f->evo_offer |= (uint16_t)(pick << (5 * k));
+    }
+}
+static int w_shared(uint16_t a, uint16_t b) { int n = 0; for (int k = 0; k < 3; k++) for (int j = 0; j < 3; j++) n += evo_offer_at(a, k) && evo_offer_at(a, k) == evo_offer_at(b, j); return n; }
+static void case_w(void) {
+    /* W1 */
+    const int Ls[] = { 60, 240, 299, 300, 599 };
+    for (unsigned q = 0; q < sizeof Ls / sizeof Ls[0]; q++) for (int mode = 0; mode < 2; mode++) {
+        w_new("w1"); if (!w_ready0() || !progression_evo_decline(&T, 0)) { PW_FAIL("W1: staging"); return; }
+        const uint32_t u = T.fish[0].uid; const double W = 4 * 3600;
+        T.fish[0].evo_wait = W; progression_save(&T); boot(); w_lit();
+        int i = slot_of(u); double awake = 0; int sess = 0, ready_at = -1; bool bad = false;
+        const int need = (int)ceil(W / Ls[q]), most = (int)ceil(W / (Ls[q] - EVO_WAIT_CARRY_S)) + 1;   /* (each boot may add one carry unit) */
+        for (sess = 1; sess <= most + 3 && ready_at < 0 && !bad; sess++) {
+            w_awake(Ls[q]); awake += Ls[q];
+            i = slot_of(u); if (i < 0) { PW_FAIL("W1: the fish is gone"); return; }
+            if (tank_evo_ready(&T.fish[i])) { ready_at = sess; break; }
+            if (mode) deep_sleep(1800); else { progression_save(&T); boot(); }
+            w_lit(); i = slot_of(u);
+            const double left = T.fish[i].evo_wait, lo = W - awake, hi = lo + sess * EVO_WAIT_CARRY_S;
+            if (left < lo - 1 || left > hi + 1) { PW_FAIL("W1 %s %d s: after %d boots (%.0f s awake) %.1f s left, want %.1f .. %.1f", mode ? "power-off" : "restart", Ls[q], sess, awake, left, lo, hi); bad = true; }
+        }
+        printf("pw W1: 4 h wait, %3d s glances, each then a %s: READY after %d glances (%.2f h awake; at best %d, at most %d)\n", Ls[q], mode ? "power-off" : "restart  ", ready_at, awake / 3600, need, most);
+        if (ready_at < need || ready_at > most) PW_FAIL("W1: %d s glances with a %s between: READY after %d (want %d..%d)", Ls[q], mode ? "power-off" : "restart", ready_at, need, most);
+    }
+    {   /* W1b: restarts with nothing awake between never shorten it (nor lengthen it) */
+        w_new("w1b"); w_ready0(); progression_evo_decline(&T, 0);
+        const uint32_t u = T.fish[0].uid; T.fish[0].evo_wait = 5 * 3600 + 123.4; progression_save(&T); boot();
+        const double w0 = T.fish[slot_of(u)].evo_wait;
+        for (int k = 0; k < 50; k++) { progression_save(&T); boot(); }
+        const double w = T.fish[slot_of(u)].evo_wait;
+        printf("pw W1b: 5 h 123.4 s saved: read back %.4f s, after 50 more restarts %.4f s\n", w0, w);
+        if (w0 < 5 * 3600 + 123.4 || w0 >= 5 * 3600 + 123.4 + EVO_WAIT_CARRY_S || w != w0) PW_FAIL("W1b: restarts moved the wait: %.4f then %.4f", w0, w);
+    }
+    /* W2: the re-offer after NONE, across a power-off */
+    {   w_new("w2"); fish_t *f = &T.fish[0]; const uint32_t u = f->uid; int shared = 0, n = 0, bad = 0;
+        for (int k = 0; k < 120; k++) {
+            int i = slot_of(u); f = &T.fish[i];
+            if (!tank_evo_ready(f)) { if (!w_ready0()) { PW_FAIL("W2: staging %d", k); return; } i = slot_of(u); f = &T.fish[i]; }
+            f->evo_offer |= EVO_SHOWN;
+            const uint16_t was = f->evo_offer & 0x7fff;
+            if (!progression_evo_decline(&T, i)) { PW_FAIL("W2: decline refused"); return; }
+            T.fish[i].evo_wait = 400 + k % 7 * 37; deep_sleep(1800); w_lit();
+            i = slot_of(u); f = &T.fish[i];
+            if ((f->evo_declined & 0x7fff) != was && tank_evo_trio_code(f->evo_declined) != tank_evo_trio_code(was)) { PW_FAIL("W2: the declined three %04x came back from the boot as %04x", was, f->evo_declined); bad++; }
+            w_awake(800); i = slot_of(u); f = &T.fish[i];
+            if (!tank_evo_ready(f)) { PW_FAIL("W2: not offered again (wait %.0f)", f->evo_wait); return; }
+            const int s = w_shared(was, f->evo_offer); shared += s > 0; n++;
+            if (s) { PW_FAIL("W2: a re-offer %04x repeats %d of the three declined %04x", f->evo_offer & 0x7fff, s, was); if (++bad > 5) break; }
+            if (f->evo_declined) PW_FAIL("W2: the declined three were kept after the re-offer (%04x)", f->evo_declined);
+        }
+        printf("pw W2: %d declines, each across a power-off: %d re-offers repeated a declined part (before the fix: about half)\n", n, shared);
+    }
+    /* W2b: twice in a row - the third three leave out the second three */
+    {   w_new("w2b"); int rep = 0;
+        for (int k = 0; k < 60; k++) {
+            w_ready0(); fish_t *f = &T.fish[0];
+            progression_evo_decline(&T, 0); f->evo_wait = 1; w_awake(2);
+            const uint16_t second = f->evo_offer & 0x7fff; f->evo_offer |= EVO_SHOWN;
+            if (!progression_evo_decline(&T, 0)) { PW_FAIL("W2b: the second NONE refused"); return; }
+            f->evo_wait = 1; w_awake(2);
+            if (!tank_evo_ready(f)) { PW_FAIL("W2b: not offered a third time"); return; }
+            rep += w_shared(second, f->evo_offer) > 0;
+        }
+        printf("pw W2b: 60 fish declining twice: %d third offers repeated a part of the second three\n", rep);
+        if (rep) PW_FAIL("W2b: %d third offers repeated the second three", rep);
+    }
+    /* W2c: the last place, with two places taken and three declined (14 parts left of 19 - fewer than three can never be left, so
+       tank_evo_roll's second pass, the declined allowed again, is not reachable here): never a declined part, always all three */
+    {   w_new("w2c"); fish_t g = T.fish[0]; g.stage = STAGE_ELDER; g.evo = 0; g.evo_wait = 0; int outs = 0, stuck = 0, seen = 0;
+        for (int k = 0; k < 400; k++) {
+            g.evo_declined = (uint16_t)(1 | 2 << 5 | 3 << 10); g.evo_offer = (uint16_t)(4 | 5 << 5);
+            tank_evo_roll(&T, &g);
+            const int p = evo_offer_at(g.evo_offer, 2); outs += p <= 3; stuck += !tank_evo_ready(&g); seen |= 1 << p;
+            if (tank_evo_ready(&g) && g.evo_declined) PW_FAIL("W2c: the declined three kept after the roll");
+        }
+        int kinds = 0; for (int p = 6; p < EVO_N; p++) kinds += !!(seen & 1 << p);
+        printf("pw W2c: last place with 1,2,3 declined and 4,5 taken: drew a declined part %d of 400, stuck %d; %d of the 14 others seen\n", outs, stuck, kinds);
+        if (outs || stuck || kinds < 12) PW_FAIL("W2c: declined drawn %d, stuck %d, others seen %d", outs, stuck, kinds);
+        for (int c = 1; c <= 969; c++) if (tank_evo_trio_code(tank_evo_trio_three(c)) != c) { PW_FAIL("W2c: the three's code %d does not round-trip", c); break; }
+        if (tank_evo_trio_code(0) || tank_evo_trio_code((uint16_t)(1 | 1 << 5 | 2 << 10)) || tank_evo_trio_three(0) || tank_evo_trio_three(970)) PW_FAIL("W2c: the code of none / a part twice / past 969");
+    }
+    /* SLP r2 (audit 0.4.4 round 2): the TRAVEL BOWL (MY TANKS, one board) moves a waiting fish - the declined three and the carry,
+       kept by a save and a power-off (W2, W5), come through the bowl's record? Measured with SLP_BOWL=1; judged with AUDIT044_FINDINGS=1
+       (FINDING SLP-R2-1, red until the move record carries evo_spare: make audit044-findings) */
+    if (getenv("SLP_BOWL") || getenv("AUDIT044_FINDINGS")) {
+        int trips = 0, kept_decl = 0, repeats = 0, carry_lost = 0;
+        for (int k = 0; k < 40; k++) {
+            w_new(k & 1 ? "wb1" : "wb0");
+            while (T.n_fish < 3) { progression_force_arrival(&T); w_awake(2); progression_newborn_done(&T); }
+            w_ready0(); fish_t *f = &T.fish[0]; const uint32_t u = f->uid;
+            if (!progression_evo_decline(&T, 0)) { PW_FAIL("BOWL: decline refused"); return; }
+            const uint16_t was = f->evo_declined; f->evo_wait = 2 * 3600 + 123.4;   /* (a wait off its 5-min step: the save's carry has work) */
+            progression_save(&T); boot(); int i = slot_of(u); const double wsave = i >= 0 ? T.fish[i].evo_wait : -1;   /* the save's way */
+            int why = progression_move_out(&T, i);
+            if (why != BOWL_OK) { printf("pw BOWL: move out refused (%d)\n", why); continue; }
+            why = progression_bowl_let_in(&T);
+            if (why != BOWL_OK) { printf("pw BOWL: let in refused (%d)\n", why); continue; }
+            i = slot_of(u); if (i < 0) { PW_FAIL("BOWL: the fish is gone"); return; }
+            trips++; kept_decl += tank_evo_trio_code(T.fish[i].evo_declined) == tank_evo_trio_code(was);
+            carry_lost += T.fish[i].evo_wait > wsave + 0.5;
+            if (k == 0) printf("pw BOWL: waiting %.1f s (a save and a boot: %.1f s), through the bowl: %.1f s; declined %04x -> %04x\n", 2 * 3600 + 123.4, wsave, T.fish[i].evo_wait, was, T.fish[i].evo_declined);
+            T.fish[i].evo_wait = 1; w_awake(3);
+            if (tank_evo_ready(&T.fish[i])) repeats += w_shared(was, T.fish[i].evo_offer) > 0;
+        }
+        printf("pw BOWL: %d trips through the bowl while waiting: declined three kept %d, wait longer than the save's %d, re-offers repeating a declined part %d\n", trips, kept_decl, carry_lost, repeats);
+        if (trips && kept_decl < trips && getenv("AUDIT044_FINDINGS")) PW_FAIL("BOWL: FINDING SLP-R2-1: the bowl dropped the declined three on %d of %d trips (%d re-offers repeated one); a save keeps them", trips - kept_decl, trips, repeats);
+    }
+    /* W2d: given away while waiting (to a 0.4.4 tank, its v5 passport) and back: the wait is kept (at most one step more, never
+       less); the passport has no room for the declined three, so that re-offer is a plain roll (reported, not a FAIL) */
+    {   w_new("w2d"); w_ready0(); fish_t *f = &T.fish[0];
+        progression_evo_decline(&T, 0); f->evo_wait = 40 * 3600 + 7;
+        if (!progression_fish_needs_new(&T, 0)) PW_FAIL("W2d (DW-3): a waiting fish is not kept from a tank older than 0.4.3");
+        passport_t pp, qq; uint8_t buf[200];
+        passport_from_fish(&pp, f, T.uid, progression_age_s(&T, 0)); const int n = passport_write(&pp, buf, sizeof buf);
+        if (!passport_read(&qq, buf, n)) { PW_FAIL("W2d: passport"); return; }
+        w_new("w2d2"); const int s = progression_gift_adopt(&T, &qq);
+        if (s < 0) { PW_FAIL("W2d: gift_adopt refused"); return; }
+        const double w = T.fish[s].evo_wait;
+        printf("pw W2d: given away 40 h 7 s into its wait, back: %.0f s left, declined three %04x (none on a passport)\n", w, T.fish[s].evo_declined);
+        if (w < 40 * 3600 + 7 || w > 40 * 3600 + 7 + EVO_WAIT_STEP_S) PW_FAIL("W2d: the wait came back as %.0f s", w);
+        T.fish[s].evo_wait = 1; w_awake(3);
+        if (!tank_evo_ready(&T.fish[s])) PW_FAIL("W2d: not offered again after its wait");
+    }
+    /* W5: every slot the save has (the big screens: 7..11 in the fish tail) - a waiting fish's carry and declined three come back */
+    {   w_new("w5"); while (T.n_fish < POP_CAP && tank_add_fish(&T, 0, 1) >= 0) {} tank_ensure_ids(&T); w_fed();
+        uint32_t uid[N_FISH_MAX]; uint16_t dec[N_FISH_MAX]; double wt[N_FISH_MAX]; const int n = T.n_fish;
+        for (int i = 0; i < n; i++) {
+            fish_t *f = &T.fish[i]; progression_set_age(&T, i, EVO_AGE + 5); f->stage = STAGE_ELDER; f->evo = 0;
+            f->evo_offer = (uint16_t)((1 + i) | (2 + i) << 5 | (3 + i) << 10 | EVO_SHOWN);
+            if (!progression_evo_decline(&T, i)) { PW_FAIL("W5: slot %d decline refused", i); return; }
+            f->evo_wait = 3600 + 61.3 * i; uid[i] = f->uid; dec[i] = f->evo_declined; wt[i] = f->evo_wait;
+        }
+        deep_sleep(1800); int ok = 0;
+        for (int k = 0; k < n; k++) {
+            const int i = slot_of(uid[k]); const fish_t *f = i >= 0 ? &T.fish[i] : NULL;
+            if (f && f->evo_wait >= wt[k] && f->evo_wait < wt[k] + EVO_WAIT_CARRY_S && f->evo_declined == dec[k]) ok++;
+            else PW_FAIL("W5: fish %d of %d came back with wait %.2f (saved %.2f) declined %04x (was %04x)", k, n, f ? f->evo_wait : -1, wt[k], f ? f->evo_declined : 0, dec[k]);
+        }
+        printf("pw W5: %d fish (slots 0..%d) waiting, a power-off: %d came back with their wait and their declined three\n", n, n - 1, ok);
+#ifdef TANK_P4
+        if (n <= SAVE_HEAD_FISH_PW) PW_FAIL("W5: only %d fish - the big screens' fish tail (slots 6..) not reached", n);
+#endif
+    }
+    /* W6: a tank where no fish declines rolls exactly as rel-0.4.4 did - the same three, the same draws from the tank's stream
+       (w6_old_roll: tank_evo_roll as it was before paragonfix-044) */
+    {   w_new("w6"); fish_t a = T.fish[0], b; a.stage = STAGE_ELDER; a.evo = 0; a.evo_wait = 0; a.evo_declined = 0; int diff = 0;
+        for (int k = 0; k < 4000; k++) {
+            a.evo_offer = k % 3 == 0 ? 0 : (uint16_t)(1 + k % 19) | (k % 3 == 2 ? (uint16_t)((1 + (k / 3) % 19) << 5) : 0);
+            if (evo_offer_at(a.evo_offer, 0) && evo_offer_at(a.evo_offer, 0) == evo_offer_at(a.evo_offer, 1)) a.evo_offer &= 31;
+            a.bold0 = (float)(k % 10) / 10; a.sociable0 = (float)(k % 7) / 7; b = a;
+            const uint32_t r0 = T.rng; tank_evo_roll(&T, &a); const uint32_t r1 = T.rng;
+            T.rng = r0; w6_old_roll(&T, &b);
+            if (a.evo_offer != b.evo_offer || T.rng != r1) { if (diff++ < 3) PW_FAIL("W6: roll %d: %04x (stream %08x) vs before %04x (%08x)", k, a.evo_offer, r1, b.evo_offer, T.rng); }
+        }
+        printf("pw W6: 4000 rolls with nothing declined: %d differ from rel-0.4.4's roll (offer or the tank's stream)\n", diff);
+    }
+    /* W7 (a guard, SB-1's neighbor): FIRST MEAL FROM YOU, a restart 40 s later with the meal pay's wait full - it is saved by the
+       feeding's own save (it passed before paragonfix-044 too: tank.c's meal line needs no ms_new) */
+    {   w_new("w7"); const float dt = 1.0f / 30;
+        for (int i = 0; i < T.n_fish; i++) { T.fish[i].ms_bits &= ~MS_FIRST_MEAL_FROM_YOU; T.fish[i].ms_seen &= ~MS_FIRST_MEAL_FROM_YOU; T.fish[i].meal_pay_wait = 600; T.fish[i].hunger = 8; }
+        progression_save(&T); notice_sync(&T);
+        bool got = false; float s = 0;
+        for (int f = 0; s < 120 && !got; f++) {
+            if (f % 300 == 0) tank_feed(&T, T.fish[0].x, 6);
+            tank_tick(&T, dt, advisor_rules); progression_tick(&T, dt); notice_tick(&T, dt, false); if (notice_current()) notice_dismiss(); s += dt;
+            for (int i = 0; i < T.n_fish; i++) got |= !!(T.fish[i].ms_bits & MS_FIRST_MEAL_FROM_YOU);
+        }
+        if (!got) PW_FAIL("W7: staging: no meal from the keeper in 120 s");
+        else {
+            for (float a = 0; a < 40; a += dt) { tank_tick(&T, dt, advisor_rules); progression_tick(&T, dt); notice_tick(&T, dt, false); if (notice_current()) notice_dismiss(); }
+            int had = 0; for (int i = 0; i < T.n_fish; i++) had += !!(T.fish[i].ms_bits & MS_FIRST_MEAL_FROM_YOU);
+            boot();
+            int has = 0; for (int i = 0; i < T.n_fish; i++) has += !!(T.fish[i].ms_bits & MS_FIRST_MEAL_FROM_YOU);
+            printf("pw W7: FIRST MEAL FROM YOU earned at %.1f s: %d fish had it, %d after a restart 40 s later\n", s, had, has);
+            if (has < had) PW_FAIL("W7: the badge was lost by a restart 40 s after it was earned (%d -> %d)", had, has);
+        }
+    }
+    /* W3 (DW-5): a slot made fresh keeps no wait and no declined three */
+    {   w_new("w3"); w_ready0(); progression_evo_decline(&T, 0);
+        tank_make_fish(&T, 0, T.fish[0].preset, 0.5f, 0.5f, STAGE_FRY);
+        if (T.fish[0].evo_wait || T.fish[0].evo_declined || T.fish[0].evo || T.fish[0].evo_offer)
+            PW_FAIL("W3: tank_make_fish left wait %.0f declined %04x", T.fish[0].evo_wait, T.fish[0].evo_declined);
+    }
+    /* W4 (SB-1): FIRST HOLD-APPROACH earned, a restart before the heartbeat: still there, its card once */
+    {   w_new("w4"); int cards = 0; float got_s = -1;
+        for (int round = 0; round < 1; round++) {
+            for (int i = 0; i < T.n_fish; i++) { T.fish[i].ms_bits &= ~MS_FIRST_HOLD_APPROACH; T.fish[i].ms_seen &= ~MS_FIRST_HOLD_APPROACH; }
+            progression_save(&T); notice_sync(&T);
+            const float hx = TANK_W / 2, hy = TANK_BOT - 200, dt = 1.0f / 30;
+            for (int i = 0; i < T.n_fish; i++) { T.fish[i].x = TANK_FX0 + 30; T.fish[i].y = 120; T.fish[i].trust = 8; T.fish[i].hunger = 3; }
+            bool got = false; float s = 0;
+            while (s < 120 && !got) {
+                tank_touch_hold(&T, hx, hy); tank_tick(&T, dt, advisor_rules); progression_tick(&T, dt); notice_tick(&T, dt, false); s += dt;
+                for (int i = 0; i < T.n_fish; i++) got |= !!(T.fish[i].ms_bits & MS_FIRST_HOLD_APPROACH);
+            }
+            if (!got) { printf("pw W4: not earned in 120 s (staging)\n"); PW_FAIL("W4: staging"); break; }
+            got_s = s;
+            for (float a = 0; a < 40; a += dt) {                      /* 40 s more: past the 30 s coalesce, far inside the 600 s heartbeat */
+                tank_tick(&T, dt, advisor_rules); progression_tick(&T, dt); notice_tick(&T, dt, false);
+                const notice_t *nt = notice_current(); if (nt && nt->kind == NOTICE_MILESTONE && nt->bit == MS_FIRST_HOLD_APPROACH) { cards++; notice_dismiss(); } else if (nt) notice_dismiss();
+            }
+            int had = 0; for (int i = 0; i < T.n_fish; i++) had += !!(T.fish[i].ms_bits & MS_FIRST_HOLD_APPROACH);
+            boot();                                                   /* the restart: from the last save */
+            int has = 0; for (int i = 0; i < T.n_fish; i++) has += !!(T.fish[i].ms_bits & MS_FIRST_HOLD_APPROACH);
+            printf("pw W4: FIRST HOLD-APPROACH earned at %.1f s: %d fish had it, %d after a restart 40 s later (its card said %d time)\n", got_s, had, has, cards);
+            if (has < had || !had) PW_FAIL("W4 (SB-1): the badge was lost by a restart 40 s after it was earned (%d -> %d)", had, has);
+        }
+    }
+}
 /* V: the first boot after an OTA from an early 0.4.3 dev build: a version 1 blob on the flash (its bytes 18-19 another count) */
 static void case_v(void) {
     for (int role = 0; role < 2; role++) {
@@ -388,6 +686,97 @@ static void case_v(void) {
         if (!role && (r != 1 || !m || m->wait_s != 0)) PW_FAIL("V: the v1 I note: %s (wait %u, want 0)", why, m ? m->wait_s : 0);
     }
 }
+
+/* Z (round 2, reviewer SV): the evo_spare row follows its fish when the rows shift - a sale from the head, the tail moving up
+   into the head on a big screen - and across a power-off after it */
+static void case_z(void) {
+    w_new("z"); while (T.n_fish < POP_CAP && tank_add_fish(&T, 0, 1) >= 0) {} tank_ensure_ids(&T); w_fed();
+    const int n = T.n_fish; uint32_t uid[N_FISH_MAX]; uint16_t dec[N_FISH_MAX]; double wt[N_FISH_MAX];
+    for (int i = 0; i < n; i++) {
+        fish_t *f = &T.fish[i]; progression_set_age(&T, i, EVO_AGE + 5); f->stage = STAGE_ELDER; f->evo = 0;
+        f->evo_offer = (uint16_t)((1 + i) | (2 + i) << 5 | (3 + i) << 10 | EVO_SHOWN);
+        if (!progression_evo_decline(&T, i)) { PW_FAIL("Z: slot %d decline refused", i); return; }
+        f->evo_wait = 7200 + 97.7 * i; uid[i] = f->uid; dec[i] = f->evo_declined; wt[i] = f->evo_wait;
+    }
+    progression_save(&T); sim_clock_shift(60); boot();
+    for (int round = 0; round < 3; round++) {
+        const int victim = round == 0 ? 2 : round == 1 ? 0 : T.n_fish - 1;
+        const uint32_t vu = T.fish[victim].uid; T.sd_balance = 1000;
+        bool sold = progression_sell_fish(&T, victim);
+        if (!sold) { printf("pw Z: round %d: slot %d not sellable (n %d) - removed by fish count only\n", round, victim, T.n_fish); continue; }
+        deep_sleep(600);
+        int ok = 0, bad = 0;
+        for (int k = 0; k < n; k++) {
+            if (uid[k] == vu) { uid[k] = 0; continue; }
+            if (!uid[k]) continue;
+            const int i = slot_of(uid[k]); const fish_t *f = i >= 0 ? &T.fish[i] : NULL;
+            if (f && f->evo_wait >= wt[k] - 0.01 && f->evo_wait < wt[k] + EVO_WAIT_STEP_S && f->evo_declined == dec[k]) ok++;
+            else { bad++; PW_FAIL("Z: round %d (sold slot %d): fish uid %08x at slot %d: wait %.2f (saved %.2f) declined %04x (was %04x)", round, victim, (unsigned)uid[k], i, f ? f->evo_wait : -1, wt[k], f ? f->evo_declined : 0, dec[k]); }
+            if (f) wt[k] = f->evo_wait;
+        }
+        printf("pw Z: round %d: slot %d sold, %d fish left: %d kept their wait and declined three by uid, %d did not\n", round, victim, T.n_fish, ok, bad);
+    }
+}
+/* Q (0.4.4 audit r2, SBG): a big screen's ten fish, each waiting after NONE (the carry and the declined three in evo_spare, fish 7..10
+   in the fish tail), through the backup page's "as a new tank" (tankbackup.js freshIds: every fish ID and story row redrawn), loaded:
+   each fish comes back with its wait and its declined three. Needs node and SBG_SITE (the tree's site/src/assets/tankbackup.js) */
+static void case_q(void) {
+    w_new("q"); while (T.n_fish < POP_CAP && tank_add_fish(&T, 0, 1) >= 0) {} tank_ensure_ids(&T); w_fed();
+    const int n = T.n_fish; uint16_t dec[N_FISH_MAX]; double wt[N_FISH_MAX]; uint32_t old[N_FISH_MAX];
+    for (int i = 0; i < n; i++) {
+        fish_t *f = &T.fish[i]; progression_set_age(&T, i, EVO_AGE + 5); f->stage = STAGE_ELDER; f->evo = 0;
+        f->evo_offer = (uint16_t)((1 + i) | (2 + i) << 5 | (3 + i) << 10 | EVO_SHOWN);
+        if (!progression_evo_decline(&T, i)) { PW_FAIL("Q: slot %d decline refused", i); return; }
+        f->evo_wait = 3600 + 61.3 * i; dec[i] = f->evo_declined; wt[i] = f->evo_wait; old[i] = f->uid;
+    }
+    progression_save(&T);
+    char cmd[2400]; const char *site = getenv("SBG_SITE"); const char *sv = getenv("POCKET_TANK_SAVE");
+    if (!site || !sv) { PW_FAIL("Q: SBG_SITE / POCKET_TANK_SAVE"); return; }
+    snprintf(cmd, sizeof cmd, "node -e \"const fs=require('fs');const B=require('%s');const s=new Uint8Array(fs.readFileSync('%s'));const o=B.freshIds(s);fs.writeFileSync('%s',Buffer.from(o));console.log('pw Q: node freshIds:',s.length,'->',o.length,'bytes')\"", site, sv, sv);
+    if (system(cmd) != 0) { PW_FAIL("Q: node"); return; }
+    boot(); int ok = 0, same_id = 0;
+    if (T.n_fish != n) { PW_FAIL("Q: %d fish came back of %d", T.n_fish, n); return; }
+    for (int i = 0; i < n; i++) {
+        const fish_t *f = &T.fish[i]; same_id += f->uid == old[i];
+        if (f->evo_wait >= wt[i] && f->evo_wait < wt[i] + EVO_WAIT_CARRY_S && f->evo_declined == dec[i]) ok++;
+        else PW_FAIL("Q: fish %d (%s) came back with wait %.2f (saved %.2f) declined %04x (was %04x)", i, i < 6 ? "head" : "TAIL", f->evo_wait, wt[i], f->evo_declined, dec[i]);
+    }
+    printf("pw Q: %d fish waiting, a backup as a new tank, loaded: %d came back with their wait and their declined three; %d kept an old ID\n", n, ok, same_id);
+    if (same_id) PW_FAIL("Q: %d fish kept their old IDs", same_id);
+}
+
+/* R (0.4.4 audit r2, SBG): N's NONE cut at every write, on the LAST slot of a full tank (a big screen: fish 10, in the fish tail) */
+static void case_r(void) {
+    int waiting = 0, again = 0, bad = 0, slot = -1;
+    for (int cut = 0; cut < 8; cut++) {
+        board("r"); attach_book(); boot(); progression_setup_done(&T);
+        T.light_override = true; T.light_on = true;
+        while (T.n_fish < POP_CAP && tank_add_fish(&T, 0, 1) >= 0) {} tank_ensure_ids(&T);
+        for (int i = 0; i < T.n_fish; i++) T.fish[i].hunger = 2;
+        slot = T.n_fish - 1; progression_set_age(&T, slot, EVO_AGE + 5); T.fish[slot].stage = STAGE_ELDER;
+        progression_tick(&T, 1.0f); tank_tick(&T, 0.04f, advisor_rules);
+        if (!tank_evo_ready(&T.fish[slot])) { T.fish[slot].evo_offer = (uint16_t)(3 | 5 << 5 | 7 << 10); }
+        if (!tank_evo_ready(&T.fish[slot])) { PW_FAIL("R: no ready fish"); return; }
+        T.fish[slot].evo_offer |= EVO_SHOWN; progression_save(&T);
+        const uint32_t u = T.fish[slot].uid; const uint16_t off = T.fish[slot].evo_offer;
+        shelf_port_sim_cut(cut);
+        const bool did = progression_evo_decline(&T, slot); const double w = T.fish[slot].evo_wait; const uint16_t dec = T.fish[slot].evo_declined;
+        const int left = shelf_port_sim_cut(-1);
+        if (!did) { PW_FAIL("R: decline refused"); return; }
+        boot();
+        const int i = slot_of(u);
+        const fish_t *f = i >= 0 ? &T.fish[i] : NULL;
+        if (f && !f->evo && !tank_evo_ready(f) && !f->evo_offer && f->evo_wait >= w && f->evo_wait < w + EVO_WAIT_CARRY_S && tank_evo_trio_code(f->evo_declined) == tank_evo_trio_code(dec)) waiting++;
+        else if (f && !f->evo && tank_evo_ready(f) && f->evo_offer == off && f->evo_wait == 0) again++;
+        else { bad++; PW_FAIL("R: NONE cut at write %d: fish %d evo %d ready %d offer %04x (was %04x) wait %.2f (drew %.2f) declined %04x (%04x)", cut, i, f ? f->evo : -1,
+                              f && tank_evo_ready(f), f ? f->evo_offer : 0, off, f ? f->evo_wait : -1, w, f ? f->evo_declined : 0, dec); }
+        if (left > 0) break;
+    }
+    printf("pw R: %d fish, NONE on slot %d cut at every write: %d waiting (wait and declined three whole), %d READY again, %d split\n", T.n_fish, slot, waiting, again, bad);
+    if (!waiting || !again) PW_FAIL("R: the cuts never reached both sides (waiting %d, READY %d)", waiting, again);
+}
+#define SSV_HAVE_TREE 1
+#include "ssv_case.inc"   /* (0.4.4 audit r1, SSV) PW_ONLY=T THE FESTIVE TREE cut at every write + its round trip, S MY TANKS with the tree and a waiting fish (make check); X the cross-version round trip with a genuine 0.4.3 build (an audit harness, not in make check: harness/SSV/run.sh) */
 int selftest_pw(void) {
     const char *only = getenv("PW_ONLY");
     if (!only || strchr(only, 'D')) case_d();
@@ -397,9 +786,17 @@ int selftest_pw(void) {
     if (!only || strchr(only, 'B')) case_b();
     if (!only || strchr(only, 'A')) case_a();
     if (!only || strchr(only, 'K')) case_k();             /* (audit r2's PW harness, adopted: K, V, H; G the gate for R2-2) */
+    if (!only || strchr(only, 'N')) case_n();             /* (0.4.4: DECLINED) */
+    if (!only || strchr(only, 'W')) case_w();             /* (0.4.4 audit r1: DW-1, DW-2, DW-3, DW-5, SB-1 - paragonfix-044) */
     if (!only || strchr(only, 'V')) case_v();
     if (!only || strchr(only, 'H')) case_h();
     if (!only || strchr(only, 'G')) case_g();
+    if (only && strchr(only, 'T')) case_t();
+    if (only && strchr(only, 'S')) case_s();
+    if (only && strchr(only, 'X')) case_x();
+    if (only && strchr(only, 'Z')) case_z();             /* (0.4.4 audit r2, SV: the declined three and the wait follow their fish when the rows shift) */
+    if (only && strchr(only, 'Q')) case_q();             /* (0.4.4 audit r2, SBG: ten waiting fish through the backup page's new-tank copy - node, SBG_SITE) */
+    if (only && strchr(only, 'R')) case_r();             /* (0.4.4 audit r2, SBG: NONE cut at every write on the last slot of a full tank) */
     printf("selftest-pw: %s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;
 }

@@ -19,6 +19,9 @@
 #include "esp_ota_ops.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
+#include "radio_hosted.h"
+#endif
 
 static const char *TAG = "update";
 RTC_NOINIT_ATTR static uint32_t s_req, s_req_check;   /* the request's two words (update_req.h: the host tests them) */
@@ -66,6 +69,9 @@ void update_mode_run(uint16_t *fb, int way_up) {
         director_poll(NULL);               /* wifi set / ota tap / ota page: the test channel's hands */
         update_tick(dt);
         if (update_page() != last_page) { last_page = update_page(); ESP_LOGI(TAG, "page %d", last_page); }
+#ifdef TANK_P4
+        { extern void display_port_p4_turn_wait(void); display_port_p4_turn_wait(); }   /* (0.4.4) the last frame's turn off this buffer first: the Tab5's tore on the right */
+#endif
         if (fb) { render_update(fb, TANK_W, (now - t0) / 1e6f); display_port_flush(fb); }
         brightness_apply(false);
         int k = battery_port_key_poll();   /* the PWR key: a long press cuts the power, as in the tank */
@@ -78,12 +84,23 @@ void update_mode_run(uint16_t *fb, int way_up) {
         ESP_LOGI(TAG, "installed: restarting into %s", next ? next->label : "?");
         net_port_off();
         vTaskDelay(pdMS_TO_TICKS(300));
+#ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
+        radio_hosted_restart_clean();      /* (0.4.4) after SDIO traffic: the C6 held, a full reset (esp-hosted-mcu#240) */
+#endif
         esp_restart();
     }
     ESP_LOGI(TAG, "back to the tank");
+#ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
+    update_show_wait();                    /* (0.4.4) the station lets go first, up to 30 s: never a frozen glass without a word */
+#ifdef TANK_P4
+    { extern void display_port_p4_turn_wait(void); display_port_p4_turn_wait(); }
+#endif
+    if (fb) { render_update(fb, TANK_W, 0); display_port_flush(fb); }
+#endif
     net_port_off();
 }
 
+#ifndef CONFIG_POCKET_TANK_RADIO_HOSTED   /* (0.4.4) not on the big screens' radio images: director.c DIR_IMPROV says why */
 /* ---- provisioning at install (update_mode.h) ---- */
 #define PROVISION_WAIT_S  8       /* the page asks within a second or two of the restart; it gives up after 10 */
 #define PROVISION_IDLE_S  25      /* its open Wi-Fi form rescans every 3 s: this long without a word = skipped or closed */
@@ -96,12 +113,25 @@ void provision_mode_request(void) {
     vTaskDelay(pdMS_TO_TICKS(150));
     esp_restart();
 }
+#ifdef TANK_WATCH   /* (the watch's image alone restarts for its panel, main.c) */
+#define PROV_USB_MAGIC 0x50555342u         /* "PUSB": this boot's USB reset, kept through the watch's panel restart */
+RTC_NOINIT_ATTR static uint32_t s_prov_usb, s_prov_usb_check;
+void provision_mode_keep_usb(void) {
+    if (esp_reset_reason() == ESP_RST_USB) { s_prov_usb = PROV_USB_MAGIC; s_prov_usb_check = ~PROV_USB_MAGIC; }
+}
+#endif
 bool provision_mode_wanted(void) {
     s_prov_asked = s_prov == PROV_MAGIC && s_prov_check == ~PROV_MAGIC;
     s_prov = 0; s_prov_check = 0;          /* one boot only */
+#ifdef TANK_WATCH
+    const bool usb_kept = s_prov_usb == PROV_USB_MAGIC && s_prov_usb_check == ~PROV_USB_MAGIC;
+    s_prov_usb = 0; s_prov_usb_check = 0;  /* (one restart only) */
+#else
+    const bool usb_kept = false;
+#endif
     if (s_prov_asked) return true;
     char ssid[NET_SSID_MAX + 1], pass[NET_PASS_MAX + 1];
-    return esp_reset_reason() == ESP_RST_USB && !net_port_creds_get(ssid, pass);
+    return (esp_reset_reason() == ESP_RST_USB || usb_kept) && !net_port_creds_get(ssid, pass);
 }
 void provision_mode_run(uint16_t *fb) {
     if (s_prov_asked) ESP_LOGI(TAG, "provisioning: the installer page asked the tank for the networks - the glass stays dark, the list is on its way");
@@ -132,3 +162,4 @@ void provision_mode_run(uint16_t *fb) {
     net_port_abort(); net_port_off();
     esp_restart();                          /* a software restart: the tank comes up on a clean heap, and this mode is not wanted again */
 }
+#endif

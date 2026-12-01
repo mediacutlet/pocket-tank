@@ -2,6 +2,7 @@
  * ~/.cache/pocket-tank/tank.sav + wall clock. */
 #include <stdlib.h>
 #include "progression.h"
+#include "rtc_judge.h"
 #include "version.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -92,7 +93,10 @@ void sim_clock_shift(int64_t s) { s_clock_shift += s; }
 static int64_t s_clock_frozen;                    /* a selftest that compares a save's bytes across a load holds the wall clock still: a
                                                      second ticking between the save and the load is lived, and moves ages and clocks */
 void sim_clock_freeze(int on) { s_clock_frozen = on ? (int64_t)time(NULL) : 0; }
-int64_t clock_port_now_unix(void) { return (s_clock_frozen ? s_clock_frozen : (int64_t)time(NULL)) + s_clock_shift; }
+int64_t clock_port_now_unix(void) {               /* (0.4.4) the firmware port's year cap (rtc_judge.h): past it, 0 */
+    const int64_t now = (s_clock_frozen ? s_clock_frozen : (int64_t)time(NULL)) + s_clock_shift;
+    return rtcj_unix_sane(now) ? now : 0;
+}
 
 /* ---- the shelf's ports (the tank switcher, common/shelf.h): `storage` as a
  * file (POCKET_TANK_STORAGE, erased = 0xFF like flash) and the NVS namespace

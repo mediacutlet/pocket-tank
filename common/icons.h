@@ -29,18 +29,7 @@ extern const icon_t icon_foot_my_tanks;
 extern const icon_t icon_foot_passport;
 extern const icon_t icon_foot_sand_dollar;
 extern const icon_t icon_foot_settings;
-extern const icon_t icon_bold;
-extern const icon_t icon_cautious;
 extern const icon_t icon_curiosity;
-extern const icon_t icon_curious;
-extern const icon_t icon_energy;
-extern const icon_t icon_hunger;
-extern const icon_t icon_shy;
-extern const icon_t icon_social;
-extern const icon_t icon_solo;
-extern const icon_t icon_stress;
-extern const icon_t icon_trust;
-extern const icon_t icon_unknown_16;
 extern const icon_t icon_unknown_24;
 extern const icon_t icon_ms_crab_find;
 extern const icon_t icon_ms_first_bubbles;
@@ -81,6 +70,7 @@ extern const icon_t icon_shop_snail;
 extern const icon_t icon_shop_tab_bg;
 extern const icon_t icon_shop_tab_decor;
 extern const icon_t icon_shop_tab_earn;
+extern const icon_t icon_shop_tree;
 extern const icon_t icon_shop_urchin;
 extern const icon_t icon_shop_volcano;
 extern const icon_t icon_snail_glass;
@@ -90,8 +80,8 @@ extern const icon_t icon_tool_give;
 extern const icon_t icon_tool_scissors;
 extern const icon_t icon_tool_sponge;
 
-#define ICONS_N 76
-#define ICONS_PIXEL_HASH 0x0a4524f4u
+#define ICONS_N 66
+#define ICONS_PIXEL_HASH 0x3fff212du
 extern const icon_t *const icons_all[ICONS_N];   /* every icon, for the sim's check (the firmware's linker drops it) */
 
 #endif

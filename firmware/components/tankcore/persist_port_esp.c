@@ -2,6 +2,7 @@
  * Wall clock: esp time (set from the PCF85063 RTC at boot in Track 4; until
  * then it is 0 on a cold boot, which simply disables the ravenous rule). */
 #include "progression.h"
+#include "rtc_judge.h"   /* (0.4.4) rtcj_unix_sane: the year cap */
 #include "collection.h"
 #include "gift.h"
 #include "nvs_flash.h"
@@ -93,7 +94,9 @@ bool persist_port_blob_forget(const char *key) {
     return e == ESP_OK;
 }
 int64_t clock_port_now_unix(void) {
-    time_t now = time(NULL); return now > 1700000000 ? (int64_t)now : 0;   /* 0 until the RTC sets it */
+    /* 0 until the RTC sets it; (0.4.4) 0 too for a time past the year cap (rtc_judge.h): the system clock survives a
+       restart and a flash in RTC memory, so a year a never-set chip gave the run before (2044) would carry past the judge */
+    time_t now = time(NULL); return now > 1700000000 && rtcj_unix_sane((int64_t)now) ? (int64_t)now : 0;
 }
 
 /* ---- the shelf's ports (the tank switcher, common/shelf.h): the `storage`

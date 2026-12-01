@@ -804,6 +804,7 @@ void touch_port_poll(tank_t *t) {
     if (touched && !s_down) {
         audio_port_prewarm();                   /* the release's cue plays warm */
         s_press_us = now; s_press_clock = t->clock; s_px = tx; s_py = ty;
+        tank_touch_press(t);                    /* (0.4.4) the light as the press found it, before its drags handle the tank */
         /* snapshot the school: the user aims at where a fish WAS - by release
            a darting fish has moved and the finger hid it the whole time */
         for (int i = 0; i < t->n_fish && i < N_FISH_MAX; i++) { s_fx[i] = t->fish[i].x; s_fy[i] = t->fish[i].y; }
@@ -873,7 +874,7 @@ void touch_port_poll(tank_t *t) {
     if (s_set && !s_cf && !su && !card) {                             /* the settings page owns the glass: segments, LIGHTS OUT's arrows, CLOSE */
         int v = 0, r = render_settings_touch(t, tx, ty, page_gate(&s_page_gate, touched, pressed, now), &v);   /* (a press just
                                                                        as it opened is not its own: page_gate) */
-        if (r && r != SET_TAP_BRIGHT_LIVE && r != SET_TAP_VOLUME_LIVE) ESP_LOGI(TAG, "settings: %s %d", r == SET_TAP_CLOSE ? "CLOSE" : r == SET_TAP_BRIGHT ? "brightness" : r == SET_TAP_VOLUME ? "volume"
+        if (r && r != SET_TAP_BRIGHT_LIVE && r != SET_TAP_VOLUME_LIVE && (!PT_SWITCH_OFF || r < SET_TAP_SWO_PAGE)) ESP_LOGI(TAG, "settings: %s %d", r == SET_TAP_CLOSE ? "CLOSE" : r == SET_TAP_BRIGHT ? "brightness" : r == SET_TAP_VOLUME ? "volume"
                                                   : r == SET_TAP_LIGHT ? "lights out" : r == SET_TAP_SCREEN ? "screen (1 = turned)"
                                                   : r == SET_TAP_FEED ? "auto feed (1 = on)" : r == SET_TAP_ROTATE ? "rotation (1 = locked)"
                                                   : r == SET_TAP_UPDATES ? "UPDATES" : r == SET_TAP_LINK ? "LINK" : r == SET_TAP_GFX ? "graphics quality (1 low .. 3 high)"
@@ -891,6 +892,11 @@ void touch_port_poll(tank_t *t) {
         else if (r == SET_TAP_TO_TANKS) { s_set = false; s_set_from_shelf = false; s_ms = !s_jelly; s_set_what = SET_TAP_TANKS; s_set_val = 0; spent_lift_set(&s_back); }   /* (as the keeper page's: main opens MY TANKS) */
 #endif
         else if (r == SET_TAP_UPDATES) { s_set = false; s_upd = true; updates_page_open(); spent_lift_set(&s_back); page_gate_open(&s_page_gate, now); ESP_LOGI(TAG, "updates page up"); }
+#if PT_SWITCH_OFF                                       /* SWITCH OFF (0.4.4, the Tab5): main lets the power go - or, the cable in, darkens the glass */
+        else if (r == SET_TAP_SWO_PAGE) ESP_LOGI(TAG, "settings: the SWITCH OFF page %s (%s)", v ? "up" : "closed: NO", render_switch_off_page() == SWO_PG_ASK ? "on battery: SWITCH OFF?" : "THE CABLE IS IN");
+        else if (r == SET_TAP_SWITCH_OFF) { s_set_what = r; s_set_val = 0; ESP_LOGI(TAG, "settings: SWITCH OFF"); }
+        else if (r == SET_TAP_DARK_GLASS) { s_set = false; s_set_from_shelf = false; spent_lift_set(&s_back); s_set_what = r; s_set_val = 0; ESP_LOGI(TAG, "settings: DARK GLASS (the cable is in)"); }
+#endif
         else if (r == SET_TAP_LINK && s_jelly) ESP_LOGI(TAG, "settings: LINK - not in a jelly tank (its fish are on the shelf)");
         else if (r == SET_TAP_LINK) { s_set = false; s_set_from_shelf = false; spent_lift_set(&s_back); page_gate_open(&s_page_gate, now); link_dev_page_open(t); }   /* link mode over the live tank (0.4) */
         else if (r == SET_TAP_BRIGHT || r == SET_TAP_BRIGHT_LIVE || r == SET_TAP_VOLUME || r == SET_TAP_VOLUME_LIVE || r == SET_TAP_LIGHT || r == SET_TAP_IDLE || r == SET_TAP_FEED || r == SET_TAP_ROTATE || r == SET_TAP_GFX || r == SET_TAP_VIG) { s_set_what = r; s_set_val = v; }

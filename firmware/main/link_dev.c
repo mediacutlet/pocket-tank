@@ -217,6 +217,7 @@ void link_dev_poll(tank_t *t) {
     if (!L || !G) { tank_link_tick(t, NULL); return; }   /* (no engine yet: only a boot's restore of fish that were away) */
 #ifdef TANK_P4
     if (s_ln.pending) { const int r = link_port_begin_poll(); if (r != LP_BEGIN_WAIT) begun(r); }
+    if (ln_hold_tick(&s_ln, now_ms()) && s_page) ESP_LOGI(TAG, "LINK: STARTING THE LINK (still starting after %d ms)", LN_HOLD_MS);   /* (0.4.4, link_note.h) */
     if (s_on && !link_port_alive()) {          /* (11-24 audit, finding 5) the bus died under the link: say so now, not at the next LINK */
         ESP_LOGE(TAG, "the radio died - every door closes%s", s_page ? "; LINK says it did not start" : "");
         s_dir = false; ln_died(&s_ln, s_page); goodbye(false); link_mode(L, false);   /* (the engine out of link mode, as a close) */
@@ -360,11 +361,11 @@ void tank_ota_valid_now(const char *why);       /* (main.c) before every restart
 /* what c6_ho_step answered, done on the tank task: a card, LINK as always, or the restart */
 static void ho_act(tank_t *t, int a) {
     switch (a) {
-    case C6A_CHECK_WAIT: case C6A_CARD_WAIT: s_page = true; s_ln.card = LN_WAIT; s_ln.down = -1; s_ln_esc = false; render_link_leave();
+    case C6A_CHECK_WAIT: case C6A_CARD_WAIT: s_page = true; s_ln.card = LN_WAIT; s_ln.down = -1; s_ln.held = false; s_ln_esc = false; render_link_leave();
         ESP_LOGI(TAG, "LINK: check first"); break;
     case C6A_CHECK_ESC: case C6A_CARD_ESC: case C6A_ESCAPE: {   /* (the escape chain) its card: STARTING LINK / YOUR DEVICE MAY RESTART SEVERAL TIMES */
         const bool up = s_page && s_ln.card == LN_WAIT && s_ln_esc;   /* (its card already up: a boot of the chain) */
-        s_page = true; s_ln.card = LN_WAIT; s_ln.down = -1; s_ln_esc = true; render_link_leave();
+        s_page = true; s_ln.card = LN_WAIT; s_ln.down = -1; s_ln.held = false; s_ln_esc = true; render_link_leave();
         if (a != C6A_ESCAPE) break;
         /* the chain's restart: its card first, the tank saved - a save that failed restarts nothing (GET HELP: review 9's L2) -
            then 8 s to read it the first time (L4), 3 s on a boot of the chain, then both chips */
@@ -389,8 +390,9 @@ static void ho_poll(tank_t *t) {                /* the facts, every poll: c6_ho_
     if (s_esc_at && esp_timer_get_time() >= s_esc_at) { s_esc_at = 0; tank_ota_valid_now("the radio's restart"); radio_hosted_restart_clean(); }   /* (saved at C6A_ESCAPE; the card read) */
     if (radio_hosted_handover_state(&s_ho_pct) == HO_WRITTEN && !s_ho_written_us) s_ho_written_us = esp_timer_get_time();
     const bool flow = setup_active() && (!s_ho_written_us || esp_timer_get_time() - s_ho_written_us < 30000000);   /* (M5: at most 30 s) */
-    const bool bare = (!touch_port_page_open() || (s_page && s_ln.card == LN_WAIT)) && !setup_active() && !touch_port_confirm_up();
-    ho_act(t, radio_hosted_ho_tick(bare, !s_on && !s_page && !touch_port_page_open() && !setup_active(), flow, s_page && s_ln.card == LN_WAIT));
+    const bool sta_ok = home_net_ho_may(radio_hosted_owner());   /* (0.4.4, home_net.h) no check and no go while the station has the radio */
+    const bool bare = (!touch_port_page_open() || (s_page && s_ln.card == LN_WAIT)) && !setup_active() && !touch_port_confirm_up() && sta_ok;
+    ho_act(t, radio_hosted_ho_tick(bare, !s_on && !s_page && !touch_port_page_open() && !setup_active() && sta_ok, flow, s_page && s_ln.card == LN_WAIT));
 }
 #endif
 bool link_dev_updating(void) {                  /* (M5) UPDATING YOUR DEVICE is up or the write is under way: no MY TANKS, no birth flow (main.c) */
@@ -412,7 +414,8 @@ bool link_dev_busy(void) {                      /* the radio chip is being writt
 void link_dev_page_open(tank_t *t) {
     if (!ensure(t)) return;
 #ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
-    if (!s_on) { const int a = radio_hosted_ho_link(); if (a != C6A_LINK) { ho_act(t, a); return; } }   /* (c6_ho.h: the update first?) */
+    if (!s_on && home_net_ho_may(radio_hosted_owner())) { const int a = radio_hosted_ho_link(); if (a != C6A_LINK) { ho_act(t, a); return; } }   /* (c6_ho.h: the update first?
+                                                   0.4.4: not while the station has the radio - LINK's own start is refused: DID NOT START) */
 #endif
     link_page_begin(t);
 }
@@ -420,7 +423,8 @@ static void link_page_begin(tank_t *t) {
 #ifdef TANK_P4                                  /* the big screens: the start on the radio task, a card meanwhile (link_note.h) */
     if (!s_on && !(ln_open(&s_ln, radio_begin()) & LN_MODE)) {
         s_page = true; s_ln_esc = false; render_link_leave();
-        if (s_ln.card == LN_WAIT) ESP_LOGI(TAG, "LINK: STARTING THE LINK");
+        ln_hold(&s_ln, now_ms());              /* (0.4.4) STARTING THE LINK only if the start is slow (link_note.h LN_HOLD_MS) */
+        if (s_ln.card == LN_WAIT) ESP_LOGI(TAG, "LINK: starting (STARTING THE LINK shows after %d ms)", LN_HOLD_MS);
         else ESP_LOGW(TAG, "LINK: THE LINK DID NOT START");
         return;
     }
@@ -524,6 +528,7 @@ bool link_dev_drift_hit(float x, float y) {
 void link_dev_draw(uint16_t *fb, int stride, double clock) {
 #ifdef TANK_P4
     if (ln_card(&s_ln, s_page)) {
+        if (ln_held(&s_ln)) return;            /* (0.4.4) held back: the tank, nothing over it */
         if (s_ln.card == LN_WAIT) { if (s_ln_esc) render_link_escape(fb, stride); else render_link_wait(fb, stride); }
         else if (s_ln.card == LN_UPD) render_link_updating(fb, stride, s_ho_pct);
         else if (s_ln.card == LN_UPD_FAIL || s_ln.card == LN_UPD_OUT) render_link_update_failed(fb, stride, s_ln.card == LN_UPD_FAIL);

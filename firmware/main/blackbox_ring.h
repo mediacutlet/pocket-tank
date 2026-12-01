@@ -106,7 +106,8 @@ typedef struct __attribute__((packed)) {
     uint8_t  i2c_recov, i2c_last;         /* bus recoveries since boot; the address of the last failure */
     uint8_t  fps, heals;                  /* frames a second (rounded); panel rail heals since boot */
     uint16_t boot_seq;                    /* the low half of this boot's B record seq: ties the beat to its boot */
-    uint16_t spare;
+    uint16_t i2c_tmo;                     /* (0.4.4, was spare: 0 in older beats) I2C transactions that timed out since boot and were
+                                             survived - a quiet soak told from one where timeouts came and did no harm (saturates) */
 } bb_beat_t;
 
 _Static_assert(sizeof(bb_hdr_t) == 8, "bb_hdr_t");

@@ -460,6 +460,10 @@ static struct {
     float t;                                 /* seconds on the current page */
     /* the message page */
     char title[24], line1[40], line2[40]; bool line1_ascii;
+#ifdef TANK_P4
+    char line3[40], line4[40];                              /* (0.4.4) a third and fourth line, the big screens' message pane only */
+    bool wait;                                              /* (0.4.4) the busy page while update mode lets go of the Wi-Fi: no CANCEL */
+#endif
     const char *primary, *secondary, *tertiary; int act_primary, act_secondary, act_tertiary;
     /* the keyboard */
     int  kb_mode, kb_page; bool kb_caps;
@@ -557,6 +561,9 @@ static void message3(const char *title, const char *l1, bool l1_ascii, const cha
     snprintf(s.title, sizeof s.title, "%s", title);
     snprintf(s.line1, sizeof s.line1, "%s", l1 ? l1 : ""); s.line1_ascii = l1_ascii;
     snprintf(s.line2, sizeof s.line2, "%s", l2 ? l2 : "");
+#ifdef TANK_P4
+    s.line3[0] = 0; s.line4[0] = 0;
+#endif
     s.primary = primary; s.act_primary = act_p; s.secondary = secondary; s.act_secondary = act_s;
     s.tertiary = tertiary; s.act_tertiary = act_t;
     go(STEP_MESSAGE, UPD_PG_MESSAGE);
@@ -576,7 +583,13 @@ static void busy(const char *title) {
     snprintf(s.title, sizeof s.title, "%s", title);
     s.percent = -1;
     s.page = UPD_PG_BUSY; s.t = 0; s.hit = HIT_NONE;
+#ifdef TANK_P4
+    s.wait = false;
+#endif
 }
+#ifdef TANK_P4
+void update_show_wait(void) { busy("ONE MOMENT"); s.wait = true; }   /* (0.4.4, Strato's words 11-27; no CANCEL: nothing reads a tap now) */
+#endif
 static void start_scan(void)    { net_port_scan_start(); s.n_aps = 0; s.list_page = 0; go(STEP_SCANNING, UPD_PG_BUSY); busy("LOOKING FOR NETWORKS"); }
 static void start_connect(void) { net_port_connect_start(s.ssid, s.pass); go(STEP_CONNECTING, UPD_PG_BUSY); busy("CONNECTING TO"); }
 static void start_check(void)   { net_port_check_start(); s.have_m = false; go(STEP_CHECKING, UPD_PG_BUSY); busy("CHECKING FOR UPDATES"); }
@@ -667,6 +680,13 @@ static void fail(int err) {
     case NET_ERR_ABORTED:   message("CANCELED", "NOTHING HAS CHANGED", false, "", NULL, 0, NULL, 0); break;
     case NET_ERR_RADIO:     message("NO RADIO", "THE WI-FI RADIO DID NOT", false, "START. TRY AGAIN LATER", NULL, 0, NULL, 0); break;
     case NET_ERR_BOARD:     message("WRONG BOARD", "THIS UPDATE IS FOR", false, "ANOTHER BOARD. NOTHING CHANGED", NULL, 0, NULL, 0); break;
+#ifdef TANK_P4
+    case NET_ERR_LATER:     message("NETWORK SAVED", "THIS TANK CAN SAVE A NETWORK", false, "AND CHECK THE TIME.", NULL, 0, NULL, 0);   /* (0.4.4, Strato's */
+                            snprintf(s.line3, sizeof s.line3, "UPDATES OVER WIFI FOR HOME TANK");                                    /*  words 11-28, on the 10.1: */
+                            snprintf(s.line4, sizeof s.line4, "COMING SOON."); break;                                                /*  "NOT YET" read as wrong) */
+    case NET_ERR_RADIO_UPDATE: message("NOT YET", "THE RADIO CHIP NEEDS ITS UPDATE.", false, "LEAVE THE TANK SWIMMING A FEW", NULL, 0, NULL, 0);   /* (0.4.4, Strato's */
+                            snprintf(s.line3, sizeof s.line3, "MINUTES, THEN TRY AGAIN."); break;                               /*  words 11-27) */
+#endif
     default:                message("SOMETHING WENT WRONG", "NOTHING HAS CHANGED", false, "", "TRY AGAIN", ACT_SCAN, NULL, 0); break;
     }
 }
@@ -912,6 +932,11 @@ void render_clock_sync(uint16_t *fb, int stride, double clock) {   /* the loadin
     render_loading(fb, stride, "WAKING UP", clock, "CHECKING THE TIME");
 }
 #ifdef TANK_P4
+void render_clock_sync_line(uint16_t *fb, int stride, double clock, const char *line) {
+    render_loading(fb, stride, "WAKING UP", clock, line && *line ? line : "CHECKING THE TIME");
+}
+#endif
+#ifdef TANK_P4
 /* THE BIG SCREENS' UPDATE MODE (0.4.3; the frame is render_big.c's): the pages UPDATES and ADD A NETWORK lead to, in one
    pane across the frame beside the rail - the rail all dim, for the tank is not running behind these pages and every
    way out is a button on the page (BACK TO TANK, CANCEL, NOT NOW). The steps, the words, the hold on UPDATE and the
@@ -1046,7 +1071,7 @@ static void render_update_wide(uint16_t *fb, int stride, double clock) {
             static const int DX[8] = { 0, 26, 36, 26, 0, -26, -36, -26 }, DY[8] = { -36, -26, 0, 26, 36, 26, 0, -26 };
             for (int i = 0; i < 8; i++) render_rect(fb, stride, WU_FX(WM_CX + DX[i] - 6), WU_FY(WM_MY + DY[i] - 6), 12, 12, i == lit ? C_EDGE : (i + 7) % 8 == lit ? 0x5a8a94 : C_DIM);
         }
-        if (s.step != STEP_RESTART) wm_btn(fb, stride, WM_BTN_MID_X, WM_BTN_Y, C_INNER, C_EDGE, "CANCEL");
+        if (s.step != STEP_RESTART && !s.wait) wm_btn(fb, stride, WM_BTN_MID_X, WM_BTN_Y, C_INNER, C_EDGE, "CANCEL");
         break;
     case UPD_PG_SCAN: {
         wm_text_c(fb, stride, BIG_WC_Y + 22, 4, C_TEXT, "CHOOSE YOUR NETWORK");
@@ -1138,6 +1163,8 @@ static void render_update_wide(uint16_t *fb, int stride, double clock) {
         wm_text_c(fb, stride, WM_MY - 200, 4, C_TEXT, s.title);
         if (s.line1_ascii) wm_atext_c(fb, stride, WM_MY - 136, 3, C_CAPT, s.line1); else wm_text_c(fb, stride, WM_MY - 136, 3, C_CAPT, s.line1);
         if (s.line2[0]) wm_text_c(fb, stride, WM_MY - 102, 3, C_CAPT, s.line2);
+        if (s.line3[0]) wm_text_c(fb, stride, WM_MY - 68, 3, C_CAPT, s.line3);
+        if (s.line4[0]) wm_text_c(fb, stride, WM_MY - 34, 3, C_CAPT, s.line4);
         if (s.step == STEP_UP_TO_DATE) {
             snprintf(line, sizeof line, "VERSION %s %s", PT_RELEASE, PT_RELEASE_STAGE); wm_text_c(fb, stride, WM_MY - 40, 3, C_QUIET, line);
             float left = 1.0f - s.t / UPD_UP_TO_DATE_S; if (left < 0) left = 0;

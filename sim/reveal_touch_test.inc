@@ -628,24 +628,104 @@ static void rt_gone_mid_more(void) {
     }
     rc_on(false);
 }
+/* DECLINED (0.4.4, Strato 11-25 / 11-28; forgive the kids): NONE on CHOOSE ONE only asks; NONE OF THESE?'s HOLD is KEEP's own -
+   a tap or a double tap never declines, nor does a hold let go early; BACK (a tap; Strato 11-28) is back on CHOOSE ONE with the same three;
+   a full hold declines and closes; in the doorway the hold waits, as KEEP's does (R3-L1) */
+static void rt_none(void) {
+    float kx, ky, bx, by, nx, ny;
+    uint16_t three;
+    if (rt_choosing(&kx, &ky, &bx, &by)) {                           /* a double tap on NONE: the question up, nothing declined */
+        if (!rt_at(SETUP_HIT_NONE, &nx, &ny)) { TFAIL("NONE: no NONE button on CHOOSE ONE"); setup_cancel(&T); return; }
+        three = T.fish[0].evo_offer;
+        dbl(nx, ny); lift(300);
+        if (T.fish[0].evo_wait > 0 || T.fish[0].evo_offer != three) TFAIL("NONE: a double tap on NONE declined (wait %.0f, offer %04x)", T.fish[0].evo_wait, T.fish[0].evo_offer);
+        else if (setup_evo_phase(&T) != SETUP_EVO_KEEP) TFAIL("NONE: a double tap on NONE left phase %d, want its question (%d)", setup_evo_phase(&T), SETUP_EVO_KEEP);
+        tap(kx, ky, 90, 300);                                        /* a tap on HOLD: no answer */
+        if (T.fish[0].evo_wait > 0 || !setup_is_evolve()) TFAIL("NONE: a tap on HOLD declined (wait %.0f, page %d)", T.fish[0].evo_wait, setup_is_evolve());
+        tap(kx, ky, 350, 300);                                       /* let go before the half second: nothing */
+        if (T.fish[0].evo_wait > 0 || !setup_is_evolve()) TFAIL("NONE: HOLD let go at 350 ms declined (wait %.0f)", T.fish[0].evo_wait);
+        tap(bx, by, 90, 300);                                        /* BACK: CHOOSE ONE, the same three, no cost */
+        if (!setup_is_evolve() || setup_evo_phase(&T) != SETUP_EVO_CHOOSE || T.fish[0].evo_offer != three || T.fish[0].evo_wait > 0)
+            TFAIL("NONE: BACK: page %d phase %d offer %04x (was %04x) wait %.0f - want CHOOSE ONE, the same three", setup_is_evolve(), setup_evo_phase(&T), T.fish[0].evo_offer, three, T.fish[0].evo_wait);
+        tap(nx, ny, 90, 300);                                        /* ... and the control: NONE, then HOLD held, declines */
+        tap(kx, ky, 650, 300);
+        if (T.fish[0].evo || T.fish[0].evo_offer || !(T.fish[0].evo_wait >= EVO_DECLINE_MIN_S && T.fish[0].evo_wait <= EVO_DECLINE_MAX_S) || setup_is_evolve() || tank_evo_ready(&T.fish[0]))
+            TFAIL("NONE control: HOLD held: part %d offer %04x wait %.0f page %d ready %d - want no part, nothing on offer, a 4-72 h wait, the page closed",
+                  T.fish[0].evo, T.fish[0].evo_offer, T.fish[0].evo_wait, setup_is_evolve(), tank_evo_ready(&T.fish[0]));
+        if (setup_active()) setup_cancel(&T);
+        T.fish[0].evo_wait = 0;
+    }
+    if (rt_choosing(&kx, &ky, &bx, &by) && rt_at(SETUP_HIT_NONE, &nx, &ny)) {   /* the doorway: the hold waits full-but-short; out of it, declines */
+        tap(nx, ny, 90, 700);
+        T.fish[0].door = DOOR_ASKED; press(kx, ky, 700);
+        if (!setup_is_evolve() || T.fish[0].evo_wait > 0) TFAIL("NONE in the doorway: HOLD 700 ms declined or closed (wait %.0f, page %d)", T.fish[0].evo_wait, setup_is_evolve());
+        if (!(setup_evo_bar(&T) >= 0.85f && setup_evo_bar(&T) < 0.95f)) TFAIL("NONE in the doorway: the bar at %.3f - want just short of full", setup_evo_bar(&T));
+        T.fish[0].door = DOOR_NONE; press(kx, ky, FRAME_MS * 2);
+        if (T.fish[0].evo_wait <= 0 || setup_is_evolve()) TFAIL("NONE: out of the doorway, the held HOLD did not decline (wait %.0f, page %d)", T.fish[0].evo_wait, setup_is_evolve());
+        lift(300);
+        if (setup_active()) setup_cancel(&T);
+        rt_door_clear(); T.fish[0].evo_wait = 0;
+    }
+    if (rt_choosing(&kx, &ky, &bx, &by)) {                           /* next door: no NONE on the glass */
+        T.fish[0].away = true; hold_for(200);
+        if (rt_at(SETUP_HIT_NONE, &nx, &ny)) { tap(nx, ny, 90, 300); if (setup_evo_phase(&T) == SETUP_EVO_KEEP) TFAIL("NONE: the fish next door, NONE still asked"); }
+        rt_door_clear();
+        if (setup_active()) setup_cancel(&T);
+    }
+}
+
+/* (0.4.4 audit r1, TP) NONE's panel: BACK doubled, a firm second press on HOLD inside TAP_W, the fish going next door
+   with the question up, a stray tap in the gap between BACK and HOLD */
+static void rt_none_more(void) {
+    float kx, ky, bx, by, nx, ny; uint16_t three;
+    if (rt_choosing(&kx, &ky, &bx, &by) && rt_at(SETUP_HIT_NONE, &nx, &ny)) {
+        three = T.fish[0].evo_offer;
+        tap(nx, ny, 90, 400);                                           /* the question */
+        dbl(bx, by); lift(300);                                         /* BACK doubled: CHOOSE ONE, not LATER's close */
+        if (!setup_is_evolve() || setup_evo_phase(&T) != SETUP_EVO_CHOOSE) TFAIL("TPX: NONE's BACK doubled: page %d phase %d - want CHOOSE ONE still up", setup_is_evolve(), setup_evo_phase(&T));
+        else printf("TPX: NONE's BACK doubled: CHOOSE ONE stays (ok)\n");
+        if (T.fish[0].evo_offer != three || T.fish[0].evo_wait > 0) TFAIL("TPX: BACK doubled cost something (offer %04x wait %.0f)", T.fish[0].evo_offer, T.fish[0].evo_wait);
+        if (setup_active()) setup_cancel(&T);
+    }
+    if (rt_choosing(&kx, &ky, &bx, &by) && rt_at(SETUP_HIT_NONE, &nx, &ny)) {
+        tap(nx, ny, 90, 60);                                            /* NONE, then a firm press on HOLD 100 ms on, held 900 ms */
+        press(kx, ky, 900); lift(300);
+        if (T.fish[0].evo_wait > 0 || !setup_is_evolve()) TFAIL("TPX: a firm second press on HOLD inside TAP_W declined (wait %.0f page %d)", T.fish[0].evo_wait, setup_is_evolve());
+        else printf("TPX: firm second press on HOLD inside TAP_W: nothing declined (ok)\n");
+        tap(nx, ny, 90, 300);                                           /* a stray tap on NONE's own place in the question (no button there) */
+        if (!setup_is_evolve() || setup_evo_phase(&T) != SETUP_EVO_KEEP || T.fish[0].evo_wait > 0) TFAIL("TPX: a stray tap on NONE's place in the question: page %d phase %d wait %.0f", setup_is_evolve(), setup_evo_phase(&T), T.fish[0].evo_wait);
+        else printf("TPX: stray tap at NONE's place under the question: nothing (ok)\n");
+        T.fish[0].away = true; hold_for(200); press(kx, ky, 900); lift(300);   /* next door with the question up: HOLD does nothing */
+        if (T.fish[0].evo_wait > 0) TFAIL("TPX: next door, HOLD held declined");
+        tap(bx, by, 90, 300);                                           /* BACK still answers */
+        if (!setup_is_evolve() || setup_evo_phase(&T) != SETUP_EVO_CHOOSE) TFAIL("TPX: next door, BACK on NONE's question: page %d phase %d", setup_is_evolve(), setup_evo_phase(&T));
+        else printf("TPX: next door: HOLD nothing, BACK back to CHOOSE ONE (ok)\n");
+        tap(bx, by, 90, 300);                                           /* LATER: the way out */
+        if (setup_is_evolve()) TFAIL("TPX: next door, LATER did not close the page");
+        rt_door_clear();
+        if (setup_active()) setup_cancel(&T);
+    }
+}
 static void reveal_touch_port(void) {
     const int f0 = fails;
     r2_fish(4);
-    rt_keep();
-    rt_away();
-    rt_open();
-    rt_lab();
-    rt_lab_why();
-    rt_notices();
-    rt_close_notices();
-    rt_ready_away();
-    rt_shop_rows();
-    rt_lab_light();
-    rt_sim_card();
-    rt_keep_hold();
-    rt_doorway();
-    rt_gone_mid();
-    rt_gone_mid_more();
-    rt_reset();
+    TP_GROUP(rt_keep);
+    TP_GROUP(rt_away);
+    TP_GROUP(rt_open);
+    TP_GROUP(rt_lab);
+    TP_GROUP(rt_lab_why);
+    TP_GROUP(rt_notices);
+    TP_GROUP(rt_close_notices);
+    TP_GROUP(rt_ready_away);
+    TP_GROUP(rt_shop_rows);
+    TP_GROUP(rt_lab_light);
+    TP_GROUP(rt_sim_card);
+    TP_GROUP(rt_keep_hold);
+    TP_GROUP(rt_doorway);
+    TP_GROUP(rt_none);                                       /* (0.4.4: DECLINED) */
+    TP_GROUP(rt_none_more);
+    TP_GROUP(rt_gone_mid);
+    TP_GROUP(rt_gone_mid_more);
+    TP_GROUP(rt_reset);
     printf("selftest-touch-port: the reveal and the lab (0.4.3 audit r1 TP-1..6, TP-8, TP-9b, PE-3; r2 R2-4, R2-L11, R2-L13, R2-L14, R2-L16, R2-L32; r3 R3-L1, R3-L2) - %s\n", fails == f0 ? "all hold" : "FAILED");
 }

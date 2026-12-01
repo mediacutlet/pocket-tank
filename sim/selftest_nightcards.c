@@ -25,6 +25,13 @@
  *   (C4 checks which survive a full queue: exactly the record's, each once; C6b4 a rollback whose release and clock cancel
  *   under a plain XOR)
  * Red at 7934cb0 (the same file built there): C1, C2, C3a, C3b2, C4, C5, C6b3 - "said 0 times" - and C6a (the save is 2176 B). */
+#ifdef TANK_P4
+#define SIM_SAVE_BYTES 3336   /* a save's length on this board: the big screens' carries the fish tail past 2560 (0.4.4 audit SBG-9) */
+#define SIM_SAVE_BYTES_S "3336"
+#else
+#define SIM_SAVE_BYTES 2320
+#define SIM_SAVE_BYTES_S "2320"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -291,7 +298,7 @@ static void c6(void) {
     nc_dark(true); nc_frames(1, 0); T.tank_ms_bits |= TMS_FIRST_REEF; nc_frames(1, 0);
     progression_save(&T);
     long n = nc_read(b, sizeof b);
-    if (n != 2304) NC_FAIL("C6a: the save is %ld B (want 2304)", n);
+    if (n != SIM_SAVE_BYTES) NC_FAIL("C6a: the save is %ld B (want " SIM_SAVE_BYTES_S ")", n);
     { uint32_t chk, tms; memcpy(&chk, b + 2176, 4); memcpy(&tms, b + 2180, 4);
       if (!chk || !(tms & TMS_FIRST_REEF)) NC_FAIL("C6a: (the test) the record was not written (check %08x, tank badges %05x)", (unsigned)chk, (unsigned)tms); }
     nc_write(b, 2176);
@@ -300,7 +307,7 @@ static void c6(void) {
     long n2 = (progression_save(&T), nc_read(b2, sizeof b2));
     int diffs = 0;
     for (long i = 2176; i < n2; i++) if (b2[i]) diffs++;
-    if (n2 != 2304 || diffs) NC_FAIL("C6a: saved back %ld B, %d nonzero byte(s) past 2176 (want 2304, none)", n2, diffs);
+    if (n2 != SIM_SAVE_BYTES || diffs) NC_FAIL("C6a: saved back %ld B, %d nonzero byte(s) past 2176 (want " SIM_SAVE_BYTES_S ", none)", n2, diffs);
     /* b: a rollback - the record kept as this build wrote it, the head rewritten by 0.4.1 */
     nc_board("c6b"); nc_found(7611);
     nc_dark(true); nc_frames(1, 0); T.tank_ms_bits |= TMS_FIRST_REEF; nc_frames(1, 0);

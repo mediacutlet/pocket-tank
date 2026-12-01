@@ -47,7 +47,7 @@ run_logged() {
 
 cd firmware
 if [[ " $* " != *" --no-build "* ]]; then
-  run_logged "build" "binary size|build complete" idf.py -B "$BUILD" build
+  run_logged "build" "binary size|build complete" idf.py -B "$BUILD" -DPT_I2C_STOCK=${PT_I2C_STOCK:-0} -DPT_I2C_FAULT=${PT_I2C_FAULT:-0} build   # (0.4.4: the bench's two switches, 0 unless set)
 fi
 if [[ " $* " == *" --model "* ]]; then
   run_logged "model flash" "Wrote|verified" python -m esptool --chip esp32s3 -p "$PORT" -b 460800 write_flash 0x290000 ../model/out/model_q4.bin
@@ -55,5 +55,5 @@ if [[ " $* " == *" --model "* ]]; then
   run_logged "model trailer" "Wrote|verified" python -m esptool --chip esp32s3 -p "$PORT" -b 460800 write_flash 0xA8F000 "$BUILD/model_trailer.bin"
   sleep 3
 fi
-run_logged "firmware flash" "verified|Hard resetting" idf.py -B "$BUILD" -p "$PORT" flash
+run_logged "firmware flash" "verified|Hard resetting" idf.py -B "$BUILD" -DPT_I2C_STOCK=${PT_I2C_STOCK:-0} -DPT_I2C_FAULT=${PT_I2C_FAULT:-0} -p "$PORT" flash
 echo "flash: done - the tank boots now; docs/batlog has the pre-flash archive (commit it)"

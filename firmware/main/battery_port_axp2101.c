@@ -72,7 +72,73 @@ static int board_trickle_ma(void) {
     return 25;                             /* 200 mAh */
 }
 
+#ifdef TANK_TAB5_HW
+/* ---- THE TAB5's BATTERY (0.4.4): no PMIC, an INA226 on the pack's line (0x41, 5 mOhm) and common/gauge_2s.h ----
+   The board has no AXP2101: the probe below finds none, battery_port_init says false (no PWR key, no power-off: main.c's
+   s_pmic) and every PMIC call here is a no-op as on the 10.1. Only the meter is the INA226's: battery_port_read /
+   _state / _vbat_mv answer from it, so the pill, the battery page and the LOW BATTERY notice are the pocket boards'
+   own (main.c battery_frame), fed from here. No pack fitted (or one its protection cut): no meter, as on the 10.1 */
+#include "gauge_2s.h"
+extern bool display_port_tab5_charging(void);   /* (display_port_jd9365.c: the IP2326's BAT_STAT on the expander - low only while trickle charging) */
+#define INA226_ADDR 0x41
+static i2c_master_dev_handle_t s_ina;
+static gauge_2s_t s_g;
+static int s_ina_mv, s_ina_ma, s_ina_said = -2;
+static int64_t s_ina_us = -1;
+static bool s_ina_ok;
+static bool ina_r16(uint8_t reg, uint16_t *v) {
+    uint8_t b[2];
+    if (!s_ina || i2c_master_transmit_receive(s_ina, &reg, 1, b, 2, 50) != ESP_OK) return false;
+    *v = (uint16_t)(b[0] << 8 | b[1]); return true;
+}
+static bool ina_w16(uint8_t reg, uint16_t v) { uint8_t b[3] = { reg, (uint8_t)(v >> 8), (uint8_t)v }; return s_ina && i2c_master_transmit(s_ina, b, 3, 50) == ESP_OK; }
+static void tab5_gauge_init(i2c_master_bus_handle_t bus) {
+    i2c_device_config_t c = { .dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = INA226_ADDR, .scl_speed_hz = 400000 };
+    uint16_t mid = 0, did = 0;
+    if (!bus || i2c_master_probe(bus, INA226_ADDR, 50) != ESP_OK || i2c_master_bus_add_device(bus, &c, &s_ina) != ESP_OK) {
+        s_ina = NULL; ESP_LOGW("battery", "Tab5: the INA226 (0x41) did not answer: no battery meter"); return; }
+    if (!ina_r16(0xFE, &mid) || !ina_r16(0xFF, &did) || mid != 0x5449 || did != 0x2260) {
+        ESP_LOGW("battery", "Tab5: 0x41 is not an INA226 (ids %04x %04x): no battery meter", mid, did);
+        i2c_master_bus_rm_device(s_ina); s_ina = NULL; return; }
+    /* config: 16 samples averaged, 1.1 ms for each of the bus and the shunt, both continuously (M5's own setting: 0x0527).
+       The current is read from the shunt's voltage register, so no calibration is needed */
+    const bool ok = ina_w16(0x00, 0x0527);
+    ESP_LOGI("battery", "Tab5: INA226 at 0x41 %s (the pack's voltage and current; the percent from common/gauge_2s.h)", ok ? "set up" : "- its setup write FAILED");
+}
+static void tab5_gauge_poll(void) {
+    const int64_t now = esp_timer_get_time();
+    if (s_ina_us >= 0 && now - s_ina_us < 900000) return;
+    const float dt = s_ina_us < 0 ? 0 : (now - s_ina_us) / 1e6f;
+    s_ina_us = now;
+    uint16_t vb = 0, vs = 0;
+    if (!ina_r16(0x02, &vb) || !ina_r16(0x01, &vs)) { s_ina_ok = false; return; }   /* (a failed read: hidden for that second) */
+    s_ina_mv = gauge_2s_bus_mv(vb); s_ina_ma = gauge_2s_ma(vs);
+    s_ina_ok = gauge_2s_feed(&s_g, s_ina_mv, s_ina_ma, display_port_tab5_charging() ? 0 : 1, dt);
+    const int st = s_ina_ok ? s_g.state : -1;
+    if (st != s_ina_said) {                            /* the log at each change: what the meter makes of the pack */
+        s_ina_said = st;
+        if (st < 0) ESP_LOGI("battery", "Tab5 gauge: %d mV, %d mA - NO BATTERY (the meter hidden)", s_ina_mv, s_ina_ma);
+        else ESP_LOGI("battery", "Tab5 gauge: %d mV, %+d mA -> %d%% %s", s_ina_mv, s_ina_ma, (int)(s_g.pct + 0.5f),
+                      st == BAT_CHARGING ? "CHARGING" : st == BAT_FULL ? "FULL" : st == BAT_PLUGGED ? "PLUGGED (charger resting)" : "ON BATTERY");
+    }
+}
+#endif
+
+#ifdef TANK_TAB5_HW
+/* SWITCH OFF's last word (0.4.4): a reading of the INA226 taken now (its last conversion: 16 x (1.1 + 1.1) ms averaged,
+   ~35 ms old at most) - the gauge's confirmed ON BATTERY AND the pack giving current this moment. A cable in since the
+   last once-a-second reading has taken the load off the pack: no current out of it, no power-off */
+bool battery_port_tab5_on_battery_now(void) {
+    if (!s_ina) return false;
+    s_ina_us = -1; tab5_gauge_poll();
+    return s_ina_ok && s_g.state == BAT_ON_BATTERY && s_ina_ma <= -GAUGE_2S_DIS_MA;
+}
+#endif
+
 bool battery_port_init(i2c_master_bus_handle_t bus) {
+#ifdef TANK_TAB5_HW
+    tab5_gauge_init(bus);                             /* (the meter; the PMIC below is never there on the Tab5) */
+#endif
     if (!bus || i2c_master_probe(bus, AXP2101_ADDR, 50) != ESP_OK) {
         ESP_LOGW("battery", "no AXP2101");
         return false;
@@ -323,6 +389,9 @@ void battery_port_trim_rails(void) {
 }
 
 int battery_port_vbat_mv(void) {
+#ifdef TANK_TAB5_HW
+    if (s_ina) return s_ina_ok ? s_ina_mv : 0;         /* (the PACK's voltage, two cells: the battery page shows it as it is) */
+#endif
     uint8_t h, l;
     if (!s_dev || !rd(0x34, &h) || !rd(0x35, &l)) return 0;
     return ((h & 0x1F) << 8) | l;                     /* 13-bit, 1 mV/LSB (XPowersLib readRegisterH5L8) */
@@ -420,6 +489,16 @@ void battery_port_charge_report(void) {
 }
 
 void battery_port_dump(void) {
+#ifdef TANK_TAB5_HW
+    if (s_ina) {
+        s_ina_us = -1; tab5_gauge_poll();             /* (a fresh read) */
+        ESP_LOGI("battery", "Tab5: INA226 pack %d mV, %+d mA (+ = into the pack) | %s | charger CHG_EN set at boot, BAT_STAT %s",
+                 s_ina_mv, s_ina_ma, s_ina_ok ? "meter shown" : "NO BATTERY, meter hidden", display_port_tab5_charging() ? "low (trickle)" : "high");
+        if (s_ina_ok) ESP_LOGI("battery", "  -> %d%% (at rest %.0f%%), %s", (int)(s_g.pct + 0.5f), gauge_2s_pct(s_ina_mv, s_ina_ma),
+                               s_g.state == BAT_CHARGING ? "CHARGING" : s_g.state == BAT_FULL ? "FULL" : s_g.state == BAT_PLUGGED ? "PLUGGED" : "ON BATTERY");
+        return;
+    }
+#endif
     if (!s_dev) { ESP_LOGW("battery", "no AXP2101"); return; }
     uint8_t st1 = 0, st2 = 0, cfg = 0, dc_en = 0, ldo0 = 0, ldo1 = 0, chg_en = 0, icc = 0, cv = 0, pct = 0;
     uint8_t dcv[5] = {0}, ldov[9] = {0};
@@ -454,6 +533,14 @@ void battery_port_dump(void) {
 }
 
 bool battery_port_read(float *frac, bool *charging) {
+#ifdef TANK_TAB5_HW
+    if (s_ina) {
+        tab5_gauge_poll();
+        if (!s_ina_ok) return false;
+        *frac = s_g.pct / 100.0f; *charging = s_g.state == BAT_CHARGING;
+        return true;
+    }
+#endif
     if (!s_dev) return false;
     int64_t now = esp_timer_get_time();
     if (s_last_us < 0 || now - s_last_us > 900000) {
@@ -472,6 +559,9 @@ bool battery_port_read(float *frac, bool *charging) {
 /* the cable, from the last read (battery_port_read first): charge flowing,
    else VBUS good -> done (or the gauge at 100) = full, otherwise resting */
 int battery_port_state(void) {
+#ifdef TANK_TAB5_HW
+    if (s_ina) return s_ina_ok ? s_g.state : BAT_ON_BATTERY;
+#endif
     if (!s_valid) return BAT_ON_BATTERY;
     if (s_charging) return BAT_CHARGING;
     if (!(s_st1 & 0x20)) return BAT_ON_BATTERY;

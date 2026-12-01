@@ -33,7 +33,7 @@ pass.
 | 9 | the FRONT SLOT: the crab (in a volcano IN FRONT's cave or on its flank; its front lane on the sand; a dig, always), then the snail, then the urchin in their front lane | the crab lowest here too. On the flank (the climb) as in the cave: in the volcano's stack (0.4.2) - not painted under a piece IN FRONT ranked above the volcano, whose overlay (12) goes over it; the volcano's lava and the pieces below keep off it |
 | 10 | RETIRED 0.4 (the sword plant has one depth, BEHIND - no bed IN FRONT is left; the matrix skips its cells). Was: the front grass: the sword plant placed IN FRONT with its every frond, WHOLE - across the arch too, unshaded (drawn live every frame, at the loop's moment) | a bed IN FRONT keeps off only the pieces ranked above it - and (SWIM DEPTH, 0.3.9.4) off any animal IN FRONT of it (every leaf) or THROUGH it (the even leaves): the fish, the shrimp, the seahorse, the crab, the snail, the urchin by their own choice; a crab in a shelter (cave, arch) stays under it. A live piece (11) ranked UNDER it is drawn just before it, so its leaves fall over that piece too |
 | 11 | a placement page's LIVE piece - the page's own, once it has been changed on the page (dragged, re-ranked, re-depthed, recolored; until then it stays baked like the rest) | at its rank: a piece IN FRONT ranked above the sword plant IN FRONT comes here, after the leaves; one ranked under the plant was drawn before the leaves (10); one BEHIND right over the scene (0) - under the grass, so the sword plant (over the seagrass since 0.4) keeps its leaves off it where it is ranked above the plant, by the live piece's own mask (pm_live: never its baked slot, so a CANCEL leaves the scene's masks as they were; `--selftest-place`, the pumpkin BEHIND dragged). The baked pieces ranked above it come back from the scene inside its box (pc_cover_live: a piece whole, the castle's keep and wall), keeping off a fish IN FRONT of the pieces and the leaves of a bed ranked over the covering piece. The front slot is off while a piece IN FRONT is live - a critter in its front lane goes to the TOP lane instead, so it stays before the live piece as it was before the baked one |
-| 12 | the pieces IN FRONT's overlays: crowns, the candle, the volcano's lava and embers, the pumpkin's face and flame | the lava and the pumpkin's face keep off every critter in the front slot - the crab, the snail, the urchin (g_guard / slot_covers in vo_store and pk_store) |
+| 12 | the pieces IN FRONT's overlays: crowns, the candle, the volcano's lava and embers, the pumpkin's face and flame, the festive tree's lights, their glow on its boughs and its star (0.4.4) | the lava, the pumpkin's face and the tree's lights keep off every critter in the front slot - the crab, the snail, the urchin (g_guard / slot_covers in vo_store and pk_store: the tree draws through pk_store, clipped by the pieces above IT - g_st_k, the piece being drawn - and by a sword plant ranked over it). A tree BEHIND draws its lights at rank 0's overlay pass, before the grass: every frond and every animal before it is over its lights |
 | 13 | the TOP lane: the seahorse's front lane, the crab holding a sand dollar up; with a page up, the crab's, the snail's and the urchin's front lane | over the fronds, so the keeper sees the find |
 | 14 | the den's shade in a castle IN FRONT | what was drawn in the den this frame and left marked (a fish in the gate, the crab); the den's own wall and floor carry it in the bake |
 
@@ -44,12 +44,12 @@ pass.
   with a second piece beside the volcano: `--selftest-crab-climb`); the
   URCHIN and the SNAIL in either lane, at a piece's flank and at its
   middle (a cave mouth, the arch, the lantern's face).
-- Pieces: none; the castle, the volcano, the coral, the cluster and the
-  pumpkin, each BEHIND and IN FRONT. (Two pieces at once round the crab's
+- Pieces: none; the castle, the volcano, the coral, the cluster, the
+  pumpkin and the festive tree (0.4.4), each BEHIND and IN FRONT. (Two pieces at once round the crab's
   shelter - the castle with the volcano, either shelter with the coral, the
-  cluster or the pumpkin, each order: `--selftest-roost`.) The coral, the cluster and the pumpkin
+  cluster or the pumpkin, each order: `--selftest-roost`.) The coral, the cluster, the pumpkin and the tree
   have no cave or arch: the crab's shelter states cannot meet them. In
-  front of any of the five a critter in its front lane stands on the
+  front of any of the six a critter in its front lane stands on the
   piece's base line and shows over it; in its back lane the piece covers
   it.
 - Passers: the fish, the shrimp, the snail and the urchin in either lane
@@ -584,3 +584,26 @@ guard only.
 
 **Its camouflage changes its colours, never its layer.** It is drawn by the same call in the same place in every row
 above. What it reads is the baked scene, so no animal passing behind or before it changes its colours.
+
+## The festive tree (0.4.4, docs/festive-tree.md)
+
+A piece like the pumpkin lantern in every row above: item 12, its own decor slot (6) and mask slot (5), BEHIND or IN
+FRONT, baked into the scene with its contact shadow and a low mound of stones round its pot; only its lit cells - the six
+lights, their glow on the boughs with the light off, the star, and the glint - are drawn every frame (rank 12 for a tree IN
+FRONT, rank 0's overlay pass for one BEHIND), through pk_store, so they keep off the pieces above the tree, a sword plant
+ranked over it, a critter in the front slot and a fish in front of the pieces (keep_at).
+
+THE NIGHT LIGHTS (0.4.4, docs/night-lights.md): the pumpkin and the tree each light the tank the same way, both at once when
+both are in the water. Each light is BAKED - on the water and the sand (screened over what is there), on every piece and
+mound painted into the scene, on the fronds per span (and in the grass loop's bake, which keeps every light) - and the
+castle's shadow, its den, the backlit fronds and corals and the casts on the sand are each light's own. Nothing sweeps the
+moved pixels any more: a fish or a critter (rank 4-7, 9, 13) takes one flat touch of the light at its centre on its colours
+as it is drawn (THE MOVERS' TOUCH, MV_TINT), so its place in this stack is unchanged. The food, the bubbles and the coral's
+and the cluster's crowns are not lit. `--selftest-tree` E-G.
+
+The matrix (`--selftest-stack`) runs the tree BEHIND and IN FRONT against the crab, the urchin, the snail and every passer,
+the light on and off. Its boughs overhang open sand at either side of the pot, which its contact shadow darkens: in the
+piece column the matrix counts only the piece's own silhouette (the frame of the piece alone, render_piece_covers) - the
+shadow is the scene's, as the beds' root shading is (`PT_STACK_SHADOW_OLD=1`: counted, as before - the tree's four
+back-lane cells then fail on shadow pixels; the castle's cells are counted as they always were).
+

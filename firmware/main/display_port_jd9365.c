@@ -32,6 +32,7 @@
 #include "driver/i2c_master.h"
 #include "driver/gpio.h"
 #include "driver/ledc.h"
+#include "backlight_map.h"
 #include "driver/ppa.h"
 #include "esp_ldo_regulator.h"
 #include "esp_lcd_mipi_dsi.h"
@@ -395,6 +396,13 @@ static void tab5_reset_panel(void) {
 }
 void display_port_tab5_speaker(bool on) { if (s_iox1) iox_bit(s_iox1, IOX_OUT, 1, on); }
 bool display_port_tab5_charging(void) { return s_iox2 && !(iox_r(s_iox2, IOX_IN) & (1u << 6)); }
+/* THE TAB5's OFF (0.4.4, the switched-off test): PWROFF_PULSE (expander 0x44 P4) toggled ten times, 50 ms apart - M5's own
+   way (M5Unified Power_Class, the Tab5's powerOff) - and the board's power controller (PMS150G, U28) lets go of the supply.
+   The clock chip and the controller stay on the standby rail; the key, or the clock chip's /IRQ, turns the board on again */
+void display_port_tab5_pwroff(void) {
+    if (!s_iox2) return;
+    for (int i = 0; i < 10; i++) { iox_bit(s_iox2, IOX_OUT, 4, i & 1); vTaskDelay(pdMS_TO_TICKS(50)); }
+}
 
 typedef struct { uint8_t cmd; const uint8_t *data; uint8_t n; uint16_t ms; } tab5_cmd_t;
 /* the ST7121's init table (M5's esp_lcd_st7121, Apache-2.0) */
@@ -564,13 +572,23 @@ const char *display_port_tab5_panel(void) { return tab5_panel_name(s_tab5_panel)
 #include "display_p4_beta.c"
 #endif
 
-static void backlight(uint8_t level) {
-#ifdef TANK_P4_LCD7
-    lcd7_mcu_backlight(level);                  /* the 7 inch: its panel controller's PWM (and the PWM pin below, as Waveshare drives both) */
-#endif
-    uint32_t duty = (uint32_t)level * level * ((1u << BL_BITS) - 1) / (255u * 255u);   /* a backlight is linear in light: square the step so 30% looks like 30% */
+static void bl_write(uint32_t duty) {
     ledc_set_duty(LEDC_LOW_SPEED_MODE, BL_CHANNEL, duty);
     ledc_update_duty(LEDC_LOW_SPEED_MODE, BL_CHANNEL);
+}
+static void backlight(uint8_t level) {
+#ifdef TANK_P4_LCD7
+    lcd7_mcu_backlight(bl_mcu(level, BL_FLOOR_LCD7_MCU));   /* the 7 inch: its panel controller's PWM (and the PWM pin below, as Waveshare drives both) */
+#endif
+    bl_write(bl_duty(level, BL_FLOOR, BL_DUTY_MAX));   /* squared above the board's floor: never dark while lit (backlight_map.h, 0.4.4) */
+}
+void display_port_backlight_raw(int duty) {    /* director `bldty N`: the floor's measure */
+    if (duty < 0) duty = 0;
+    if (duty > (int)BL_DUTY_MAX) duty = BL_DUTY_MAX;
+#ifdef TANK_P4_LCD7
+    lcd7_mcu_backlight((uint8_t)(duty * 255 / (int)BL_DUTY_MAX));
+#endif
+    bl_write((uint32_t)duty);
 }
 static bool IRAM_ATTR on_frame_done(esp_lcd_panel_handle_t panel, esp_lcd_dpi_panel_event_data_t *ed, void *ctx) {
     (void)panel; (void)ed; (void)ctx;
@@ -590,7 +608,7 @@ bool display_port_init(void) {
     ESP_ERROR_CHECK(i2c_new_master_bus(&bus, &s_i2c));
     /* the backlight first, dark: the panel shows its RAM until the first frame lands */
     const ledc_timer_config_t bt = { .speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = BL_BITS, .timer_num = BL_TIMER,
-                                     .freq_hz = 5000, .clk_cfg = LEDC_AUTO_CLK };
+                                     .freq_hz = BL_FREQ, .clk_cfg = LEDC_AUTO_CLK };   /* (backlight_map.h: the Tab5 200 Hz) */
 #ifdef TANK_TAB5_HW
     const ledc_channel_config_t bc = { .gpio_num = P4_PIN_LCD_BL_TAB5, .speed_mode = LEDC_LOW_SPEED_MODE, .channel = BL_CHANNEL,
                                        .intr_type = LEDC_INTR_DISABLE, .timer_sel = BL_TIMER, .duty = 0, .hpoint = 0 };
@@ -656,7 +674,7 @@ bool display_port_init(void) {
     ESP_LOGI(TAG, "board: the SMALL HOME TANK, Tab5 (%s %dx%d over %d DSI lanes at %d Mbps) - touch %s, codec ES8388 %s, IMU %s, RTC %s, INA226 %s, charger %s",
              tab5_panel_name(s_tab5_panel), P4_PANEL_W, P4_PANEL_H, P4_DSI_LANES, P4_DSI_MBPS, s_gt911 ? "at 0x55" : "SILENT",
              s_codec ? "answered" : "silent", probe(0x68) ? "BMI270" : "silent", probe(0x32) ? "RX8130CE" : "silent", probe(0x41) ? "answered" : "silent",
-             display_port_tab5_charging() ? "CHARGING" : "idle");
+             display_port_tab5_charging() ? "BAT_STAT low (trickle charge)" : "BAT_STAT high");
 #else
     s_gt911 = probe(I2C_ADDR_GT911) || probe(I2C_ADDR_GT911_ALT);
     s_codec = probe(0x18);
@@ -856,6 +874,11 @@ void display_port_flush(const uint16_t *fb) {
     int64_t t2 = esp_timer_get_time();
     s_wait_us += t1 - t0; s_send_us += t2 - t1;
 }
+
+/* (0.4.4) the turn in flight done: the buffer it reads may be drawn again. Update mode draws its pages into ONE buffer, and
+   the turn (THE PIPELINE) still read the frame's right-hand strips while the next page was drawn over them: on the Tab5's
+   slower PPA, CHOOSE YOUR NETWORK tore and flickered on the right (Strato, 11-29). The tank has two buffers and waits in its restore */
+void display_port_p4_turn_wait(void) { turn_wait(); }
 
 void display_port_sleep(void) {
     turn_wait();                               /* (a turn in flight finishes first) */

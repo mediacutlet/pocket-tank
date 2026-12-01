@@ -11,6 +11,7 @@
  * Mac (tools/test_radio_ram.py) - the audit found this logic had no test at all. */
 #pragma once
 #include <stdbool.h>
+#include <stdint.h>
 
 enum { LN_NONE, LN_WAIT, LN_FAIL, LN_UPD, LN_UPD_FAIL, LN_UPD_OUT };   /* the card on LINK's page (UPD: the one install's handover, below) */
 enum { LN_BEGIN_WAIT = 1, LN_BEGIN_UP = 2, LN_BEGIN_FAIL = 3 };   /* = LP_BEGIN_WAIT / UP / FAIL (link_port_espnow.h) */
@@ -22,14 +23,31 @@ typedef struct {
     int  down;                                   /* LN_TAP_* under the press, -1 = no press */
     bool pending;                                /* a start is with the radio task */
     bool want_dir;                               /* ... and the director's `link on` waits for it */
+    bool held;                                   /* (0.4.4) the WAIT card held back: not drawn, its taps swallowed (ln_hold) */
+    uint32_t held_from;                          /* ... since this ms */
 } link_note_t;
 
-static inline void ln_init(link_note_t *n) { n->card = LN_NONE; n->down = -1; n->pending = false; n->want_dir = false; }
+static inline void ln_init(link_note_t *n) { n->card = LN_NONE; n->down = -1; n->pending = false; n->want_dir = false; n->held = false; n->held_from = 0; }
+
+/* (0.4.4; Strato 11-28 "only show when slow to start") STARTING THE LINK held back LN_HOLD_MS after the tap: our relay
+   answers in ~0.4 s, and the card flashed too short to read. A start that answers inside the hold goes straight to link
+   mode's page (or DID NOT START); a slower one gets the card, the same words, from LN_HOLD_MS. During the hold nothing
+   is drawn over the tank and a tap does nothing (it cannot close a card the keeper never saw). Only ln_open's WAIT is
+   held: the restart chain's card (link_dev.c) shows at once. */
+#define LN_HOLD_MS 1000
+static inline void ln_hold(link_note_t *n, uint32_t now) { if (n->card == LN_WAIT) { n->held = true; n->held_from = now; } }
+static inline bool ln_held(const link_note_t *n) { return n->card == LN_WAIT && n->held; }
+/* the time passes: true = the hold just ended, the card shows from now */
+static inline bool ln_hold_tick(link_note_t *n, uint32_t now) {
+    if (!ln_held(n)) { n->held = false; return false; }
+    if ((int32_t)(now - n->held_from) < LN_HOLD_MS) return false;
+    n->held = false; return true;
+}
 
 /* LINK tapped with the radio down: r is link_port_begin()'s answer. LN_MODE: up now, open link mode's page; else the
  * page opens as a card (WAIT or FAIL). A card left by an earlier `link on` + `link off` is not this page: it goes. */
 static inline int ln_open(link_note_t *n, int r) {
-    n->down = -1;
+    n->down = -1; n->held = false;
     if (r == LN_BEGIN_UP) { n->card = LN_NONE; return LN_MODE; }
     if (r == LN_BEGIN_WAIT) { n->card = LN_WAIT; n->pending = true; return 0; }
     n->card = LN_FAIL; return 0;
@@ -55,7 +73,7 @@ static inline int ln_result(link_note_t *n, bool page_up, int r) {
 static inline void ln_died(link_note_t *n, bool page_up) { n->want_dir = false; if (page_up) { n->card = LN_FAIL; n->down = -1; } }
 /* a press or a lift on a card (down: the page gate's), hit = LN_TAP_* where it is: true = the card closes */
 static inline bool ln_touch(link_note_t *n, bool down, int hit) {
-    if (n->card == LN_NONE || n->card == LN_UPD) { n->down = -1; return false; }   /* (UPDATING has no button: nothing closes it) */
+    if (n->card == LN_NONE || n->card == LN_UPD || ln_held(n)) { n->down = -1; return false; }   /* (a held card: the tap does nothing) */   /* (UPDATING has no button: nothing closes it) */
     if (down && n->down < 0) n->down = hit;
     if (!down && n->down >= 0) {
         const int r = n->down; n->down = -1;

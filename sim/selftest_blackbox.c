@@ -1,5 +1,5 @@
 /* selftest_blackbox.c - --selftest-blackbox (0.4.3, the watch going dark): THE BLACK BOX's ring in flash
- * (firmware/main/blackbox_ring.c, built here whole) and the I2C bus guard's rule (firmware/main/i2c_guard_rule.h).
+ * (firmware/main/blackbox_ring.c, built here whole). The I2C bus guard's rule moved to --selftest-i2cguard (0.4.4).
  *
  * The flash is a RAM image that behaves as NOR does: an erase sets a 4 KB sector to FF, a write can only clear bits -
  * and this one also FAILS THE TEST if a write lands on bytes that are not erased (the ring must never write over a
@@ -10,7 +10,6 @@
 #define BB_TEST_NO_CRC 1
 int bb_test_no_crc;
 #include "../firmware/main/blackbox_ring.c"
-#include "../firmware/main/i2c_guard_rule.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -136,13 +135,7 @@ int selftest_blackbox(void) {
       bb_ring_open(&r2, &FL, 0, BB_BOOT_SECTORS, BB_BOOT_SLOT);
       CHECK(r2.count == n0 - 1, "a flipped bit: %u records, want %u", (unsigned)r2.count, (unsigned)(n0 - 1)); }
 
-    /* 8. the I2C bus guard's rule */
-    CHECK(!i2c_guard_should_recover(false, false, 1, 1LL << 40), "one failure, lines high: a recovery");
-    CHECK(i2c_guard_should_recover(true, false, 1, 1LL << 40), "SDA held low: no recovery");
-    CHECK(i2c_guard_should_recover(false, true, 1, 1LL << 40), "SCL held low: no recovery");
-    CHECK(i2c_guard_should_recover(false, false, I2C_GUARD_RUN, 1LL << 40), "%d failures in a row: no recovery", I2C_GUARD_RUN);
-    CHECK(!i2c_guard_should_recover(false, false, I2C_GUARD_RUN - 1, 1LL << 40), "%d failures in a row: a recovery", I2C_GUARD_RUN - 1);
-    CHECK(!i2c_guard_should_recover(true, true, 99, I2C_GUARD_GAP_US - 1), "a recovery again within the gap");
+    /* 8. (the I2C bus guard's rule: --selftest-i2cguard since 0.4.4, sim/selftest_i2cguard.c) */
 
     /* 9. the PMIC's sources, said */
     { char t[96];

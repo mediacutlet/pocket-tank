@@ -53,6 +53,17 @@ void battery_clock_unknown(bat_t *b) {
     h->since_unix = 0; h->since_owed = 0; b->dirty = true;
 }
 
+void battery_clock_synced(bat_t *b, int64_t now, int64_t was) {
+    bat_hist_t *h = &b->h;
+    if (now > 0 && h->since_unix > now) {                   /* an edge never happens in the future: the clock it was stamped on ran ahead */
+        if (was > 0 && h->since_unix + (now - was) <= now) { battery_clock_moved(b, now - was, BAT_CLOCK_REBASE); return; }
+        h->since_unix = 0; h->since_owed = 0; b->dirty = true;   /* (it cannot be placed: no line until the next cable edge) */
+        return;
+    }
+    if (was > 0) battery_clock_moved(b, now - was, BAT_CLOCK_PAID);
+    else battery_clock_unknown(b);
+}
+
 int battery_tick(bat_t *b, int64_t now, float dt, int pct, int state) {
     if (pct < 0 || pct > 100) return 0;
     bat_hist_t *h = &b->h;

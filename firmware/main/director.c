@@ -51,6 +51,9 @@ bool net_port_set_manifest_url(const char *url);
 #include "render.h"
 #include "esp_random.h"
 #include "gift.h"
+#ifdef TANK_P4
+#include "backlight_map.h"   /* `bldty` (0.4.4) */
+#endif
 /* the console's wire: the USB serial port on the S3 boards; UART0 (the CH343
  * bridge) on the P4 home tank, whose native USB is not wired to a port
  * (CONFIG_POCKET_TANK_CONSOLE_UART, 2026-10-12). CON_OK = there is one. */
@@ -58,16 +61,26 @@ bool net_port_set_manifest_url(const char *url);
 #include "driver/uart.h"
 #define CON_OK 1
 static bool con_install(void) { return uart_driver_install(UART_NUM_0, 1024, 0, 0, NULL, 0) == ESP_OK; }
-static int  con_write(const uint8_t *p, int n, int wait_ms) { (void)wait_ms; return uart_write_bytes(UART_NUM_0, p, n); }
+__attribute__((unused)) static int con_write(const uint8_t *p, int n, int wait_ms) { (void)wait_ms; return uart_write_bytes(UART_NUM_0, p, n); }
 static int  con_read(uint8_t *p, int n) { return uart_read_bytes(UART_NUM_0, p, n, 0); }
 #elif CONFIG_SOC_USB_SERIAL_JTAG_SUPPORTED
 #include "driver/usb_serial_jtag.h"
 #define CON_OK 1
 static bool con_install(void) { usb_serial_jtag_driver_config_t cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT(); return usb_serial_jtag_driver_install(&cfg) == ESP_OK; }
-static int  con_write(const uint8_t *p, int n, int wait_ms) { return usb_serial_jtag_write_bytes(p, n, pdMS_TO_TICKS(wait_ms)); }
+__attribute__((unused)) static int con_write(const uint8_t *p, int n, int wait_ms) { return usb_serial_jtag_write_bytes(p, n, pdMS_TO_TICKS(wait_ms)); }
 static int  con_read(uint8_t *p, int n) { return usb_serial_jtag_read_bytes(p, n, 0); }
 #else
 #define CON_OK 0
+#endif
+/* (0.4.4) IMPROV, the install pages' Wi-Fi handshake: not on the big screens' radio images. Their install page never asks
+   (make_crew_big.py: new_install_improv_wait_time 0 - ESP Web Tools then opens no Improv client at all), Wi-Fi is set up
+   on the tank (SETTINGS > UPDATES > WI-FI), and provisioning mode only held a new install's first boot on a dark glass
+   for 8 s waiting for a page that never asks. The console (`wifi set` included) is unchanged; con_write is marked unused
+   above because only Improv writes to it. */
+#ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
+#define DIR_IMPROV 0
+#else
+#define DIR_IMPROV 1
 #endif
 
 static const char *TAG = "director";
@@ -250,20 +263,23 @@ static void show_state(const tank_t *t) {
              t->courting ? t->fish[t->court_a].name : "no", t->courting ? "+" : "",
              t->courting ? t->fish[t->court_b].name : "", t->spawning ? " (SPAWNING)" : t->court_active > 0 ? " (circling)" : "",
              progression_arrival_pending() ? "staged" : "-");
-    ESP_LOGI(TAG, "sand dollars %d (earned %d) | shop:%s%s%s%s%s%s%s%s%s | colonies %d | %.0f cm trimmed",
+    /* (what is owned: every SD_ITEMS row - 0.4.4, the volcano, the crab, the octopus and the pumpkin were missing and misled a checklist) */
+    ESP_LOGI(TAG, "sand dollars %d (earned %d) | shop:%s%s%s%s%s%s%s%s%s%s%s%s%s%s | colonies %d | %.0f cm trimmed",
              (int)t->sd_balance, (int)t->sd_earned, t->sd_unlocks & SD_ITEM_PLANT ? " plant" : "", t->sd_unlocks & SD_ITEM_SNAIL ? " snail" : "",
              t->sd_unlocks & SD_ITEM_CASTLE ? " castle" : "", t->sd_unlocks & SD_ITEM_CORAL ? " coral" : "", t->sd_unlocks & SD_ITEM_CLUSTER ? " cluster" : "",
              t->sd_unlocks & SD_ITEM_SHRIMP ? " shrimp" : "", t->sd_unlocks & SD_ITEM_URCHIN ? " urchin" : "", t->sd_unlocks & SD_ITEM_SEAHORSE ? " seahorse" : "",
-             t->sd_unlocks ? "" : " -", (int)t->algae_colonies, t->trim_px / PX_PER_CM);
+             t->sd_unlocks & SD_ITEM_PUMPKIN ? " pumpkin" : "", t->sd_unlocks & SD_ITEM_VOLCANO ? " volcano" : "", t->sd_unlocks & SD_ITEM_CRAB ? " crab" : "",
+             t->sd_unlocks & SD_ITEM_OCTOPUS ? " octopus" : "", t->sd_unlocks & SD_ITEM_TREE ? " tree" : "", (t->sd_unlocks & SD_ITEM_ALL_BITS) ? "" : " -", (int)t->algae_colonies, t->trim_px / PX_PER_CM);
     if (t->sd_shelved)                                  /* the decoration shelf (0.3.9): owned, out of the water, growing on; the critters resting (0.4.2) */
-        ESP_LOGI(TAG, "on the shelf:%s%s%s%s%s%s%s%s%s%s%s", t->sd_shelved & SD_ITEM_PLANT ? " plant" : "", t->sd_shelved & SD_ITEM_CASTLE ? " castle" : "",
+        ESP_LOGI(TAG, "on the shelf:%s%s%s%s%s%s%s%s%s%s%s%s%s", t->sd_shelved & SD_ITEM_PLANT ? " plant" : "", t->sd_shelved & SD_ITEM_CASTLE ? " castle" : "",
                  t->sd_shelved & SD_ITEM_CORAL ? " coral" : "", t->sd_shelved & SD_ITEM_CLUSTER ? " cluster" : "", t->sd_shelved & SD_ITEM_PUMPKIN ? " pumpkin" : "",
                  t->sd_shelved & SD_ITEM_VOLCANO ? " volcano" : "", t->sd_shelved & SD_ITEM_SNAIL ? " snail" : "", t->sd_shelved & SD_ITEM_SHRIMP ? " shrimp" : "",
-                 t->sd_shelved & SD_ITEM_URCHIN ? " urchin" : "", t->sd_shelved & SD_ITEM_SEAHORSE ? " seahorse" : "", t->sd_shelved & SD_ITEM_CRAB ? " crab" : ""); if (t->sd_shelved & SD_ITEM_OCTOPUS) ESP_LOGI(TAG, "  shelved too: octopus");
+                 t->sd_shelved & SD_ITEM_URCHIN ? " urchin" : "", t->sd_shelved & SD_ITEM_SEAHORSE ? " seahorse" : "", t->sd_shelved & SD_ITEM_CRAB ? " crab" : "",
+                 t->sd_shelved & SD_ITEM_OCTOPUS ? " octopus" : "", t->sd_shelved & SD_ITEM_TREE ? " tree" : "");
     if (t->sd_locked)                                   /* LOCKED pieces (0.3.9): a held finger passes them by */
-        ESP_LOGI(TAG, "locked in place:%s%s%s%s%s%s", t->sd_locked & SD_ITEM_PLANT ? " plant" : "", t->sd_locked & SD_ITEM_CASTLE ? " castle" : "",
+        ESP_LOGI(TAG, "locked in place:%s%s%s%s%s%s%s", t->sd_locked & SD_ITEM_PLANT ? " plant" : "", t->sd_locked & SD_ITEM_CASTLE ? " castle" : "",
                  t->sd_locked & SD_ITEM_CORAL ? " coral" : "", t->sd_locked & SD_ITEM_CLUSTER ? " cluster" : "", t->sd_locked & SD_ITEM_PUMPKIN ? " pumpkin" : "",
-                 t->sd_locked & SD_ITEM_VOLCANO ? " volcano" : "");
+                 t->sd_locked & SD_ITEM_VOLCANO ? " volcano" : "", t->sd_locked & SD_ITEM_TREE ? " tree" : "");
     if (tank_crit_in(t, SD_ITEM_URCHIN))                 /* where it is, what it is after */
         ESP_LOGI(TAG, "urchin at x %.0f | %s | appetite %.3f | %.0f cm grazed so far (keeps the grass over %.2f)", t->urchin_x,
                  tank_urchin_chewing(t) ? "chewing" : t->urchin_frond >= 0 ? "off to the tall grass" : t->urchin_rest > 0 ? "resting" : "ambling",
@@ -334,7 +350,9 @@ static void wifi_set_raw(const char *args) {
     const bool full = net_port_creds_replaces(ssid, gone);   /* three saved and this is a fourth: said here too */
     if (net_port_creds_set(ssid, pass) && full) ESP_LOGW(TAG, "wifi set: three were saved - %s REPLACED %s (the one used longest ago)", ssid, gone);
 }
+#if DIR_IMPROV
 static void imp_dump(void);
+#endif
 /* rpasstest's pin (0.4, #help "Shrimp shadows?"): the school held swaying across the crab's spot at a depth, every frame (-1: off) */
 static int s_rp_pin = -1, s_rp_pdep = 0; static float s_rp_ph;
 static void rp_pin(tank_t *t) {
@@ -363,7 +381,9 @@ static void run(tank_t *t, char *line) {
         else if (!net_port_creds_forget_one(name)) ESP_LOGW(TAG, "wifi forget: no saved network is named %s (wifi lists them; wifi forget all forgets every one)", name);
         return;
     }
+#if DIR_IMPROV
     if (!strcmp(line, "improv")) { imp_dump(); return; }     /* the handshake's flight recorder */
+#endif
     if (!strncmp(line, "ota tap ", 8)) {                     /* update mode, hands-free: a tap at (x, y) in tank coordinates */
         float x = 0, y = 0;
         if (sscanf(line + 8, "%f %f", &x, &y) == 2 && update_active()) {
@@ -452,10 +472,10 @@ static void run(tank_t *t, char *line) {
                                                                  the grass. old: 0.3.9.6's rule, it goes at once (the pop); new: it stays in sight until it
                                                                  is off the piece */
         if (!t || argc < 2) return;
-        static const char *PN[] = { "castle", "coral", "cluster", "pumpkin", "volcano" };
-        static const int PI[] = { 2, 3, 4, 8, 9 }, PY[] = { 40, 40, 50, 40, 90 };   /* (its body's height above the sand) */
+        static const char *PN[] = { "castle", "coral", "cluster", "pumpkin", "volcano", "tree" };
+        static const int PI[] = { 2, 3, 4, 8, 9, 12 }, PY[] = { 40, 40, 50, 40, 90, 44 };   /* (its body's height above the sand) */
         int i = atoi(argv[1]), k = 4;
-        for (int q = 0; argc >= 4 && q < 5; q++) if (!strcmp(argv[3], PN[q])) k = q;
+        for (int q = 0; argc >= 4 && q < 6; q++) if (!strcmp(argv[3], PN[q])) k = q;
         if (argc >= 3) tank_debug_depth_pop_old(!strcmp(argv[2], "old"));   /* (first: a `poptest <i> new` that fails still leaves the new rule) */
         if (i < 0 || i >= t->n_fish || !tank_decor_in(t, PI[k])) { ESP_LOGW(TAG, "poptest: no fish %d or no %s", i, PN[k]); return; }
         const int z = tank_decor_z(t, PI[k]);
@@ -488,10 +508,10 @@ static void run(tank_t *t, char *line) {
                                                                  11-01). new: they come out round its nearest side, take the front, come to the finger;
                                                                  old: no call - they come behind it */
         if (!t) return;
-        static const char *PN[] = { "castle", "coral", "cluster", "pumpkin", "volcano" };
-        static const int PI[] = { 2, 3, 4, 8, 9 }, PY[] = { 40, 40, 50, 40, 90 };
+        static const char *PN[] = { "castle", "coral", "cluster", "pumpkin", "volcano", "tree" };
+        static const int PI[] = { 2, 3, 4, 8, 9, 12 }, PY[] = { 40, 40, 50, 40, 90, 44 };
         int k = 4;
-        for (int q = 0; argc >= 3 && q < 5; q++) if (!strcmp(argv[2], PN[q])) k = q;
+        for (int q = 0; argc >= 3 && q < 6; q++) if (!strcmp(argv[2], PN[q])) k = q;
         if (argc >= 2) tank_debug_hold_emerge_off(!strcmp(argv[1], "old"));
         if (!tank_decor_in(t, PI[k])) { ESP_LOGW(TAG, "holdtest: no %s", PN[k]); return; }
         const int z = tank_decor_z(t, PI[k]);
@@ -724,8 +744,8 @@ static void run(tank_t *t, char *line) {
                  a >= 0 ? t->fish[a].name : t->breed_a ? "(next door)" : "-", b >= 0 ? t->fish[b].name : t->breed_b ? "(next door)" : "-",
                  (int)t->breed_paid, ST[st], young >= 0 ? ": " : "", young >= 0 ? t->fish[young].name : "");
     } else if (!strcmp(c, "buy") && argc > 1) {      /* buy plant|snail|...|shrimp: the shop's sale, at the price */
-        int item = !strcmp(argv[1], "plant") ? 0 : !strcmp(argv[1], "snail") ? 1 : !strcmp(argv[1], "castle") ? 2 : !strcmp(argv[1], "coral") ? 3 : !strcmp(argv[1], "cluster") ? 4 : !strcmp(argv[1], "shrimp") ? 5 : !strcmp(argv[1], "urchin") ? 6 : !strcmp(argv[1], "seahorse") ? 7 : !strcmp(argv[1], "pumpkin") ? 8 : !strcmp(argv[1], "volcano") ? 9 : !strcmp(argv[1], "crab") ? 10 : !strcmp(argv[1], "octopus") ? 11 : -1;
-        if (item < 0) ESP_LOGW(TAG, "buy plant|snail|castle|coral|cluster|shrimp|urchin|seahorse|pumpkin|volcano|crab|octopus");
+        int item = !strcmp(argv[1], "plant") ? 0 : !strcmp(argv[1], "snail") ? 1 : !strcmp(argv[1], "castle") ? 2 : !strcmp(argv[1], "coral") ? 3 : !strcmp(argv[1], "cluster") ? 4 : !strcmp(argv[1], "shrimp") ? 5 : !strcmp(argv[1], "urchin") ? 6 : !strcmp(argv[1], "seahorse") ? 7 : !strcmp(argv[1], "pumpkin") ? 8 : !strcmp(argv[1], "volcano") ? 9 : !strcmp(argv[1], "crab") ? 10 : !strcmp(argv[1], "octopus") ? 11 : !strcmp(argv[1], "tree") ? 12 : -1;
+        if (item < 0) ESP_LOGW(TAG, "buy plant|snail|castle|coral|cluster|shrimp|urchin|seahorse|pumpkin|volcano|crab|octopus|tree");
         else if (progression_buy(t, item)) ESP_LOGI(TAG, "%s unlocked, %d sand dollars left%s", SD_ITEMS[item].name, (int)t->sd_balance,
                                                     tank_decor_placeable(item) ? " (`place` opens the placement page)" : "");
         else ESP_LOGW(TAG, "%s refused: owned, not sold by this build, or %d < %d", SD_ITEMS[item].name, (int)t->sd_balance, SD_ITEMS[item].price);
@@ -781,8 +801,8 @@ static void run(tank_t *t, char *line) {
         }
     } else if (!strcmp(c, "order")) {                 /* order [plant|castle|coral|cluster|pumpkin forward|back]: the pieces' stack, back to front; a step moves one */
         if (argc > 2) {
-            int item = !strcmp(argv[1], "plant") ? 0 : !strcmp(argv[1], "castle") ? 2 : !strcmp(argv[1], "coral") ? 3 : !strcmp(argv[1], "cluster") ? 4 : !strcmp(argv[1], "pumpkin") ? 8 : !strcmp(argv[1], "volcano") ? 9 : -1;
-            if (item < 0) { ESP_LOGW(TAG, "order plant|castle|coral|cluster|pumpkin|volcano forward|back"); return; }
+            int item = !strcmp(argv[1], "plant") ? 0 : !strcmp(argv[1], "castle") ? 2 : !strcmp(argv[1], "coral") ? 3 : !strcmp(argv[1], "cluster") ? 4 : !strcmp(argv[1], "pumpkin") ? 8 : !strcmp(argv[1], "volcano") ? 9 : !strcmp(argv[1], "tree") ? 12 : -1;
+            if (item < 0) { ESP_LOGW(TAG, "order plant|castle|coral|cluster|pumpkin|volcano|tree forward|back"); return; }
             if (tank_decor_shift(t, item, !strcmp(argv[2], "back") ? -1 : 1)) progression_save(t);
             else ESP_LOGW(TAG, "%s: nothing to pass that way at its depth", SD_ITEMS[item].name);
         }
@@ -847,6 +867,12 @@ static void run(tank_t *t, char *line) {
         if (argc > 1) { int b = atoi(argv[1]); if (b < 0 || b >= BG_N) { ESP_LOGW(TAG, "bg: 0..%d", BG_N - 1); return; } t->bg_now = (uint8_t)b; progression_save(t); }
         for (int b = 0; b < BG_N; b++) ESP_LOGI(TAG, "bg %d %s%s", b, bg_name(b), b == t->bg_now ? "  <- the tank's" : "");
         ESP_LOGI(TAG, "bg: the tank rebuilds on the next frame (the scene, then the grass loop in slices)");
+    } else if (!strcmp(c, "tree")) {                  /* tree [on|off]: the festive tree drawn and lit or not (not saved) - the frame-rate A/B; and its season (0.4.4) */
+        if (argc > 1) render_set_tree_hidden(!strcmp(argv[1], "off"));
+        int all, frame; all = render_tree_px(&frame, NULL);
+        ESP_LOGI(TAG, "tree: %s, %s | %s | %d px, its lights redraw %d a frame at most | the display line every 10 s has the fps and the render ms",
+                 (t->sd_unlocks & SD_ITEM_TREE) ? ((t->sd_shelved & SD_ITEM_TREE) ? "on the shelf" : "in the tank") : "not bought",
+                 render_tree_hidden() ? "HIDDEN - not drawn, no light" : "drawn", SD_TREE_IN_SHOP ? "this build sells it" : "this build does not sell it", all, frame);
     } else if (!strcmp(c, "pumpkin")) {               /* pumpkin [on|off]: drawn and lit or not (not saved) - the frame-rate A/B; and its season */
         if (argc > 1) render_set_pumpkin_hidden(!strcmp(argv[1], "off"));
         ESP_LOGI(TAG, "pumpkin: %s, %s | %s | the display line every 10 s has the fps and the render ms",
@@ -910,24 +936,24 @@ static void run(tank_t *t, char *line) {
             for (int i = 0; i < k; i++) ESP_LOGI(TAG, "next fry: %s - %s %s (%s)%s", rq[i].title, rq[i].words, rq[i].words2, rq[i].progress, rq[i].met ? " MET" : "");
         }
     } else if (!strcmp(c, "sell") && argc > 1) {     /* sell plant|castle|coral|cluster: the sale back at 20% (never the snail) */
-        int item = !strcmp(argv[1], "plant") ? 0 : !strcmp(argv[1], "castle") ? 2 : !strcmp(argv[1], "coral") ? 3 : !strcmp(argv[1], "cluster") ? 4 : !strcmp(argv[1], "pumpkin") ? 8 : !strcmp(argv[1], "volcano") ? 9 : -1;
-        if (item < 0) ESP_LOGW(TAG, "sell plant|castle|coral|cluster|pumpkin|volcano (the snail stays)");
+        int item = !strcmp(argv[1], "plant") ? 0 : !strcmp(argv[1], "castle") ? 2 : !strcmp(argv[1], "coral") ? 3 : !strcmp(argv[1], "cluster") ? 4 : !strcmp(argv[1], "pumpkin") ? 8 : !strcmp(argv[1], "volcano") ? 9 : !strcmp(argv[1], "tree") ? 12 : -1;
+        if (item < 0) ESP_LOGW(TAG, "sell plant|castle|coral|cluster|pumpkin|volcano|tree (the snail stays)");
         else { const int back = progression_sell_value_of(t, item);   /* (before the sale: a staged piece pays for the stages it has) */
                if (progression_sell(t, item)) ESP_LOGI(TAG, "%s sold back for %d, balance %d", SD_ITEMS[item].name, back, (int)t->sd_balance);
                else ESP_LOGW(TAG, "%s: not in the tank", SD_ITEMS[item].name); }
     } else if ((!strcmp(c, "shelve") || !strcmp(c, "unshelve")) && argc > 1) {   /* shelve|unshelve plant|castle|coral|cluster|pumpkin: the decoration shelf (0.3.9) */
-        int item = !strcmp(argv[1], "plant") ? 0 : !strcmp(argv[1], "castle") ? 2 : !strcmp(argv[1], "coral") ? 3 : !strcmp(argv[1], "cluster") ? 4 : !strcmp(argv[1], "pumpkin") ? 8 : !strcmp(argv[1], "volcano") ? 9
+        int item = !strcmp(argv[1], "plant") ? 0 : !strcmp(argv[1], "castle") ? 2 : !strcmp(argv[1], "coral") ? 3 : !strcmp(argv[1], "cluster") ? 4 : !strcmp(argv[1], "pumpkin") ? 8 : !strcmp(argv[1], "volcano") ? 9 : !strcmp(argv[1], "tree") ? 12
                  : !strcmp(argv[1], "snail") ? 1 : !strcmp(argv[1], "shrimp") ? 5 : !strcmp(argv[1], "urchin") ? 6 : !strcmp(argv[1], "seahorse") ? 7 : !strcmp(argv[1], "crab") ? 10 : !strcmp(argv[1], "octopus") ? 11 : -1;   /* (the critters, 0.4.2) */
         bool off = !strcmp(c, "shelve"), crit = item >= 0 && (SD_ITEMS[item].bit & SD_CRIT_BITS);
-        if (item < 0) ESP_LOGW(TAG, "%s plant|castle|coral|cluster|pumpkin|volcano|snail|shrimp|urchin|seahorse|crab", c);
+        if (item < 0) ESP_LOGW(TAG, "%s plant|castle|coral|cluster|pumpkin|volcano|tree|snail|shrimp|urchin|seahorse|crab|octopus", c);
         else if (off ? progression_shelve(t, item) : progression_unshelve(t, item))
             ESP_LOGI(TAG, "%s %s (kept as it is%s)", SD_ITEMS[item].name, off ? "on the shelf" : crit ? "back in the tank where it was" : "back in the tank, on top of its depth",
                      off && (item == 0 || item == 3 || item == 4) ? ", still growing" : off && crit ? ", resting" : "");
         else ESP_LOGW(TAG, "%s: %s", SD_ITEMS[item].name, off ? "not in the tank" : crit && !tank_crit_room(t) ? "no room - five critters in the tank" : "not on the shelf");
     } else if ((!strcmp(c, "lock") || !strcmp(c, "unlock")) && argc > 1) {   /* lock|unlock plant|castle|coral|cluster|pumpkin|volcano: the LOCK on a piece (0.3.9) */
-        int item = !strcmp(argv[1], "plant") ? 0 : !strcmp(argv[1], "castle") ? 2 : !strcmp(argv[1], "coral") ? 3 : !strcmp(argv[1], "cluster") ? 4 : !strcmp(argv[1], "pumpkin") ? 8 : !strcmp(argv[1], "volcano") ? 9 : -1;
+        int item = !strcmp(argv[1], "plant") ? 0 : !strcmp(argv[1], "castle") ? 2 : !strcmp(argv[1], "coral") ? 3 : !strcmp(argv[1], "cluster") ? 4 : !strcmp(argv[1], "pumpkin") ? 8 : !strcmp(argv[1], "volcano") ? 9 : !strcmp(argv[1], "tree") ? 12 : -1;
         bool on = !strcmp(c, "lock");
-        if (item < 0) ESP_LOGW(TAG, "%s plant|castle|coral|cluster|pumpkin|volcano", c);
+        if (item < 0) ESP_LOGW(TAG, "%s plant|castle|coral|cluster|pumpkin|volcano|tree", c);
         else if (progression_lock(t, item, on)) ESP_LOGI(TAG, "%s %s (a held finger %s)", SD_ITEMS[item].name, on ? "LOCKED in place" : "unlocked", on ? "passes it by; its page opens from the shop's MOVE" : "opens its page again");
         else ESP_LOGW(TAG, "%s: %s", SD_ITEMS[item].name, tank_decor_owned(t, item) ? (on ? "already locked" : "not locked") : "not owned");
     } else if (!strcmp(c, "cluster") && argc > 1) {  /* cluster look <0-2> | cluster grow <0..2> (1 = full size, 2 = every tentacle) */
@@ -946,7 +972,7 @@ static void run(tank_t *t, char *line) {
         display_port_p4_debug(m & ~8); device_p4_prefetch(!(m & 8));
         { extern void setup_p4_band_wide(bool on); setup_p4_band_wide(m & 2048); }   /* 2048: the setup flow's bands across the whole glass again (the old look) */
 #endif
-    } else if (!strcmp(c, "place")) {                /* place [plant|castle|coral|cluster|pumpkin] [x [behind|among|front]]: the piece's spot; no x = the page;
+    } else if (!strcmp(c, "place")) {                /* place [plant|castle|coral|cluster|pumpkin|volcano|tree] [x [behind|among|front]]: the piece's spot; no x = the page;
                                                         the plant: place plant <x> [under|over] - BEHIND / IN FRONT OF THE SEAGRASS (0.4.1) */
         int item = 0, a = 1;
         if (argc > 1 && !strcmp(argv[1], "castle")) { item = 2; a = 2; }
@@ -954,8 +980,9 @@ static void run(tank_t *t, char *line) {
         else if (argc > 1 && !strcmp(argv[1], "cluster")) { item = 4; a = 2; }
         else if (argc > 1 && !strcmp(argv[1], "pumpkin")) { item = 8; a = 2; }
         else if (argc > 1 && !strcmp(argv[1], "volcano")) { item = 9; a = 2; }
+        else if (argc > 1 && !strcmp(argv[1], "tree")) { item = 12; a = 2; }
         else if (argc > 1 && !strcmp(argv[1], "plant")) { a = 2; }
-        const char *what = item == 2 ? "castle" : item == 3 ? "coral" : item == 4 ? "cluster" : item == 8 ? "pumpkin" : item == 9 ? "volcano" : "plant";
+        const char *what = item == 2 ? "castle" : item == 3 ? "coral" : item == 4 ? "cluster" : item == 8 ? "pumpkin" : item == 9 ? "volcano" : item == 12 ? "tree" : "plant";
         if (!tank_decor_owned(t, item)) { ESP_LOGW(TAG, "no %s in the tank (`buy %s`)", what, what); return; }
         if (!tank_decor_in(t, item)) { ESP_LOGW(TAG, "the %s is on the shelf (`unshelve %s`)", what, what); return; }
         if (argc <= a) { touch_port_show_shop(false); setup_begin_place(t, item); ESP_LOGI(TAG, "placement page up (drag on the glass, DEPTH, DONE)"); return; }
@@ -1011,8 +1038,17 @@ static void run(tank_t *t, char *line) {
 #ifndef TANK_P4   /* (the big screens keep no black box in 0.4.3: blackbox.h) */
     } else if (!strcmp(c, "blackbox")) {             /* blackbox [all] | blackbox recover | blackbox test rwdt|panic: THE BLACK BOX (0.4.3, blackbox.h) */
         if (argc > 2 && !strcmp(argv[1], "test")) device_blackbox_test(argv[2]);
-        else if (argc > 1 && !strcmp(argv[1], "recover")) ESP_LOGI(TAG, "I2C bus recovery by hand: the PMIC %s", i2c_guard_recover("by hand (director)") ? "answers" : "DOES NOT ANSWER");
+        else if (argc > 1 && !strcmp(argv[1], "recover")) ESP_LOGI(TAG, "I2C bus recovery by hand: the PMIC read %s", i2c_guard_recover("by hand (director)") ? "answered" : "failed (or a line is still held: the recovery's line says)");
         else blackbox_print(argc > 1 && !strcmp(argv[1], "all"));
+#if PT_I2C_FAULT
+    } else if (!strcmp(c, "i2cfault")) {             /* i2cfault sda|scl MS [ADDR [DELAY_US [SKIP]]] | i2cfault probe ADDR: a bus line held low (bench builds only, docs/i2c-044-bench.md) */
+        if (argc > 2 && !strcmp(argv[1], "probe")) i2c_guard_fault_probe((uint8_t)strtol(argv[2], NULL, 0));
+        else if (argc > 2) i2c_guard_fault(!strcmp(argv[1], "sda"), atoi(argv[2]), argc > 3 ? (uint8_t)strtol(argv[3], NULL, 0) : 0, argc > 4 ? atoi(argv[4]) : 0, argc > 5 ? atoi(argv[5]) : 0);
+        else ESP_LOGI(TAG, "i2cfault sda|scl MS [ADDR [DELAY_US [SKIP]]] | i2cfault probe ADDR");
+#endif
+#else
+    } else if (!strcmp(c, "blackbox")) {             /* (0.4.4, the big screens) the run before's breadcrumb (blackbox_p4.c) */
+        blackbox_print(false);
 #endif
     } else if (!strcmp(c, "wdt")) {                  /* wdt [hang]: THE WATCHDOG (0.4) - the longest the tank task went unfed; `wdt hang` hangs it (the chip restarts) */
         device_wdt(argc > 1 && !strcmp(argv[1], "hang"));
@@ -1063,6 +1099,11 @@ static void run(tank_t *t, char *line) {
         int v = atoi(argv[1]); if (v < 0) v = 0; if (v > 255) v = 255;
         display_port_set_brightness((uint8_t)v);
         ESP_LOGI(TAG, "brightness %d/255", v);
+#ifdef TANK_P4
+    } else if (!strcmp(c, "bldty") && argc > 1) {   /* the big screens: raw LED duty 0..1023, no floor (0.4.4) - the threshold's measure */
+        display_port_backlight_raw(atoi(argv[1]));
+        ESP_LOGI(TAG, "backlight duty %d/1023 (floor %u; the slider or the light puts the level back)", atoi(argv[1]), (unsigned)BL_FLOOR);
+#endif
     } else if (!strcmp(c, "clock")) {
         device_clock_log();
     } else if (!strcmp(c, "sleepcfg")) {
@@ -1074,6 +1115,17 @@ static void run(tank_t *t, char *line) {
         ESP_LOGI(TAG, "%s - the USB port vanishes until the wake", n > 0 ? "5 s grace, then deep sleep with the timer" : "the keeper's sleep: the grace, then power-off (the PWR key boots it)");
         vTaskDelay(pdMS_TO_TICKS(50));
         device_sleep(n);
+#if defined(TANK_P4) && !defined(TANK_TAB5_HW) && defined(TANK_POWER_BENCH)   /* (bench builds only: PT_POWER_BENCH=1) */
+    } else if (!strcmp(c, "p4sleep") && argc > 1) {   /* (0.4.4 bench) p4sleep deep S | light [S] [keepc6]: the Waveshare boards' sleep, measured */
+        extern void device_p4_sleep(bool deep, int secs, bool keep_c6);
+        const bool deep = !strcmp(argv[1], "deep");
+        device_p4_sleep(deep, argc > 2 ? atoi(argv[2]) : 0, (argc > 3 && !strcmp(argv[3], "keepc6")) || (argc > 2 && !strcmp(argv[2], "keepc6")));
+#endif
+#if defined(TANK_TAB5_HW) && defined(TANK_POWER_BENCH)
+    } else if (!strcmp(c, "tab5off")) {                /* (0.4.4) the Tab5 switched off by its power controller; N > 0: the clock chip's alarm wakes it in N min */
+        extern void device_tab5_off(int minutes);
+        device_tab5_off(argc > 1 ? atoi(argv[1]) : 0);
+#endif
     } else if (!strcmp(c, "keytime")) {
         int n = argc > 1 ? atoi(argv[1]) : 15; if (n < 1) n = 1; if (n > 60) n = 60;
         battery_port_key_trace(n);
@@ -1462,7 +1514,7 @@ static void run(tank_t *t, char *line) {
     } else if (!strcmp(c, "evo") && argc > 1 && (!strcmp(argv[1], "open") || !strcmp(argv[1], "spin") || !strcmp(argv[1], "loop")
                                                  || !strcmp(argv[1], "pick") || !strcmp(argv[1], "keep") || !strcmp(argv[1], "back") || !strcmp(argv[1], "close") || !strcmp(argv[1], "live"))) {
         /* the reveal's bench (0.4.3): evo open <fish> (a READY fish: its reveal, as the card's tap opens it - stage one with
-           `evo <fish> ready` on a staged tank first) | spin | loop on|off | pick <0..2> | keep | back | close | live on|off. Nothing here keeps
+           `evo <fish> ready` on a staged tank first) | spin | loop on|off | pick <0..2> | keep | none | back | close | live on|off. Nothing here keeps
            a part: KEEP's YES is the glass's alone */
         if (!strcmp(argv[1], "open")) {
             int who = argc > 2 ? find_fish(t, argv[2]) : -1; if (who < 0) { ESP_LOGW(TAG, "evo open <fish>"); return; }
@@ -1501,13 +1553,16 @@ static void run(tank_t *t, char *line) {
         int who = find_fish(t, argv[1]); if (who < 0) { ESP_LOGW(TAG, "no fish '%s'", argv[1]); return; }
         if (!stage_guard(t)) return;
         fish_t *f = &t->fish[who];
-        if (!strcmp(argv[2], "sparkle")) { f->evo = 0; f->evo_offer = 0; progression_set_age(t, who, EVO_AGE - 1800.0f); }
+        f->evo_wait = 0;                             /* (0.4.4) evo <fish> wait <minutes>: declined, that much awake time left to wait */
+        if (!strcmp(argv[2], "wait") && argc > 3) { f->evo = 0; f->evo_offer = 0; progression_set_age(t, who, EVO_AGE + 60.0f); f->evo_wait = atoi(argv[3]) * 60.0; }
+        else if (!strcmp(argv[2], "sparkle")) { f->evo = 0; f->evo_offer = 0; progression_set_age(t, who, EVO_AGE - 1800.0f); }
         else if (!strcmp(argv[2], "ready")) { f->evo = 0; f->evo_offer = 0; progression_set_age(t, who, EVO_AGE + 60.0f); tank_evo_roll(t, f); }
         else if (!strcmp(argv[2], "none")) { f->evo = 0; f->evo_offer = 0; }
         else { int p = atoi(argv[2]); if (p < 1 || p >= EVO_N) { ESP_LOGW(TAG, "evo: a part is 1..%d", EVO_N - 1); return; }
                progression_set_age(t, who, EVO_AGE + 60.0f); f->evo = (uint8_t)p; f->evo_offer = 0; }
         ESP_LOGI(TAG, "evo: %s - part %d (%s), offer %s / %s / %s%s", f->name, f->evo, tank_evo_name(f->evo), tank_evo_name(evo_offer_at(f->evo_offer, 0)),
                  tank_evo_name(evo_offer_at(f->evo_offer, 1)), tank_evo_name(evo_offer_at(f->evo_offer, 2)), progression_evo_sparkle(t, who) ? ", sparkling" : "");
+        if (f->evo_wait > 0) ESP_LOGI(TAG, "evo: %s waits %.0f awake min more", f->name, f->evo_wait / 60);
         progression_save(t);
         show_state(t);
     } else if (!strcmp(c, "form") && argc > 3) {     /* form <fish|all> <shape> <fins> [pattern] (0.4): a staged fish's look, for the eye (names or numbers) */
@@ -1539,6 +1594,7 @@ static void run(tank_t *t, char *line) {
     }
 }
 
+#if DIR_IMPROV
 /* ---- Improv Wi-Fi over serial (docs/OTA.md, 2026-09-30) ----
  * The web installer (ESP Web Tools) speaks Improv on the same USB port after
  * a flash: it asks the device's state and info, then sends a network and a
@@ -1753,13 +1809,16 @@ static bool improv_feed(uint8_t ch) {
     return false;
 }
 
+#endif   /* DIR_IMPROV */
 void director_init(void) {
 #if CON_OK
     if (s_ok) return;                                        /* update mode brought it up already */
     s_ok = con_install();
     ESP_LOGI(TAG, "%s", s_ok ? "console ready (type help)" : "serial driver failed: console off");
     if (nvs_has("bk")) ESP_LOGW(TAG, "a STAGED tank is up: the real tank is parked (restore brings it back)");
+#if DIR_IMPROV
     improv_state();                                          /* the installer page listens for this after a flash */
+#endif
 #else
     ESP_LOGI(TAG, "no USB serial: console off");
 #endif
@@ -1773,7 +1832,7 @@ void director_init(void) {
  * recognized: the page showed "Install" and no Wi-Fi item. director_early
  * runs at the top of app_main: the console, and a small task that answers
  * Improv (and nothing else) until the first director_poll takes over. */
-#if CON_OK
+#if CON_OK && DIR_IMPROV
 static volatile bool s_early_run; static volatile TaskHandle_t s_early;
 static void early_task(void *arg) {
     (void)arg;
@@ -1789,7 +1848,9 @@ static void early_task(void *arg) {
 }
 #endif
 void director_early(void) {
-#if CON_OK
+#if CON_OK && !DIR_IMPROV
+    director_init();                                 /* (the big screens: the console only - no Improv to answer early) */
+#elif CON_OK
     imp_ev('B', (uint8_t)esp_reset_reason(), 0);
     director_init();
     if (!s_ok || s_early) return;
@@ -1803,13 +1864,17 @@ void director_poll(tank_t *t) {
     rp_pin(t);                                       /* (rpasstest: the school pinned over the crab, before the tick and the frame) */
 #if CON_OK
     if (!s_ok) return;
+#if DIR_IMPROV
     if (s_early_run) { s_early_run = false; while (s_early) vTaskDelay(1); imp_ev('H', t != NULL, 0); }   /* the boot's Improv task hands over */
     s_imp_tank = t != NULL;
+#endif
     uint8_t buf[32]; int n;
     while ((n = con_read(buf, sizeof buf)) > 0) {
         for (int i = 0; i < n; i++) {
             char ch = (char)buf[i];
+#if DIR_IMPROV
             if (improv_feed(buf[i])) continue;              /* an Improv packet from the installer page */
+#endif
             if (ch == '\n' || ch == '\r') {
                 if (s_len) { s_line[s_len] = 0; run(t, s_line); }
                 s_len = 0;

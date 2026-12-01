@@ -191,6 +191,37 @@ int selftest_clock_rebase(void) {
         if (k < 0 || memcmp(&was, shelf_get(k), sizeof was)) CR_FAIL("S5: a 30 s correction rewrote the shelved tank's slot");
     }
 
+    /* R6 (0.4.4: the Tab5 seeded 17 years AHEAD from an old save, its chip keeping it): the tank ON THE GLASS, its clock off
+       by years, a day or a minute either way, corrected by the first sync. The boot after it lives only the real time since
+       (nothing for the jump, nothing un-lived), and a power cut before the save is stamped on the new clock lives nothing
+       when the clock went BACK; when it went FORWARD that cut lives the jump, capped (the boards' rule since 0.3.9: the
+       save is asked at once, progression_settings_changed) */
+    {   const int64_t Y = 365LL * DAY;
+        const struct { const char *what; int64_t ahead; } R6[] = {
+            { "17 years ahead", 17 * Y }, { "a day ahead", DAY }, { "a minute ahead", 60 },
+            { "a minute behind", -60 }, { "a day behind", -DAY }, { "17 years behind", -17 * Y } };
+        for (size_t i = 0; i < sizeof R6 / sizeof *R6; i++) {
+            const int64_t jump = -R6[i].ahead;                 /* (the sync moves the clock back by what it was ahead) */
+            char nm[16]; snprintf(nm, sizeof nm, "r6-%zu", i);
+            /* the sync, then the save on the new clock, then 2 real hours off */
+            cr_board(nm); cr_found(7101 + (uint32_t)i * 10);
+            sim_clock_shift(60); cr_boot(7102 + (uint32_t)i * 10); cr_rebase(jump); cr_frames(5); progression_save(&T);
+            sim_clock_shift(2 * H);
+            h = cr_boot(7103 + (uint32_t)i * 10);
+            printf("selftest-clock-rebase: R6 a clock %s, set right by the first sync, 2 h off: lived %.2f h\n", R6[i].what, h);
+            if (h < 1.9f || h > 2.2f) CR_FAIL("R6: a clock %s, corrected, then 2 h off: lived %.2f h, want 2", R6[i].what, h);
+            /* the sync, then a power cut BEFORE the save (its stamp still on the old clock) */
+            cr_board(nm); cr_found(7104 + (uint32_t)i * 10);
+            sim_clock_shift(60); cr_boot(7105 + (uint32_t)i * 10); cr_rebase(jump); cr_frames(1);
+            h = cr_boot(7106 + (uint32_t)i * 10);
+            if (h < 0) h = 0;                                  /* (progression_boot's -1: no span at all - a save stamped after now) */
+            const float cap_h = PROGRESSION_SLEEP_CAP_S / 3600.0f, want_h = jump < 0 ? 0 : (jump / 3600.0f > cap_h ? cap_h : jump / 3600.0f);
+            printf("selftest-clock-rebase: R6 a clock %s, corrected, the power cut before the save: lived %.2f h (want %.2f)\n", R6[i].what, h, want_h);
+            if (h < want_h - 0.1f || h > want_h + 0.1f) CR_FAIL("R6: a clock %s, corrected, cut before the save: lived %.2f h, want %.2f", R6[i].what, h, want_h);
+            for (int f = 0; f < T.n_fish; f++) if (!(T.fish[f].hunger >= 0 && T.fish[f].hunger <= 10)) CR_FAIL("R6: a clock %s: fish %d's hunger %.1f after the correction", R6[i].what, f, T.fish[f].hunger);
+        }
+    }
+
     printf("selftest-clock-rebase: %s\n", s_fail ? "FAIL" : "PASS");
     return s_fail ? 1 : 0;
 }

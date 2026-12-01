@@ -109,7 +109,11 @@ bool board_is_round(void) { return HB_ROUND; }
 bool board_is_watch(void) { return HB_WATCH; }
 bool board_is_square(void) { return HB_SQUARE; }
 static bool g_v1;                                           /* the 1.8's other panel (V1: FT3168, the bias only): the calibration tests run it too */
+#ifdef TANK_P4
+bool board_is_v2(void) { return false; }                     /* (the big screens: an identity panel, glass px = tank px - 0.4.4 audit r1 TP-3) */
+#else
 bool board_is_v2(void) { return HB_V2 && !g_v1; }
+#endif
 bool board_is_175(void) { return false; }
 void display_port_frame_origin(int *px, int *py) { *px = 0; *py = 0; }
 void display_port_panel_to_tank(int px, int py, float *tx, float *ty) { *tx = (float)px; *ty = (float)py; }
@@ -134,8 +138,13 @@ bool link_dev_drift_hit(float x, float y) { (void)x; (void)y; return false; }
 static tank_t T;
 static int64_t g_shelf_press;                              /* touch_port_take_shelf_tap's press time (main.c's waits read it) */
 #define FRAME_MS 40
+#ifdef TANK_P4
+static int panel_w(void) { return TANK_H; }
+static int panel_h(void) { return TANK_W; }
+#else
 static int panel_w(void) { return HB_ROUND ? R_PANEL : HB_SQUARE ? S_PANEL : HB_WATCH ? W_PANEL_W : PANEL_W; }
 static int panel_h(void) { return HB_ROUND ? R_PANEL : HB_SQUARE ? S_PANEL : HB_WATCH ? W_PANEL_H : PANEL_H; }
+#endif
 static void chip_from_panel(int px, int py, int *rx, int *ry) {   /* the CST92xx's mirror bits undone (cst9217_read) */
     if (HB_ROUND || HB_SQUARE) {
         int m = s_cst_mirror, pn = cst_panel();
@@ -3498,60 +3507,206 @@ static void xt_notice_port(void) {
     char cmd[700]; snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir); if (system(cmd)) {}
     printf("selftest-touch-port: the experimental tank's thank-you - %d of 6 (a tap closes it unseen by the tank, the next tap is the tank's, the tank's own press keeps it up, a slow press closes it, a press in the poll it first went up is spent)\n", n);
 }
+/* the groups: on the big screens (an identity panel, 0.4.4 audit r1 TP-3) the groups that know the pocket page's geometry are
+   skipped - the keeper page's foot, the five-fish controls, the small card's GIVE / MORE, the settings sliders, the castle's HOLD
+   spot; PT_TOUCH_GROUPS=1 prints each group's failures */
+#ifdef TANK_TAB5
+#define TP_WORLD "tab5"
+#elif defined(TANK_P4)
+#define TP_WORLD "p4"
+#else
+#define TP_WORLD (HB_ROUND ? "bowl" : HB_WATCH ? "watch" : HB_SQUARE ? "square" : "rect")
+#endif
+#ifdef TANK_P4
+static const char *const TP_BIG_SKIP[] = {   /* (each read 11-30 on p4 with the identity panel: every failure is the pocket page's geometry) */
+    "firm_press", "slow_close", "double_taps", "page_doubles", "shelf_double",             /* the keeper page's foot, the settings sliders */
+    "r2g_shelf_exits", "r2g_slider_cut", "r2g_give_ways", "r2g_rule_rows", "r2g_rule_burst", "r2g_fast_keeper", "r2g_rule_review",
+    "more_pages_doubled",                                                                  /* the small card's GIVE and MORE */
+    "rt_lab_why", "rt_close_notices", "rt_shop_rows", "rt_gone_mid",                       /* five fish's FULL (the cap is 10), the keeper page's CLOSE, the castle's HOLD spot */
+};
+#endif
+static bool tp_skip(const char *g) {
+#ifdef TANK_P4
+    if (getenv("PT_TOUCH_ALL")) return false;
+    for (unsigned i = 0; i < sizeof TP_BIG_SKIP / sizeof TP_BIG_SKIP[0]; i++) if (!strcmp(TP_BIG_SKIP[i], g)) return true;
+#endif
+    (void)g; return false;
+}
+#define TP_GROUP(fn) do { if (tp_skip(#fn)) { if (getenv("PT_TOUCH_GROUPS")) printf("touch-port group %s: skipped on the big screens\n", #fn); break; } \
+                          const int f0_ = fails; fn(); if (getenv("PT_TOUCH_GROUPS")) printf("touch-port group %s: %d failure(s)\n", #fn, fails - f0_); } while (0)
 #include "reveal_touch_test.inc"   /* the reveal and the lab, 0.4.3 audit r1 (TP-1..6, TP-8, TP-9b, PE-3) */
+/* AUTO's double-tap through the real port (0.4.4, the 11-29 reviews of 18fb5185 / 23aa8d51): a dark tank with a LIGHTS OUT time
+ * set, double-tapped on the water, only wakes - the port's polls hand every press to tank_touch_drag, which lights the tank a tick
+ * before the tap comes at the lift (by the chip's silence: CST_LIFT_US here; GT / ST_LIFT_US on the big screens), and a slow
+ * frame at the lift must not matter (23aa8d51's 0.6 s rule failed here). A lit tank's double-tap still puts it out. Frames tick
+ * the tank as main.c does after its polls. */
+#include "tank_events.h"
+#include "advisor.h"
+static float g_lt_dt = FRAME_MS / 1000.0f;
+static int g_lt_on, g_lt_off, g_lt_taps;
+static void lt_tick(void) { tank_tick(&T, g_lt_dt, advisor_rules); notice_tick(&T, g_lt_dt, false); g_lt_dt = FRAME_MS / 1000.0f; }
+static void lt_ev(int ev, int fish, void *ud) { (void)fish; (void)ud; if (ev == TEV_LIGHT_ON) g_lt_on++; if (ev == TEV_LIGHT_OFF) g_lt_off++; if (ev == TEV_TAP) g_lt_taps++; }
+static void lt_spot(float *ox, float *oy) {               /* the open water: farthest from every fish, on no critter */
+    float best = -1;
+    for (float y = TANK_BOT * 0.4f; y <= TANK_BOT * 0.8f; y += 12) for (float x = 60; x <= TANK_W - 60; x += 12) {
+        if (tank_snail_hit(&T, x, y) || tank_urchin_hit(&T, x, y) || tank_crab_hit(&T, x, y) || tank_octopus_hit(&T, x, y)
+            || tank_seahorse_hit(&T, x, y) || tank_shrimp_hit(&T, x, y)) continue;
+        float d = 1e9f;
+        for (int i = 0; i < N_FISH_SLOTS; i++) if (tank_swims(&T, i)) { float dx = T.fish[i].x - x, dy = T.fish[i].y - y; if (dx * dx + dy * dy < d) d = dx * dx + dy * dy; }
+        if (d > best) { best = d; *ox = x; *oy = y; }
+    }
+}
+static void light_tap_port(void) {
+    bare();
+    const bool keep_auto = T.light_auto, keep_off = T.light_manual_off; const int keep_idle = T.light_idle_s;
+    g_frame_hook = lt_tick; tank_events_set(lt_ev, NULL);
+    T.light_auto = true; T.light_manual_off = false; T.light_idle_s = 5;
+    float x = TANK_W * 0.5f, y = TANK_BOT * 0.6f;              /* (lt_spot: the open water, below the feeding surface) */
+    const int presses[2] = { 60, 280 };                         /* a quick tap, and a long one that still makes a double-tap (TAP_WINDOW).
+                                                                   (This world's chip lifts after 60 ms: the timing case that broke 23aa8d51 -
+                                                                   the big screens' 120 ms - is selftest-light-tap's T4) */
+    for (int k = 0; k < 2; k++) {
+        tank_handled(&T); hold_for(6500);
+        if (!T.night) { TFAIL("light-tap: AUTO 5 s still lit after 6.5 s"); break; }
+        g_lt_on = g_lt_off = g_lt_taps = 0;
+        lt_spot(&x, &y); press(x, y, presses[k]); g_lt_dt = 0.25f; lift(100);   /* the lift: a slow frame (main.c's 0.25 s clamp) in the chip's silence, before the tap */
+        if (g_lt_taps != 1) { TFAIL("light-tap: the tap at %.0f,%.0f did not reach the tank (a fish or a critter there?)", x, y); break; }
+        press(x, y, presses[k]); lift(900);                   /* (no slow frame here: between the taps it would only break the burst) */
+        if (T.night || g_lt_on != 1 || g_lt_off || T.still_hush > 0)
+            TFAIL("light-tap: a dark AUTO tank's double-tap (%d ms presses, slow frames at the lifts) did not just wake it (night %d, on %d, off %d, hush %.1f)",
+                  presses[k], T.night, g_lt_on, g_lt_off, T.still_hush);
+        hold_for(1000);
+        lt_spot(&x, &y); tap(x, y, presses[k], 100); tap(x, y, presses[k], 900);
+        if (!T.night || g_lt_off != 1) TFAIL("light-tap: a lit AUTO tank's double-tap (%d ms presses) did not put it out (night %d, off %d)", presses[k], T.night, g_lt_off);
+    }
+    /* a notice the dark held (UPDATED) comes up the moment the waking press lights the tank, inside that press: the lift is a
+       press begun before it (notice_dismiss_held, THE TOUCH RULE) - spent, the notice stays - and the second tap closes it. Neither
+       reaches the tank: it wakes, the notice is read, and nothing puts the light out */
+    tank_handled(&T); hold_for(6500);
+    if (!T.night) TFAIL("light-tap: AUTO 5 s still lit after 6.5 s (the notice case)");
+    notice_updated(); hold_for(400);
+    if (notice_current()) TFAIL("light-tap: the UPDATED notice came up in the dark");
+    g_lt_on = g_lt_off = 0;
+    bool seen = false; g_lt_taps = 0;
+    lt_spot(&x, &y); press(x, y, 60); seen |= notice_current() != NULL; lift(100); seen |= notice_current() != NULL;
+    press(x, y, 60); seen |= notice_current() != NULL; lift(900);
+    if (T.night || g_lt_off || g_lt_on != 1) TFAIL("light-tap: a dark tank with a held notice, double-tapped, did not just wake (night %d, on %d, off %d)", T.night, g_lt_on, g_lt_off);
+    if (!seen) TFAIL("light-tap: the held notice did not come up with the waking press");
+    printf("selftest-touch-port: light-tap: a held notice on the waking press: %d tap(s) reached the tank, notice %s, the light on\n",
+           g_lt_taps, notice_current() ? "still up" : "closed");
+    for (int i = 0; i < 4 && notice_current(); i++) notice_dismiss();
+    g_frame_hook = NULL; tank_events_set(NULL, NULL);
+    T.light_auto = keep_auto; T.light_manual_off = keep_off; T.light_idle_s = keep_idle; tank_handled(&T);
+    bare();
+}
+
+/* (0.4.4 audit r1, TP) LIGHTS OUT's double tap round the other things on the glass; OLDER VERSION over a locked tank, once a partner */
+static void light_more_port(void) {
+    bare();
+    const bool keep_auto = T.light_auto, keep_off = T.light_manual_off; const int keep_idle = T.light_idle_s;
+    g_frame_hook = lt_tick; tank_events_set(lt_ev, NULL);
+    float x, y;
+    /* (a) AUTO lit, a fish card up: a double tap on the water */
+    T.light_auto = true; T.light_manual_off = false; T.light_idle_s = 30; tank_handled(&T); hold_for(500);
+    touch_port_select(0, esp_timer_get_time()); hold_for(200);
+    g_lt_off = 0; lt_spot(&x, &y);
+    { int tl = render_tools_hit(&T, 0, x, y); printf("TPX light: (the spot %.0f,%.0f answers as tool %d with the card up)\n", x, y, tl); }
+    tap(x, y, 60, 100); tap(x, y, 60, 900);
+    printf("TPX light: AUTO lit, a fish card up, double tap on the water: night %d (card %d, tool in hand %d)\n", T.night, touch_port_selected(), T.tool);
+    if (T.night) TFAIL("TPX: AUTO lit, a fish card up: a double tap on the water put the light out (the first tap is the card's: it only closes it)");
+    tank_set_tool(&T, TOOL_HAND);
+    /* (b) AUTO lit, OLDER VERSION up */
+    tank_handled(&T); hold_for(300); notice_sync(&T);
+    notice_old_partner(&T, 0x12345678u, 0x00040200u); hold_for(400);
+    const bool up = notice_current() && notice_current()->kind == NOTICE_OLD_PARTNER;
+    g_lt_off = 0; lt_spot(&x, &y); tap(x, y, 60, 100); tap(x, y, 60, 900);
+    printf("TPX light: AUTO lit, OLDER VERSION up (%d), double tap: card %s, night %d\n", up, notice_current() ? "still up" : "closed", T.night);
+    if (!up || notice_current() || T.night) TFAIL("TPX: AUTO lit, OLDER VERSION up (%d), double tap: card %s, night %d (want it closed, the light on)", up, notice_current() ? "still up" : "closed", T.night);
+    /* (c) OLDER VERSION over a locked tank: no tap closes it, its time does */
+    tank_handled(&T); hold_for(300); notice_sync(&T);
+    notice_old_partner(&T, 0x22345678u, 0); hold_for(400);
+    touch_port_set_touch_lock(true);
+    const bool up2 = notice_current() && notice_current()->kind == NOTICE_OLD_PARTNER;
+    lt_spot(&x, &y); tap(x, y, 60, 300);
+    const bool after_tap = notice_current() != NULL;
+    hold_for(6500);
+    printf("TPX older version over the lock: up %d, after a tap %d, after 6.5 s %d\n", up2, after_tap, notice_current() != NULL);
+    if (!up2 || !after_tap || notice_current()) TFAIL("TPX: OLDER VERSION over the lock: up %d, after tap %d, after 6.5 s %d (want 1, 1, 0)", up2, after_tap, notice_current() != NULL);
+    touch_port_set_touch_lock(false);
+    /* (d) the same partner again this start: no second card */
+    notice_old_partner(&T, 0x22345678u, 0); hold_for(1500);
+    if (notice_current()) TFAIL("TPX: OLDER VERSION said twice for one partner in one start");
+    /* (e) MANUAL: the first lights-out, its notice; one tap on it closes it and is the first of the double tap back on */
+    T.light_auto = false; T.light_manual_off = false; T.light_tip_seen = false; tank_handled(&T); hold_for(500); notice_sync(&T);
+    g_lt_taps = 0; lt_spot(&x, &y); tap(x, y, 60, 100); tap(x, y, 60, 900); hold_for(300);
+    const bool lo = notice_current() && notice_current()->kind == NOTICE_LIGHTS_OUT;
+    printf("TPX light: MANUAL first double tap: night %d, LIGHTS OUT notice %d\n", T.night, lo);
+    if (!T.night || !lo) TFAIL("TPX: MANUAL's first double tap: night %d notice %d", T.night, lo);
+    tap(x, y, 60, 100); tap(x, y, 60, 900);
+    printf("TPX light: then a double tap: night %d, notice %s\n", T.night, notice_current() ? "up" : "gone");
+    if (T.night) TFAIL("TPX: MANUAL: the LIGHTS OUT notice's double tap did not turn the light back on");
+    for (int i = 0; i < 4 && notice_current(); i++) notice_dismiss();
+    g_frame_hook = NULL; tank_events_set(NULL, NULL);
+    T.light_auto = keep_auto; T.light_manual_off = keep_off; T.light_idle_s = keep_idle; tank_handled(&T);
+    bare();
+}
+
 int selftest_touch_port(void) {
     g_log = getenv("PT_TOUCH_LOG") != NULL;
-    char sav[96]; snprintf(sav, sizeof sav, "/tmp/pocket-tank-selftest-touchport-%s.sav", HB_ROUND ? "bowl" : HB_WATCH ? "watch" : HB_SQUARE ? "square" : "rect");
-    setenv("POCKET_TANK_SAVE", sav, 1); remove(sav);   /* (one per world: four worlds' checks at once never share it) */
+    char sav[700]; const char *tmp = getenv("PT_TMP");
+    snprintf(sav, sizeof sav, "%s/pocket-tank-selftest-touchport-%s.sav", tmp && *tmp ? tmp : "/tmp", TP_WORLD);
+    setenv("POCKET_TANK_SAVE", sav, 1); remove(sav);   /* (one per world: six worlds' checks at once never share it; under $PT_TMP - 0.4.4 audit TP-4) */
     tank_init(&T, 9191); progression_boot(&T); progression_setup_done(&T);
     T.trickle_off = true;
     if (!touch_port_init()) { printf("FAIL: touch-port: the port found no chip\n"); return 1; }
     touch_port_set_quiet(false);                             /* (LOADING is over) */
     printf("selftest-touch-port: the %s's port (%s), its calibration and bias on every tap\n",
            HB_ROUND ? "bowl" : HB_WATCH ? "watch" : HB_SQUARE ? "square" : "1.8", s_cst ? "CST92xx" : s_ft ? "FT3168" : "CST816 via esp_lcd");
-    settings_nav();
-    firm_press();
-    slow_close();
-    double_taps();
-    link_holds();
-    mashed_holds();
-    firm_seconds();
-    card_prepress();
-    page_doubles();
-    prompt_over_shelf();
-    shelf_double();
-    lock_card();
-    give_dismiss();
-    notice_under_give();
-    roster_card();
-    r2g_card_doubled();
-    r2g_shelf_exits();
-    r2g_place_sell();
-    r2g_give_step();
-    r2g_gift_back();
-    r2g_stale_lift();
-    r2g_slider_cut();
-    r2g_chord_tap();
-    r2g_slider_no_resave();
-    r2g_give_ways();
-    r2g_rule_rows();
-    r2g_rule_burst();
-    r2g_fast_keeper();
-    r2g_rule_review();
-    r2g_card_gone_more();
-    r2g_give_steps_more();
-    r2g_link_hold();
-    more_pages_doubled();
-    sdg_dial_port();
-    crit_names_port();
-    crit_shelf_port();
-    calib_reach();
-    calib_turns();
-    calib_guided();
-    wheel_feel_port();
-    reset_pages_port();
-    xt_notice_port();
-    reveal_touch_port();
+    TP_GROUP(settings_nav);
+    TP_GROUP(firm_press);
+    TP_GROUP(slow_close);
+    TP_GROUP(double_taps);
+    TP_GROUP(link_holds);
+    TP_GROUP(mashed_holds);
+    TP_GROUP(firm_seconds);
+    TP_GROUP(card_prepress);
+    TP_GROUP(page_doubles);
+    TP_GROUP(prompt_over_shelf);
+    TP_GROUP(shelf_double);
+    TP_GROUP(lock_card);
+    TP_GROUP(give_dismiss);
+    TP_GROUP(notice_under_give);
+    TP_GROUP(roster_card);
+    TP_GROUP(r2g_card_doubled);
+    TP_GROUP(r2g_shelf_exits);
+    TP_GROUP(r2g_place_sell);
+    TP_GROUP(r2g_give_step);
+    TP_GROUP(r2g_gift_back);
+    TP_GROUP(r2g_stale_lift);
+    TP_GROUP(r2g_slider_cut);
+    TP_GROUP(r2g_chord_tap);
+    TP_GROUP(r2g_slider_no_resave);
+    TP_GROUP(r2g_give_ways);
+    TP_GROUP(r2g_rule_rows);
+    TP_GROUP(r2g_rule_burst);
+    TP_GROUP(r2g_fast_keeper);
+    TP_GROUP(r2g_rule_review);
+    TP_GROUP(r2g_card_gone_more);
+    TP_GROUP(r2g_give_steps_more);
+    TP_GROUP(r2g_link_hold);
+    TP_GROUP(more_pages_doubled);
+    TP_GROUP(sdg_dial_port);
+    TP_GROUP(crit_names_port);
+    TP_GROUP(crit_shelf_port);
+    TP_GROUP(calib_reach);
+    TP_GROUP(calib_turns);
+    TP_GROUP(calib_guided);
+    TP_GROUP(wheel_feel_port);
+    TP_GROUP(reset_pages_port);
+    TP_GROUP(xt_notice_port);
+    TP_GROUP(reveal_touch_port);
+    TP_GROUP(light_tap_port);
+    TP_GROUP(light_more_port);
     if (getenv("PT_TOUCH_AUDIT")) audit_probes();
     if (getenv("PT_TOUCH_AUDIT2")) r2_probes();
     if (fails) { printf("selftest-touch-port: %d FAILED\n", fails); return 1; }

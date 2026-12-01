@@ -1,5 +1,6 @@
 /* blackbox.c - THE BLACK BOX (blackbox.h has what it keeps; blackbox_ring.h where and how). */
 #include "blackbox.h"
+#include "display_port.h"
 #include "i2c_guard.h"
 #include "version.h"
 #include "esp_app_desc.h"
@@ -120,7 +121,9 @@ void blackbox_boot_commit(bool restarting) {
     if (i2c_guard_boot_freed()) s_boot.flags |= BB_BF_BUS_FREED;
     if (restarting) s_boot.flags |= BB_BF_NO_PANEL;
     s_boot.panel_restarts = s_crumb.panel_restarts;
-    if (!restarting && s_boot.tries > 0) { s_crumb.panel_restarts = 0; crumb_seal(); }   /* the board answered: the count starts over */
+    if (!restarting && s_boot.tries > 0 && display_port_panel_up()) { s_crumb.panel_restarts = 0; crumb_seal(); }   /* the board answered and its panel
+                                                                       came up: the count starts over (0.4.4, audit F3: not on the board alone - a
+                                                                       panel still down gave 5 restarts a power-on, not 3) */
     if (!s_on) return;
     if (!bb_ring_append(&s_boots, &s_boot, BB_T_BOOT)) { ESP_LOGW(TAG, "the boot record could not be written"); return; }
     s_boot_seq = s_boots.seq;
@@ -215,6 +218,7 @@ static void beat(int ev, const bb_state_t *s, int64_t now) {
     b.fps = s->fps < 0 ? 0 : s->fps > 254.5f ? 255 : (uint8_t)(s->fps + 0.5f);
     b.heals = s->heals > 255 ? 255 : (uint8_t)s->heals;
     b.boot_seq = (uint16_t)s_boot_seq;
+    const uint32_t tmo = i2c_guard_timeouts(); b.i2c_tmo = tmo > 65535 ? 65535 : (uint16_t)tmo;
     if (!bb_ring_append(&s_beats, &b, BB_T_BEAT)) ESP_LOGW(TAG, "a heartbeat could not be written");
     s_last_beat = now;
 }
@@ -273,11 +277,11 @@ static void wall(uint32_t t, char *b, size_t n) {       /* UTC, without newlib's
 static void print_beat(const bb_beat_t *b, const char *lead) {
     char u[16], w[48];
     dur(b->up_s, u, sizeof u); wall(b->wall, w, sizeof w);
-    ESP_LOGI(TAG, "%sboot %u up %s, %s | %s | %s%s%s%s%s%s%s| battery %s%u%% %u mV | heap %u KB | I2C %u failed (last 0x%02x), %u recoveries | %u fps | rail heals %u",
+    ESP_LOGI(TAG, "%sboot %u up %s, %s | %s | %s%s%s%s%s%s%s| battery %s%u%% %u mV | heap %u KB | I2C %u failed (last 0x%02x), %u timed out, %u recoveries | %u fps | rail heals %u",
              lead, b->boot_seq, u, w, bb_event_name(b->event),
              b->state & BB_S_NIGHT ? "light OFF " : "light on ", b->state & BB_S_LINK ? "linked " : "", b->state & BB_S_GRACE ? "IN THE SLEEP'S GRACE " : "",
              b->state & BB_S_CABLE ? "on the cable " : "on battery ", b->state & BB_S_CHARGING ? "charging " : "", b->state & BB_S_NO_PANEL ? "NO PANEL " : "",
-             b->state & BB_S_LOCKED ? "touch locked " : "", b->pct == 255 ? "? " : "", b->pct == 255 ? 0 : b->pct, b->mv, b->heap_kb, b->i2c_fails, b->i2c_last, b->i2c_recov, b->fps, b->heals);
+             b->state & BB_S_LOCKED ? "touch locked " : "", b->pct == 255 ? "? " : "", b->pct == 255 ? 0 : b->pct, b->mv, b->heap_kb, b->i2c_fails, b->i2c_last, b->i2c_tmo, b->i2c_recov, b->fps, b->heals);
 }
 typedef struct { uint32_t n, cap; bb_boot_t *boot; bb_beat_t *last; bool *has; } coll_t;
 static void collect_boot(const void *rec, void *ctx) {

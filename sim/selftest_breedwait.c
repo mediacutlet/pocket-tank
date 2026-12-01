@@ -29,6 +29,13 @@
  *       card said once at the light, the fry the pair's once the fish is home
  * Red before the fix (86b4b9c, and main 7934cb0): W1, W2, W3 (the pair undone, +50, a fry of two other fish), S2 (staged 1)
  * and N (the words). */
+#ifdef TANK_P4
+#define SIM_SAVE_BYTES 3336   /* a save's length on this board: the big screens' carries the fish tail past 2560 (0.4.4 audit SBG-9) */
+#define SIM_SAVE_BYTES_S "3336"
+#else
+#define SIM_SAVE_BYTES 2320
+#define SIM_SAVE_BYTES_S "2320"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -396,7 +403,7 @@ static void case_k(void) {
     {   static uint8_t b[8192]; uint32_t chk = 0, tms = 0; long nb = 0;
         FILE *f = fopen(getenv("POCKET_TANK_SAVE"), "rb"); if (f) { nb = (long)fread(b, 1, sizeof b, f); fclose(f); }
         if (nb >= 2200) { memcpy(&chk, b + 2176, 4); memcpy(&tms, b + 2180, 4); }
-        if (nb != 2304 || !chk || !(tms & TMS_FIRST_REEF)) BW_FAIL("%s: the save (%ld B) does not owe the card (check %08x, tank badges %05x)", w, nb, (unsigned)chk, (unsigned)tms);
+        if (nb != SIM_SAVE_BYTES || !chk || !(tms & TMS_FIRST_REEF)) BW_FAIL("%s: the save (%ld B) does not owe the card (check %08x, tank badges %05x)", w, nb, (unsigned)chk, (unsigned)tms);
     }
     sim_clock_shift(1 * 3600); boot(); s_k_was = false;   /* night 2 (slept again without the light), then the light on */
     T.light_manual_off = false; progression_settings_changed();

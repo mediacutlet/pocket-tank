@@ -227,8 +227,44 @@ void render_stats_card(const tank_t *t, int fish_idx, uint16_t *fb, int stride);
 #define RENDER_TOOLS_GAP 14
 #define RENDER_CARD_HIT_BELOW RENDER_TOOLS_GAP
 #define RENDER_CARD_HIT_SIDE  12
-#define RENDER_CARD_HIT(x, y) ((x) >= RENDER_CARD_X - RENDER_CARD_HIT_SIDE && (x) < RENDER_CARD_X + RENDER_CARD_W + RENDER_CARD_HIT_SIDE && \
+#define RENDER_CARD_HIT1(x, y) ((x) >= RENDER_CARD_X - RENDER_CARD_HIT_SIDE && (x) < RENDER_CARD_X + RENDER_CARD_W + RENDER_CARD_HIT_SIDE && \
                                (y) >= RENDER_CARD_Y && (y) < RENDER_CARD_Y + RENDER_CARD_H + RENDER_CARD_HIT_BELOW)
+/* THE 2x CARD on the big screens (0.4.4, Strato 11-27): the fish card, NEXT and the toolbox at twice their size, the
+ * card's code-drawn icons (common/vicons.c) drawn at 2x; the pocket boards stay at 1x. RENDER_CARD2X 0 in a build keeps
+ * the big screens' card at 1x. With the 2x card up a tap is mapped back to the 1x layout first: RENDER_CARD_HIT,
+ * render_tools_hit, render_give_hit and render_next_hit do it themselves; render_card_tap does it for anything else. */
+#ifndef RENDER_CARD2X
+#define RENDER_CARD2X 1
+#endif
+/* THE BIG CARD's SCALE, in halves (Strato 11-29): 4 = the 2x card on the real Tab5 (its 5 inch glass); 3 = the 1.5x card
+ * on every other big screen - the Waveshare 10.1 and 8 inch, AND the 7 inch, which shares the Tab5's 720-tall world
+ * (TANK_TAB5) on Waveshare's board (TANK_P4_LCD7); 2 = the 1x card (the pocket boards, or RENDER_CARD2X 0) */
+#if defined(TANK_P4) && RENDER_CARD2X && defined(TANK_TAB5) && !defined(TANK_P4_LCD7)
+#define RENDER_CARD_HS 4
+#elif defined(TANK_P4) && RENDER_CARD2X
+#define RENDER_CARD_HS 3
+#else
+#define RENDER_CARD_HS 2
+#endif
+void render_card_tap(float *x, float *y);
+bool render_card_hit(float x, float y);
+/* make the card's code-drawn icons now (main.c at init; their cost at boot, not mid-frame): how many were made, and *hash
+ * the FNV-1a of their pixels - RENDER_VICONS_HASH is the sim's, so a board's boot log checks its own once */
+int  render_vicons_warm(uint32_t *hash);
+#if RENDER_CARD_HS == 3
+#define RENDER_VICONS_HASH 0x7e2570fau   /* the Waveshare screens (the 7 inch too): the eleven at 1x and at 1.5x, the heart at 2x */
+#elif defined(TANK_P4) && RENDER_CARD2X
+#define RENDER_VICONS_HASH 0x25daf28fu   /* the Tab5: the eleven at 1x and at 2x (--selftest-vicons pins it) */
+#else
+#define RENDER_VICONS_HASH 0x4fdff8b1u   /* the pocket boards: the eleven at 1x and the heart at 2x */
+#endif
+#define RENDER_CARD_HIT(x, y) render_card_hit((float)(x), (float)(y))
+#ifdef PT_SIM_SWITCHES
+void render_card2x(int on);   /* (the sim) the 2x card off and on again from code - PT_CARD2X=0 in the environment, the same */
+void render_card2x_keep(int on);   /* (the sim's test) ... without a redraw asked for */
+int  render_card_drawn_scale(void);   /* (the sim's test) the scale the card's cache was drawn for: 1, 2 (2x), 3 (1.5x) */
+int  render_card2x_queued(void);   /* (the sim's test) the icons the last redraw queued for 2x */
+#endif
 void render_set_card_cache(uint16_t *buf);
 void render_set_modal_cache(uint16_t *give, uint16_t *gift);
 void render_modal_cache_on(bool on);   /* false: drawn whole (the bakes kept) - measuring */   /* the GIVE modal's and the gift card's bakes (GIFT_CARD_W x GIFT_CARD_H each; NULL: drawn whole) */
@@ -520,6 +556,18 @@ size_t render_decor_scratch_size(void);
 /* the pumpkin lantern (0.3.6, SD_ITEM_PUMPKIN): its sprite's pixels, and
  * in *glow the ones redrawn every frame (the face + the flame) */
 int    render_pumpkin_px(int *glow);   /* its pixels; *glow = the ones redrawn every frame */
+int    render_tree_px(int *frame, int *frame_last);   /* the festive tree (0.4.4): its pixels; *frame = the lit cells redrawn every frame, *frame_last = the last frame's count */
+void   render_debug_loop_one_light(bool on);   /* (tests) the grass loop's bake keeps the first light only, as before 0.4.4 */
+void   render_debug_lights_off(bool off);   /* (the sim's measure, 0.4.4) no night light at all: the pieces alone */
+void   render_night_light_counts(int *span_px, int *movers);   /* the last frame's per-frame light: lit frond span pixels, movers touched */
+int    render_night_lights(int items[2]);   /* the last frame's night lights: how many, and whose (8 the pumpkin, 12 the tree) */
+int    render_night_light_item(void);   /* the last frame's (first) night light: 8 the pumpkin, 12 the tree, -1 none (0.4.4; the tests) */
+void   render_set_tree_hidden(bool hidden);   /* the frame-rate A/B (director `tree off`, 0.4.4): not drawn, no light */
+bool   render_tree_hidden(void);
+void   render_debug_tree_level(float level);   /* (the sim: the tree's lights all held at level 0..1; < 0 = their own rhythm) */
+#ifndef ESP_PLATFORM
+void   render_debug_tree_late(bool on);       /* (the sim: the tree's lights drawn again after the animals, over them - --selftest-tree H's control) */
+#endif
 /* the touched mask and the restore (2026-10-23; render.c "The TOUCHED mask"): the firmware keeps a mask per framebuffer
  * (RENDER_DIRTY_WORDS words), hands the frame's over before render_tank, says when a frame is a whole page
  * (render_touch_all), and once the frame has left the wire puts the scene back under it (render_restore_touched: the
@@ -860,6 +908,8 @@ void render_glyph(uint16_t *fb, int stride, int x, int y, int scale, uint32_t rg
 #define EVP_BACK_W   110
 #define EVP_KEEP_W   150
 #define EVP_KEEP_X   (PAGE_W - 48 - EVP_KEEP_W)
+#define EVP_NONE_W   80                   /* (0.4.4) NONE, between LATER and KEEP THIS on CHOOSE ONE: 6 px clear of each */
+#define EVP_NONE_X   (EVP_BACK_X + EVP_BACK_W + 6)
 #define EVP_FISH_Y0  40                   /* THE REVEAL KEPT: the fish's moving box, the page's width, under the title */
 #define EVP_FISH_Y1  (EVP_TILE_Y - 7)     /* ... to just above the KEEP box (6 px over the tiles) */
 enum { EVP_CLOSED, EVP_SPIN, EVP_LANDED };
@@ -870,6 +920,7 @@ typedef struct {
     bool     family[3]; const char *from[3];   /* a parent's part: the two-fish mark, and FROM <NAME> when the parent is here */
     int8_t   sel;                              /* the tile being tried on (-1: none) */
     bool     choosing, confirm;                /* all three are known; KEEP THIS was tapped (the second ask) */
+    bool     none;                             /* (0.4.4) the second ask is NONE OF THESE? (with confirm; sel is not used for it) */
     bool     away;                             /* the fish is visiting next door (0.4.3 audit r1 TP-7): kept only at home - no KEEP THIS, no YES */
     float    hold;                             /* KEEP?'s YES held: 0..1 of its hold (0.4.3 audit r2, R2-L32) */
 } evo_page_t;
@@ -1028,6 +1079,14 @@ bool render_crab_collect_hit(const tank_t *t, float x, float y);
 bool render_octo_collect_hit(const tank_t *t, float x, float y);   /* the octopus card's COLLECT (0.4.3): the crab's box */   /* the crab card's COLLECT (a sand dollar held up, 0.3.9.4) */
 #define SEAHORSE_CARD_W 336
 #define SEAHORSE_CARD_H (188 + CRIT_NAME_ROW_H)
+/* SWITCH OFF (0.4.4): the Tab5 only - defined for every world so a shared file can ask (render_big.c says the rest) */
+#if defined(TANK_TAB5) && !defined(TANK_P4_LCD7)
+#define PT_SWITCH_OFF 1
+#else
+#define PT_SWITCH_OFF 0
+#endif
+enum { SET_TAP_SWO_PAGE = 30, SET_TAP_SWITCH_OFF = 31, SET_TAP_DARK_GLASS = 32 };
+enum { SWO_PG_NONE = 0, SWO_PG_ASK, SWO_PG_CABLE };
 /* the milestones page (the bowl has its own rows and buttons: render.c) */
 #ifdef TANK_ROUND
 #define MSP_ROW_Y0    56
@@ -1058,6 +1117,22 @@ void render_big_pocket_pages(bool on);      /* the pocket shop and settings page
 enum { SET_TAP_TO_TANK = 20, SET_TAP_TO_KEEPER = 21, SET_TAP_TO_SHOP = 22, SET_TAP_TO_VISITORS = 23, SET_TAP_TO_TANKS = 24 };
 enum { BIGSET_BRIGHT, BIGSET_VOLUME, BIGSET_LIGHT_PREV, BIGSET_LIGHT_NEXT, BIGSET_VIG_ON, BIGSET_VIG_OFF, BIGSET_FEED_ON, BIGSET_FEED_OFF, BIGSET_UPDATES, BIGSET_LINK };
 void render_big_settings_where(int what, int pct, int *x, int *y);   /* (the tests) a slider at a percent, a button's middle: frame px */
+/* SWITCH OFF (0.4.4, the Tab5 only - Strato 11-29 "Yes, build it", the words approved as written): the settings page's TANK
+ * column has a SWITCH OFF row beside UPDATES (a power sign on its button). Its tap opens a page over settings, at once:
+ *   ON BATTERY (the gauge's own word, confirmed: render_switch_off_power(1))  SWITCH OFF? / YOUR FISH WAIT FOR YOU. TAP THE
+ *     BUTTON ON THE SIDE TO TURN IT BACK ON. / SWITCH OFF, NO  -> SET_TAP_SWITCH_OFF: the platform saves and lets the power go
+ *   anything else (the cable in, the meter hidden, no reading yet)  THE CABLE IS IN / THE GLASS GOES DARK SO IT KEEPS
+ *     CHARGING. UNPLUG IT TO SWITCH OFF. / DARK GLASS, NO  -> SET_TAP_DARK_GLASS: the platform's dark-glass sleep
+ * The page follows the gauge while it is up (the cable in under it: the second page). NO closes it (SET_TAP_SWO_PAGE 0; its
+ * opening is SET_TAP_SWO_PAGE 1 - nothing for the platform to do). Never a power-off on a cable: the platform asks the gauge
+ * again before it lets go. Every other world: none of it (PT_SWITCH_OFF 0). */
+enum { BIGSET_SWITCH_OFF = 40, BIGSET_SWO_YES, BIGSET_SWO_NO };   /* (render_big_settings_where: the row's button, the page's two) */
+#if PT_SWITCH_OFF
+void render_switch_off_power(int on_battery);   /* every frame: 1 = the gauge says ON BATTERY (confirmed, real); 0 = anything else */
+void render_switch_off_open(bool on);           /* (the director, the tests, the platform) the page up / down */
+int  render_switch_off_page(void);              /* SWO_PG_* as it would be drawn now */
+bool render_switch_off_answer(bool on_battery_now);   /* at SET_TAP_SWITCH_OFF, the platform's fresh gauge reading: false = refused (the page shows THE CABLE IS IN) */
+#endif
 void render_big_shop_pick(const tank_t *t, int area, int code, bool earn);   /* (the director, the shots) that area, that row picked */
 bool render_big_shop_where(const tank_t *t, int code, int btn, int *x, int *y);   /* (the tests) a row's middle (btn < 0), the pane's button btn */
 void render_big_shop_tab(int area, int *x, int *y);

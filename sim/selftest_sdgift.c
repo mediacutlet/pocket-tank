@@ -1,6 +1,13 @@
 #define _DEFAULT_SOURCE   /* setenv under -std=c11 (glibc) */
 /* selftest_sdgift.c — SAND DOLLAR GIFTS (0.4.2): the sim's pictures and checks.
  *   ./fishsim --sdgift-shot <prefix>   the looks, for Strato's approval */
+#ifdef TANK_P4
+#define SIM_SAVE_BYTES 3336   /* a save's length on this board: the big screens' carries the fish tail past 2560 (0.4.4 audit SBG-9) */
+#define SIM_SAVE_BYTES_S "3336"
+#else
+#define SIM_SAVE_BYTES 2320
+#define SIM_SAVE_BYTES_S "2320"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -398,7 +405,7 @@ static void save_rules(void) {
     progression_wake(&t, 0);
     SCHECK(!memcmp(&t.sdg, &want, sizeof want) && t.sd_balance == 1234, "the book did not come back from the save (seq %u, out %u, bal %d)", t.sdg.seq, t.sdg.out.nonce, t.sd_balance);
     static uint8_t f[4096]; FILE *fp = fopen(sav, "rb"); size_t n = fp ? fread(f, 1, sizeof f, fp) : 0; if (fp) fclose(fp);
-    SCHECK(n == 2304, "the save is %zu B (want 2304)", n);
+    SCHECK(n == SIM_SAVE_BYTES, "the save is %zu B (want " SIM_SAVE_BYTES_S ")", n);
     uint32_t seq; memcpy(&seq, f + 2016 + 12, 4); SCHECK(seq == 7, "the giving count is not at 2028 (%u)", seq);
     fp = fopen(sav, "wb"); if (fp) { fwrite(f, 1, 2008, fp); fclose(fp); }   /* the save before this build: no book */
     tank_init(&t, 31); progression_wake(&t, 0);

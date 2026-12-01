@@ -21,7 +21,7 @@ B=${TANK_BUILD:-~/.cache/pocket-tank/fw-build-175c}   # another checkout (a work
 . ~/esp/esp-idf/export.sh > /dev/null 2>&1 || { echo "flash_round: ESP-IDF export failed"; exit 1; }
 [ -f firmware/keys/ota_signing_key.pem ] || { echo "flash_round: no firmware/keys/ota_signing_key.pem - tools/ota_key.sh"; exit 1; }
 LOG=$(mktemp); trap 'rm -f "$LOG"' EXIT
-( cd firmware && idf.py -B "$B" -DSDKCONFIG="$B/sdkconfig" -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.round" build ) > "$LOG" 2>&1 \
+( cd firmware && idf.py -B "$B" -DPT_I2C_STOCK=${PT_I2C_STOCK:-0} -DPT_I2C_FAULT=${PT_I2C_FAULT:-0} -DSDKCONFIG="$B/sdkconfig" -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.round" build ) > "$LOG" 2>&1 \
   || { echo "flash_round: build FAILED"; grep -Ei "error|fatal|failed" "$LOG" | head -30; exit 1; }
 grep -E "pocket_tank.bin binary size" "$LOG" || true
 grep -q "CONFIG_POCKET_TANK_ROUND=y" "$B/sdkconfig" || { echo "flash_round: $B is not a ROUND build"; exit 1; }

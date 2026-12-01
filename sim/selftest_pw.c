@@ -732,6 +732,8 @@ static void case_q(void) {
     progression_save(&T);
     char cmd[2400]; const char *site = getenv("SBG_SITE"); const char *sv = getenv("POCKET_TANK_SAVE");
     if (!site || !sv) { PW_FAIL("Q: SBG_SITE / POCKET_TANK_SAVE"); return; }
+    { FILE *sf = fopen(site, "rb");                      /* a tree without the site (the public one ships no site/): nothing to run the page's script from */
+      if (!sf) { printf("pw Q: skipped: no %s in this tree\n", site); return; } fclose(sf); }
     snprintf(cmd, sizeof cmd, "node -e \"const fs=require('fs');const B=require('%s');const s=new Uint8Array(fs.readFileSync('%s'));const o=B.freshIds(s);fs.writeFileSync('%s',Buffer.from(o));console.log('pw Q: node freshIds:',s.length,'->',o.length,'bytes')\"", site, sv, sv);
     if (system(cmd) != 0) { PW_FAIL("Q: node"); return; }
     boot(); int ok = 0, same_id = 0;

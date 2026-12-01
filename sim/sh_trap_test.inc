@@ -193,6 +193,14 @@ static int selftest_sh_trap_more(void) {
     const bool old = getenv("PT_SH_TRAP_OLD") != NULL;
     tank_debug_exit_old(old);   /* (the control: 0.4.3's way out) */
     const float lo = TANK_BOT - 80, fy = TANK_BOT - 170;
+#ifdef CONFIG_POCKET_TANK_320X240
+    /* (this fork) the fish cases' finger, among the pieces: TANK_BOT - 170 is y 70 on this glass, over the tops of all three they
+       stage here (the cluster's y 104, the coral's 132, the pumpkin's 142), and a fish behind them swam straight up to it and
+       passed with its way out gone. At y 140 the finger stands under the cluster's and the coral's tops, as the 1.8's (y 198)
+       stands under the volcano's and the castle's, and the fish has to come out round them; with the finger anywhere from y 130
+       to 150 all three fail without the way out, and from y 125 up the three in a row passes without it */
+    const float fy_fish = TANK_BOT - 100;
+#endif
     { const int it[3] = { 2, 3, 9 }, z[3] = { DECOR_Z_FRONT, DECOR_Z_FRONT, DECOR_Z_FRONT };   /* three in a row: the castle, the coral, the volcano */
       sht_stage(it, z, 3, 12); fails += !sht_seahorse("castle | coral | volcano, in the second gap", sht_gap_mid(3, 9), lo, 0, 0, 0, 60);
       sht_stage(it, z, 3, 12); fails += !sht_seahorse("castle | coral | volcano, in the first gap", sht_gap_mid(2, 3), lo, 0, 0, 0, 60); }
@@ -214,11 +222,12 @@ static int selftest_sh_trap_more(void) {
          coral it stands 8 px off whatever is asked, and the two reach within 26 px of both glasses with no top to go over - a fish
          behind them has no way out at all (CYD.md, Still open: the volcano at its own spot). The pumpkin stands in for it: the widest
          piece that stands 70 px from the coral here, the pair across the floor as the 1.8's is, the way out over their top. With the
-         way out taken away (tank_debug_hold_emerge_off) both fail, the fish hidden, as the 1.8's do; PT_SH_TRAP_OLD fails 70 px
-         apart and passes 40, where the 1.8's pass both */
+         way out alone taken away for a run (piece_exit returning false) both fail, the fish hidden, where the 1.8's two pass and
+         its three in a row fails; tank_debug_hold_emerge_off is no control for it, as it takes the finger's call away too (the
+         fish's hold_call) and every case fails whatever the way out does. PT_SH_TRAP_OLD passes both, as it passes the 1.8's */
       { const int ip[2] = { 3, 8 };
-        sht_stage(ip, z, 2, 70); fails += !sht_fish("coral | pumpkin 70 px apart, a fish behind, a held finger", sht_gap_mid(3, 8), lo, sht_gap_mid(3, 8), fy, 30);
-        sht_stage(ip, z, 2, 40); fails += !sht_fish("coral | pumpkin 40 px apart, a fish behind, a held finger", sht_gap_mid(3, 8), lo, sht_gap_mid(3, 8), fy, 30); } }
+        sht_stage(ip, z, 2, 70); fails += !sht_fish("coral | pumpkin 70 px apart, a fish behind, a held finger", sht_gap_mid(3, 8), lo, sht_gap_mid(3, 8), fy_fish, 30);
+        sht_stage(ip, z, 2, 40); fails += !sht_fish("coral | pumpkin 40 px apart, a fish behind, a held finger", sht_gap_mid(3, 8), lo, sht_gap_mid(3, 8), fy_fish, 30); } }
 #else
       sht_stage(it, z, 2, 70); fails += !sht_fish("coral | volcano 70 px apart, a fish behind, a held finger", sht_gap_mid(3, 9), lo, sht_gap_mid(3, 9), fy, 30);
       sht_stage(it, z, 2, 40); fails += !sht_fish("coral | volcano 40 px apart, a fish behind, a held finger", sht_gap_mid(3, 9), lo, sht_gap_mid(3, 9), fy, 30); }
@@ -228,9 +237,9 @@ static int selftest_sh_trap_more(void) {
 #ifdef CONFIG_POCKET_TANK_320X240
       /* (this fork) and the full castle is as wide, its top at y 64, where this fish (size 1.12) needs 67 to go over: the three in a
          row are the reef cluster, the coral and the pumpkin, overlapping as the 1.8's three do, the way out over the cluster's top.
-         Without the way out it fails as the 1.8's does; PT_SH_TRAP_OLD passes it, as it passes the 1.8's */
+         With piece_exit returning false it fails, the fish hidden, as the 1.8's does; PT_SH_TRAP_OLD passes it, as it passes the 1.8's */
       { const int i3[3] = { 4, 3, 8 };
-        sht_stage(i3, z, 3, 30); fails += !sht_fish("cluster | coral | pumpkin, a fish behind, a held finger", sht_gap_mid(3, 8), lo, sht_gap_mid(4, 3), fy, 30); } }
+        sht_stage(i3, z, 3, 30); fails += !sht_fish("cluster | coral | pumpkin, a fish behind, a held finger", sht_gap_mid(3, 8), lo, sht_gap_mid(4, 3), fy_fish, 30); } }
 #else
       sht_stage(it, z, 3, 30); fails += !sht_fish("castle | coral | volcano, a fish behind, a held finger", sht_gap_mid(3, 9), lo, sht_gap_mid(2, 3), fy, 30); }
 #endif

@@ -2255,10 +2255,19 @@ upstream's text but for one block.
      part is the pumpkin's, the widest piece that stands 70 px from the
      coral, and the castle's the reef cluster's, the biggest piece a size
      1.12 fish can clear, the stagings spanning the floor and overlapping
-     as the 1.8's do. To show such a staging catches its bug, take the way
-     out away (`tank_debug_hold_emerge_off`); `PT_SH_TRAP_OLD` does not do
-     it, as upstream's three fish cases pass it on the 1.8 too (here it
-     fails the 70 px pair alone). `--selftest-tree`'s G takes a pixel
+     as the 1.8's do. Their finger moves too: upstream's `TANK_BOT - 170`
+     is y 70 on this glass, over the tops of the three pieces they stage,
+     and a fish behind them swims straight up to it, needing no way out, so
+     here it is `TANK_BOT - 100`, under the cluster's and the coral's tops,
+     as the 1.8's is under the volcano's. To show such a staging catches
+     its bug, take the way out alone away: `piece_exit` in `common/tank.c`
+     returning false for a run fails all three, the fish hidden (on the 1.8
+     it fails upstream's three in a row, and its two pairs pass). Neither
+     control shows it. `tank_debug_hold_emerge_off` takes the fish's call
+     to the finger away too (`hold_call`), so every case fails whatever the
+     way out does - the staging at y 70 failed it too, and passed without
+     the way out; `PT_SH_TRAP_OLD` passes upstream's three fish cases on
+     the 1.8, and these. `--selftest-tree`'s G takes a pixel
      greener than red and blue for a frond, and this world's night water in
      its box (8,20,16), lit by the tree in the scene (24,36,24), passes that
      test: its control (`PT_LOOP_ONE_LIGHT=1`) read 86 against 80 and

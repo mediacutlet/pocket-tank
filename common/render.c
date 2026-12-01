@@ -14944,6 +14944,26 @@ static void ms_chevron(ctx_t *c, int tx, int cy, bool left, uint32_t rgb) {
         rect_fill(c, xx, cy + i * 3, 3, 3, rgb);
     }
 }
+#ifdef CONFIG_POCKET_TANK_320X240
+/* (this fork) the chevron in the milestones modal's corner arrows on a 320 x 240 board: its steps UI(3), 2 px, and its two
+   arms sharing the tip's middle row, so it is 8 x 15 - the design's 12 x 24 scaled - centred on cy. The design's 24 rows
+   of 3 px steps stood in the arrow's UI(32) box, 21 rows, over both its edges, and 9 and 5 px from its sides. The assert:
+   from the tip UI(14) in (render_milestones), a row and a column clear of the box's double edge all round */
+#define MS_ARROW_STEP UI(3)
+static void ms_arrow_chevron(ctx_t *c, int tx, int cy, bool left, uint32_t rgb) {
+    const int s = MS_ARROW_STEP;
+    for (int i = 0; i < 4; i++) {
+        int xx = left ? tx + i * s : tx - s - i * s;
+        rect_fill(c, xx, cy - (s - 1) - i * s, s, s, rgb);   /* the upper arm: its first step ends on the middle row */
+        rect_fill(c, xx, cy + i * s, s, s, rgb);             /* the lower arm: its first step starts there */
+    }
+}
+_Static_assert(MSP_ARROW_H / 2 - (4 * MS_ARROW_STEP - 1) >= 3 && MSP_ARROW_H / 2 + 4 * MS_ARROW_STEP - 1 <= MSP_ARROW_H - 4 &&
+               UI(14) >= 3 && UI(14) + 4 * MS_ARROW_STEP - 1 <= MSP_ARROW_W - 4,
+               "the corner arrows' chevron a row and a column clear of its box's double edge");
+#else
+#define ms_arrow_chevron ms_chevron                       /* (this fork: the corner arrows' chevron is the design's own) */
+#endif
 /* the modal's group: how many things the arrows cycle through and where
    this one sits. nreq = the fry checklist's gate count (the caller has it). */
 static int ms_group(const tank_t *t, int nreq, int *idx) {
@@ -15509,10 +15529,10 @@ void render_milestones(const tank_t *t, uint16_t *fb, int stride) {
                 int ax = X + MSP_ARROW_IN, ay = Y + MSP_ARROW_IN, bx = X + W - MSP_ARROW_IN - MSP_ARROW_W;
                 rect_fill(&c, ax, ay, MSP_ARROW_W, MSP_ARROW_H, 0x1c2f36);
                 rect_edge(&c, ax, ay, MSP_ARROW_W, MSP_ARROW_H, MSP_TEAL); rect_edge(&c, ax + 1, ay + 1, MSP_ARROW_W - 2, MSP_ARROW_H - 2, MSP_TEAL);
-                ms_chevron(&c, ax + UI(14), ay + MSP_ARROW_H / 2, true, 0xffffff);
+                ms_arrow_chevron(&c, ax + UI(14), ay + MSP_ARROW_H / 2, true, 0xffffff);
                 rect_fill(&c, bx, ay, MSP_ARROW_W, MSP_ARROW_H, 0x1c2f36);
                 rect_edge(&c, bx, ay, MSP_ARROW_W, MSP_ARROW_H, MSP_TEAL); rect_edge(&c, bx + 1, ay + 1, MSP_ARROW_W - 2, MSP_ARROW_H - 2, MSP_TEAL);
-                ms_chevron(&c, bx + MSP_ARROW_W - UI(14), ay + MSP_ARROW_H / 2, false, 0xffffff);
+                ms_arrow_chevron(&c, bx + MSP_ARROW_W - UI(14), ay + MSP_ARROW_H / 2, false, 0xffffff);
             }
         }
     }

@@ -636,10 +636,16 @@ the AMOLED build is untouched, and it flashes nothing when the build fails.
 The defaults only fill in what an sdkconfig lacks, so a changed default
 would never reach the existing one; the script starts it afresh whenever a
 defaults file is newer. A build directory another ESP-IDF made it deletes
-and builds afresh (it reads `esp-idf_SOURCE_DIR` from `CMakeCache.txt`):
-reconfigured in place, such a directory kept the other IDF's toolchain file
-and its sdkconfig values - a 5.5 one kept 5.5's `PM_SLP_IRAM_OPT=y` - so
-the first run after 0.4.4's sync is a full build.
+and builds afresh: reconfigured in place, such a directory kept the other
+IDF's toolchain file and its sdkconfig values - a 5.5 one kept 5.5's
+`PM_SLP_IRAM_OPT=y` - so the first run after 0.4.4's sync is a full build.
+Which IDF made a directory it reads from what a reconfigure keeps: the
+toolchain file in `CMakeCache.txt`, and the sdkconfig's
+`CONFIG_IDF_INIT_VERSION`, the IDF that first wrote it - the sdkconfig
+even with no cache beside it, which is how `idf.py` leaves a directory
+after a configure the build refused. Not the cache's `esp-idf_SOURCE_DIR`,
+which every configure rewrites: one reconfigure by 5.4.1 made it name 5.4.1
+in a directory 5.5 had made.
 
 The script passes upstream's two bench switches on every `idf.py` line, as
 upstream's `tools/flash*.sh` do, 0 unless set in the environment: they are
@@ -2552,7 +2558,10 @@ upstream's text but for one block.
    `firmware/CMakeLists.txt` stops an S3 build on any other IDF unless
    `-DPT_I2C_STOCK=1` asks for a bench control, and a build directory
    another IDF made is deleted whole, not only its sdkconfig
-   (`build_cyd.sh` does it for its own). And since v0.4.3 upstream's P4
+   (`build_cyd.sh` does it for its own). The toolchain file in its
+   `CMakeCache.txt` and its sdkconfig's `CONFIG_IDF_INIT_VERSION` say which
+   IDF made it; `esp-idf_SOURCE_DIR` names only the last to configure it
+   (*Building and flashing*). And since v0.4.3 upstream's P4
    home tank and the Tab5, on their own target and still on 5.5.5:
 
    ```sh

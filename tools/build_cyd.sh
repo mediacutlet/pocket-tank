@@ -36,11 +36,27 @@ I2C=(-D "PT_I2C_STOCK=${PT_I2C_STOCK:-0}" -D "PT_I2C_FAULT=${PT_I2C_FAULT:-0}")
 # IDF, its cache keeps the first one's toolchain file, and its sdkconfig that
 # IDF's value of every option both know (a 5.5 build_cyd reconfigured by 5.4.1
 # kept 5.5's PM_SLP_IRAM_OPT=y, where a fresh one has 5.4.1's n). One made by
-# another IDF tree - every build_cyd before 0.4.4's sync, made by 5.5 - is
-# started afresh.
-MADE=$(sed -n 's/^esp-idf_SOURCE_DIR:STATIC=//p' "$BUILD/CMakeCache.txt" 2>/dev/null)
-if [ -n "$MADE" ] && [ "$(cd "$MADE" 2>/dev/null && pwd -P)" != "$(cd "$IDF_PATH" && pwd -P)" ]; then
-  echo "build_cyd: $BUILD was made with the ESP-IDF in $MADE - starting it afresh"
+# another IDF - every build_cyd before 0.4.4's sync, made by 5.5 - is started
+# afresh. Which IDF made it is read from what a reconfigure keeps: the cache's
+# CMAKE_TOOLCHAIN_FILE, and the sdkconfig's CONFIG_IDF_INIT_VERSION, which
+# ESP-IDF carries over from the sdkconfig's first generation. Not from the
+# cache's esp-idf_SOURCE_DIR: project() rewrites it at every configure, so
+# after one reconfigure it names the IDF that ran last. The sdkconfig is read
+# with no cache beside it too: when CMake fails - an IDF the build refuses -
+# idf.py deletes CMakeCache.txt and leaves the sdkconfig as it was.
+IDF_HERE=$(cd "$IDF_PATH" && pwd -P)
+IDF_VER=$(sed -n 's/^set(IDF_VERSION_\(MAJOR\|MINOR\|PATCH\) \([0-9]*\))$/\2/p' "$IDF_PATH/tools/cmake/version.cmake" | paste -sd. -)
+MADE=
+TOOLCHAIN=$(sed -n 's/^CMAKE_TOOLCHAIN_FILE:[A-Z]*=//p' "$BUILD/CMakeCache.txt" 2>/dev/null)
+if [ -n "$TOOLCHAIN" ] && [ "$(cd "${TOOLCHAIN%/tools/cmake/*}" 2>/dev/null && pwd -P)" != "$IDF_HERE" ]; then
+  MADE="its toolchain file is from ${TOOLCHAIN%/tools/cmake/*}"
+fi
+if [ -f "$BUILD/sdkconfig" ] && [ -n "$IDF_VER" ]; then
+  INIT=$(sed -n 's/^CONFIG_IDF_INIT_VERSION="\(.*\)"$/\1/p' "$BUILD/sdkconfig")
+  [ "$INIT" = "$IDF_VER" ] || MADE="its sdkconfig was made by ESP-IDF ${INIT:-of no stated version}"
+fi
+if [ -n "$MADE" ]; then
+  echo "build_cyd: $BUILD was made with another ESP-IDF ($MADE; this is $IDF_VER) - starting it afresh"
   rm -rf "$BUILD"
 fi
 # The defaults only fill in what an sdkconfig lacks, so a changed default never

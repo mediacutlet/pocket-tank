@@ -2546,6 +2546,21 @@ upstream's text but for one block.
    build for `render.c`), and in the firmware the same disassembly and
    strings for `i2c_guard.c` and `director.c` in the 1.8's build.
 
+   A compare against the merge cannot see what the fork changed in
+   upstream's worlds before it. Read against upstream's own tree at 0.4.4,
+   two such changes came to light, both older than its merge, and both went
+   back to upstream's: `--selftest-shop`'s order-arrow probe, moved 10 px
+   inside the arrow in every world at v0.3.9's merge (`sim/main.c`; now
+   `SETUP_ORD_Y - UI(4)`, upstream's `SETUP_DEPTH_Y + 10` on its boards),
+   and the sleep's 20-minute grace with no PMIC (`firmware/main/main.c`,
+   2026-10-08; now the 320 x 240 boards' alone). So the branch's
+   `sim/main.c` differs from the merge's in upstream's six worlds by that
+   probe's y, and the firmware's `main.c` by upstream's grace line.
+   Compare raw where the trees allow it: normalised labels hide a constant
+   that moves to another entry the pool already held, as the probe's y
+   did (130 to 116 on the 1.8), so across trees read each `.LC` reference
+   as the constant it names.
+
 6. **The eight firmware images build:** `tools/build_cyd.sh` with no port;
    the Touch-LCD-2 with `idf.py` into `build_wst`, as
    *The Waveshare ESP32-S3-Touch-LCD-2* shows;

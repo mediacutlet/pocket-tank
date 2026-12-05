@@ -1,8 +1,8 @@
 # pocket-tank PC simulator (SDL3)
 #
 # Builds for the host compiler's architecture (Apple Silicon on a current
-# Mac). Against an Intel Homebrew SDL3 (/usr/local) on Apple Silicon:
-# `make ARCH="-arch x86_64"`, run under Rosetta.
+# Mac). SDL3 is found with pkg-config (macOS: `brew install sdl3 pkgconf`).
+# `make ARCH="-arch x86_64"` builds for Intel against an Intel SDL3.
 
 CC      := cc
 ARCH    ?=

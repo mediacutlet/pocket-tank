@@ -151,7 +151,7 @@ the shipped model as the brain. Needs SDL3:
 ```bash
 git clone https://github.com/mediacutlet/pocket-tank.git
 cd pocket-tank
-brew install sdl3        # macOS; apt install libsdl3-dev on Linux (Ubuntu 25.04 or later)
+brew install sdl3 pkgconf   # macOS; apt install pkg-config libsdl3-dev on Linux (Ubuntu 25.04 or later)
 cd sim && make && ./fishsim
 ```
 

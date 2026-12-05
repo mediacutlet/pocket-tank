@@ -10,7 +10,7 @@ explore, socialize, rest or play. No network. No cloud. The whole brain is a
 you can hold in one hand. (The chip is about $8; a board with the screen and
 battery is about $35.)
 
-![A Pocket Tank: five fish, two of them paragons, with a volcano, a castle, a coral, a crab, an octopus, a seahorse and a snail](docs/media/hero-tank.png)
+<img src="docs/media/hero-tank.png" width="448" alt="A Pocket Tank: five fish, two of them paragons, with a volcano, a castle, a coral, a crab, an octopus, a seahorse and a snail">
 
 **[Install](https://pocketank.com/install/)** ·
 **[Manual](https://pocketank.com/manual/)** ·

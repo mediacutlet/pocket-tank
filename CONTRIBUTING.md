@@ -1,7 +1,7 @@
 # Contributing to Pocket Tank
 
 Thanks for helping. Ports to other boards stay in your own fork, and we link
-the good ones from the README. Fixes and small improvements are welcome as
+the good ones from [docs/PORTS.md](docs/PORTS.md). Fixes and small improvements are welcome as
 pull requests.
 
 ## Before you open a pull request

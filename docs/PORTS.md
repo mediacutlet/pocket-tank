@@ -32,6 +32,14 @@ forks. They are not built or tested here, and they may lag behind this repo.
   The CrowPanel needs ESP-IDF 5.4.1.
   [Issue #43](https://github.com/mediacutlet/pocket-tank/issues/43) has
   the details.
+- [ClingYang](https://github.com/ClingYang) ported it to the **LCKFB SZPI
+  ESP32-S3 N16R8** (320×240 ST7789 LCD, FT5x06 touch) with a **Simplified
+  Chinese UI**, in
+  [their fork](https://github.com/ClingYang/pocket-tank-szpi-zh). It is
+  based on v0.4.1 and built with ESP-IDF 6.0.2; the fork has firmware
+  releases and a Chinese operation manual.
+  [Pull request #42](https://github.com/mediacutlet/pocket-tank/pull/42) has
+  the details.
 
 Made a port? Open an issue with the board, the fork and the branch, and we
 will add it here. [CONTRIBUTING.md](../CONTRIBUTING.md) has the rest.

@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# a newer push to a PR supersedes its running checks; pushes to main always finish
+concurrency:
+  group: checks-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   host-tests:
     runs-on: ubuntu-26.04   # the first Ubuntu runner with libsdl3-dev
@@ -16,9 +21,13 @@ jobs:
       - name: Install simulator dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsdl3-dev
+          sudo apt-get install -y pkg-config libsdl3-dev
       - name: Build and test the simulator
-        run: make -C sim -j"$(nproc)" check
+        run: |
+          # every board's world (docs/BOARDS.md): the rectangle, the bowl, the watch, the square, the P4 home tank.
+          # the dev repo does not track model/out; the public one does (the LLM selftest needs it)
+          if [ -f model/out/model_q4.bin ]; then make -C sim -j"$(nproc)" check-all
+          else echo "no model in this checkout: the LLM selftest is skipped"; make -C sim -j"$(nproc)" NOMODEL=1 check-all; fi
       - name: Test the audio mixer
         working-directory: firmware/host_test
         run: |
@@ -26,6 +35,7 @@ jobs:
             -o audio_host audio_host.c ../../common/audio.c ../../common/sounds.c
           ./audio_host
       - name: Compare batched and sequential inference
+        if: hashFiles('model/out/model_q4.bin') != ''
         working-directory: firmware/host_test
         run: |
           cc -O2 -std=c11 -Wall -Wextra -Werror -I../../common/llm \

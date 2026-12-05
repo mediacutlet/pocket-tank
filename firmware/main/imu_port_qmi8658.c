@@ -5,6 +5,7 @@
  * way for 3 consecutive polls, and holds its last state while the device lies
  * flat (no axis dominant), so the screen never flaps on a table. */
 #include "imu_port.h"
+#include "display_port.h"      /* board_is_round */
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -13,8 +14,10 @@
 /* which accel axis is "up" when the tank is held right side up. The boot log
  * prints the live vector ("imu: g=[x y z]") — if the flip is wrong or dead,
  * hold the device upright, read which axis carries ~1 g, and fix these two. */
-#define IMU_UP_AXIS 1        /* 0=X 1=Y 2=Z; calibrated 2026-08-28: upright-in-hand = -Y ~16k */
-#define IMU_UP_SIGN (-1)
+static int s_up_axis = 1;    /* 0=X 1=Y 2=Z; the 1.8, calibrated 2026-08-28: upright-in-hand = -Y ~16k */
+static int s_up_sign = -1;   /* the round 1.75C, 2026-10-01 (Strato holding it upright, USB down): +X ~16.8k (imu_port_init) */
+#define IMU_UP_AXIS s_up_axis
+#define IMU_UP_SIGN s_up_sign
 
 #define QMI8658_ADDR       0x6B
 #define QMI8658_ADDR_ALT   0x6A
@@ -33,20 +36,32 @@
  * in-screen axis, so lying flat or held sideways still holds last state. */
 #define FLIP_THRESH        3500   /* ~0.21 g at +-2g full scale (16384 counts/g) */
 #define FLIP_HOLD_POLLS    3      /* ~750 ms the other way up before flipping */
+/* on a side (0.3.9.3): a new way up must carry gravity 1.3x the other in-screen axis
+ * (~52 degrees from the last), so a tank tilted near 45 degrees never flaps between two */
+#define SIDE_MARGIN_X10    13
 /* motion = the sum over healthy axes of |a - a_prev| between two polls
  * (250 ms apart). A table reads a few tens of counts of noise; a hand
  * holding still a few hundred; a pick-up thousands. */
 #define MOTION_THRESH      220    /* ~0.013 g */
 #define IMU_MOTION_HOLD_US 1000000
+/* CARRIED (the tank link's drift, 2026-11-01): a tank slid across the desk or picked up, not a knock - Strato:
+   "a very light vibration" put THE TANKS DRIFTED up, and taps on the glass kept the doors paused until they
+   closed. Three polls at three times the handling threshold was "very hard to trigger" (Strato, the same day):
+   halfway - two polls in a row (~0.5 s) at twice it. The tap rule (link_dev.c) stays. */
+#define CARRY_THRESH       (2 * MOTION_THRESH)
+#define CARRY_POLLS        2
 
 static const char *TAG = "imu";
 static i2c_master_dev_handle_t s_dev;
-static bool s_inverted;
-static int s_streak;              /* consecutive polls voting for a flip */
+static int s_q;                   /* the way up, in quarter turns clockwise of the picture: 0 upright, 2 inverted, 1 / 3 on a side */
+static bool s_sides;              /* the square and the pendant (0.3.9.3): a side counts too */
+static int s_side_sign = 1;       /* gravity's pull along the other in-screen axis that reads + with the glass's left edge down (q 1) */
+static int s_streak, s_want;      /* consecutive polls voting for the same new way up, and which */
 static int64_t s_next_us;
 static int16_t s_prev[3]; static bool s_have_prev;
 static int64_t s_moved_us; static int s_motion; static int16_t s_last[3];
 static int64_t s_handled_us; static bool s_prev_moved;   /* two polls in a row over the threshold */
+static int64_t s_carried_us; static int s_carry_run;      /* CARRY_POLLS in a row over CARRY_THRESH */
 
 static bool wr8(uint8_t reg, uint8_t val) {
     uint8_t buf[2] = { reg, val };
@@ -61,7 +76,15 @@ static bool rdn(uint8_t reg, uint8_t *val, size_t n) {
  * was found latched with two axes railed at full scale (garbage that only a
  * reset clears; only a full PMIC power-off ever power-cycles it). Never
  * trust its power-on state. */
+static bool imu_reset_config_once(void);
 static bool imu_reset_config(void) {
+    if (imu_reset_config_once()) return true;
+    vTaskDelay(pdMS_TO_TICKS(50));             /* a chip woken from imu_port_power_down can NACK the first round */
+    return imu_reset_config_once();
+}
+static bool imu_reset_config_once(void) {
+    (void)wr8(REG_CTRL1, 0x40);                /* its 2 MHz clock back on first (a night in Power-Down leaves it off) */
+    vTaskDelay(pdMS_TO_TICKS(5));
     bool rst = wr8(REG_RESET, 0xB0);
     vTaskDelay(pdMS_TO_TICKS(25));
     bool ok = wr8(REG_CTRL1, 0x40)   /* address auto-increment for burst reads */
@@ -90,6 +113,14 @@ bool imu_port_init(i2c_master_bus_handle_t bus) {
         s_dev = NULL; return false;
     }
     if (!imu_reset_config()) { ESP_LOGW(TAG, "QMI8658 config failed"); s_dev = NULL; return false; }
+    if (board_is_round()) { s_up_axis = 0; s_up_sign = 1; }
+    /* the watch, 2026-10-02 (propped on the desk, the tank right side up): g = [13100 900 -9400] -
+       the panel's long axis is X, its foot +X. Nothing reads it: on a wrist the live flip never
+       runs (main.c), the way up is settings SCREEN (tank.h) */
+    else if (board_is_watch()) { s_up_axis = 0; s_up_sign = 1; }
+    /* the square, 2026-10-12 (Strato holding it his usual way, the USB at the foot, tilted back): g = [1166 13033 10739] -
+       gravity runs +Y in that grip: up = +Y (the 1.8's is -Y) */
+    else if (board_is_square()) { s_up_axis = 1; s_up_sign = 1; }
     ESP_LOGI(TAG, "QMI8658 up at 0x%02x: orientation axis %c%s", addr,
              IMU_UP_SIGN > 0 ? '+' : '-', IMU_UP_AXIS == 0 ? "X" : IMU_UP_AXIS == 1 ? "Y" : "Z");
     return true;
@@ -104,7 +135,7 @@ void imu_port_poll(int64_t now_us) {
                      (int16_t)(raw[2] | raw[3] << 8),
                      (int16_t)(raw[4] | raw[5] << 8) };
     static int logged;
-    if (logged < 3) { logged++; ESP_LOGI(TAG, "g=[%d %d %d] inverted=%d", a[0], a[1], a[2], (int)s_inverted); }
+    if (logged < 3) { logged++; ESP_LOGI(TAG, "g=[%d %d %d] quarter=%d", a[0], a[1], a[2], s_q); }
     /* handling: movement since the last poll, railed channels ignored */
     if (s_have_prev) {
         int m = 0;
@@ -117,6 +148,8 @@ void imu_port_poll(int64_t now_us) {
         if (moved) s_moved_us = now_us;
         if (moved && s_prev_moved) s_handled_us = now_us;
         s_prev_moved = moved;
+        s_carry_run = m > CARRY_THRESH ? s_carry_run + 1 : 0;
+        if (s_carry_run >= CARRY_POLLS) s_carried_us = now_us;
     }
     for (int i = 0; i < 3; i++) { s_prev[i] = a[i]; s_last[i] = a[i]; }
     s_have_prev = true;
@@ -148,18 +181,41 @@ void imu_port_poll(int64_t now_us) {
         ESP_LOGW(TAG, "axis %c railed (sensor damage?) - flip runs on the up axis alone",
                  IMU_UP_AXIS == 0 ? 'Y' : 'X');
     }
-    bool dominant = RAILED(other) || (v > 0 ? v : -v) > (other > 0 ? other : -other);
-    bool wants_flip = dominant && (s_inverted ? (v > FLIP_THRESH) : (v < -FLIP_THRESH));
-    s_streak = wants_flip ? s_streak + 1 : 0;      /* flat / sideways: hold state */
+    int av = v > 0 ? v : -v, ao = other > 0 ? other : -other;
+    int want = -1;                                 /* flat, or between two ways up: hold state */
+    if (RAILED(other) || av > ao) {
+        if (av > FLIP_THRESH && (!s_sides || RAILED(other) || av * 10 > ao * SIDE_MARGIN_X10)) want = v > 0 ? 0 : 2;
+    } else if (s_sides && ao > FLIP_THRESH && ao * 10 > av * SIDE_MARGIN_X10) {
+        want = other * s_side_sign > 0 ? 1 : 3;    /* on a side (0.3.9.3) */
+    }
+    if (want < 0 || want == s_q) { s_streak = 0; return; }
+    s_streak = want == s_want ? s_streak + 1 : 1; s_want = want;
     if (s_streak >= FLIP_HOLD_POLLS) {
-        s_inverted = !s_inverted; s_streak = 0;
-        ESP_LOGI(TAG, "orientation: %s", s_inverted ? "inverted" : "upright");
+        s_q = want; s_streak = 0;
+        static const char *const QN[4] = { "upright", "on its side (the left edge down)", "inverted", "on its side (the right edge down)" };
+        ESP_LOGI(TAG, "orientation: %s", QN[s_q]);
     }
 }
 
-bool imu_port_inverted(void) { return s_inverted; }
+bool imu_port_inverted(void) { return s_q == 2; }
+int  imu_port_quarter(void) { return s_q; }
+void imu_port_sides(bool on) {
+    s_sides = on;
+    /* the side axis's sign, from the up axis: Z runs out of the glass (both boards read +1 g on Z lying face up on
+       the desk, 2026-10-30), so the glass's right is up x Z - +X when up is +Y (the square), -Y when up is +X (the
+       pendant); its left edge down puts gravity's pull (the reading's sign) on that right */
+    s_side_sign = (IMU_UP_AXIS == 1 ? 1 : -1) * IMU_UP_SIGN;
+    if (!on && (s_q & 1)) s_q = 0;
+}
+void imu_port_side_sign_flip(void) { s_side_sign = -s_side_sign; ESP_LOGI(TAG, "side sign now %+d", s_side_sign); }
+/* the way up it had before the restart (a swap, a flash, a power-on): kept until gravity clearly says
+   otherwise, as the flip always has - a tank reclined on a desk never says, and came up upright (Strato,
+   2026-10-29, after a swap: "i need to do a quick flip of the tank up and down") */
+void imu_port_seed_inverted(bool inv) { s_q = inv ? 2 : 0; s_streak = 0; }
+void imu_port_seed_quarter(int q) { s_q = s_sides ? (q & 3) : (q & 2); s_streak = 0; }
 void imu_port_last(int16_t out[3], int *motion) { for (int i = 0; i < 3; i++) out[i] = s_last[i]; if (motion) *motion = s_motion; }
 bool imu_port_handled(void) { return s_handled_us && esp_timer_get_time() - s_handled_us < IMU_MOTION_HOLD_US; }
+bool imu_port_carried(void) { return s_carried_us && esp_timer_get_time() - s_carried_us < IMU_MOTION_HOLD_US; }
 bool imu_port_moving(void) { return s_moved_us && esp_timer_get_time() - s_moved_us < IMU_MOTION_HOLD_US; }
 int  imu_port_motion(void) { return s_motion; }
 
@@ -168,6 +224,11 @@ int  imu_port_motion(void) { return s_motion; }
  * dark - full soft reset + reconfigure. */
 void imu_port_sleep(void) {
     if (s_dev) (void)wr8(REG_CTRL7, 0x00);
+}
+/* the datasheet's Power-Down: CTRL1 sensorDisable (bit 0) with every sensor
+ * off; the boot's soft reset undoes it */
+void imu_port_power_down(void) {
+    if (s_dev) (void)wr8(REG_CTRL1, 0x41);
 }
 void imu_port_wake(void) {
     if (!s_dev) return;

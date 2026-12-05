@@ -41,7 +41,7 @@ Web Serial needs a secure context: serve the folder over HTTPS (or from
 http://localhost for a local check: `python3 -m http.server -d installer/dist`)."""
 import argparse, datetime, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from pt_boards import BOARDS, board_of_image, name_of, build_of_image
+from pt_boards import BOARDS, board_of_image, name_of, build_of_image, check_release_image, refuse_bench_image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_BUILD = os.path.expanduser("~/.cache/pocket-tank/fw-build")
@@ -93,7 +93,38 @@ DIALOG_EDITS = [
 ]
 
 
-def patch_dialog(vendor_dir):
+# ESP Web Tools 10.5.x (esptool-js 0.7: the ESP32-P4 rev v3.x - its new stub, GET_SECURITY_INFO detection, a reset
+# that sets DTR and RTS together; 10.4.0's esptool-js 0.6 could not install the Waveshare 10.1, 11-25). Its minified
+# bundle names the lit template tag `r`, not `s`, and the Improv client `e`, not `t`: the same edits, those names
+# swapped. Used by the crew big-screen page (make_crew_big.py); the public page keeps 10.4.0 until it is proven too.
+def dialog_edits(new_bundle=False):
+    if not new_bundle:
+        return DIALOG_EDITS
+    sw = lambda x: (x.replace('"":s`', '"":r`').replace('?s`', '?r`').replace('s`<ew-list-item>', 'r`<ew-list-item>')
+                     .replace('t.initialize(i)', 'e.initialize(i)'))
+    return [(sw(o), w, sw(n)) for o, w, n in DIALOG_EDITS] + BOARD_CHECK_EDITS
+
+
+# THE BOARD CHECK (0.4.4, the big-screen page only: 10.5.2). The page never asks a big screen for Improv (its manifests'
+# new_install_improv_wait_time 0, and 0.4.4's big-screen firmware has no Improv), so wrongBoard above only ever saw
+# silence. Instead the flasher itself asks the page, once the chip has answered and BEFORE any erase or write:
+# overrides.boardCheck(manifest, {usb, chip, erase, read, flashSize}) - usb is the port's getInfo() (the USB vendor and product),
+# chip the chip esptool found, erase whether this install erases the board first (Start over, its box ticked), read(offset,
+# length) reads the board's flash (the installed build's board marker), flashSize() the chip's own size ("16MB"). A string back
+# stops the install with that message: nothing is erased, nothing written. No boardCheck, or one that throws: as before.
+BOARD_CHECK_EDITS = [
+    ('void await l.disconnect();n({state:"preparing",message:"Preparing installation...",details:{done:!1}});', 1,
+     'void await l.disconnect();{const pw=this.overrides&&this.overrides.boardCheck;let pv=null;'
+     'if(pw)try{pv=await pw(s,{usb:d||{},chip:o,erase:!!r,read:(t,e)=>h.readFlash(t,e),flashSize:()=>h.detectFlashSize()})}catch(t){console.error(t)}'
+     'if(pv)return n({state:"error",message:pv,details:{error:"wrong_board",details:pv}}),await rn(l,h),void await l.disconnect()}'
+     'n({state:"preparing",message:"Preparing installation...",details:{done:!1}});'),
+    # ... and its pop-up is headed "Nothing was installed", not "Installation failed" (nothing went wrong with the board)
+    ('"error"===this._installState.state&&(t="Installation failed"', 1,
+     '"error"===this._installState.state&&(t="wrong_board"===(this._installState.details||{}).error?"Nothing was installed":"Installation failed"'),
+]
+
+
+def patch_dialog(vendor_dir, new_bundle=False):
     """apply the never_erase edit to the copied install dialog bundle"""
     names = [n for n in os.listdir(vendor_dir) if n.startswith("install-dialog") and n.endswith(".js")]
     if len(names) != 1:
@@ -105,7 +136,7 @@ def patch_dialog(vendor_dir):
         sys.exit(f"{path}: the erase click handler occurs {n} times, expected 2 - ESP Web Tools "
                  "changed; re-check the never_erase patch before shipping the installer")
     js = js.replace(DIALOG_ERASE_CLICK, DIALOG_NEVER_ERASE)
-    for old, want, new in DIALOG_EDITS:
+    for old, want, new in dialog_edits(new_bundle):
         if js.count(old) != want:
             sys.exit(f"{path}: {old[:60]!r} occurs {js.count(old)} times, expected {want} - ESP Web Tools "
                      "changed; re-check the dialog edits before shipping the installer")
@@ -217,6 +248,7 @@ def main():
             if key not in fa:
                 sys.exit(f"{fa_path}: no '{key}' - the build has no OTA layout (firmware/partitions.csv)")
             ent = fa[key]
+            if key == "app": refuse_bench_image(os.path.join(build_dir, ent["file"]))
             parts.append((int(ent["offset"], 0), os.path.join(build_dir, ent["file"]), pub))
         # the otadata initial image: a cable install always boots ota_0 again,
         # whatever slot the tank had updated itself into
@@ -240,6 +272,7 @@ def main():
     for d in [a.build_dir] + a.board_build:
         parts = build_parts(d)
         board = board_of_image(next(src for _, src, pub in parts if pub == "pocket_tank.bin"))
+        check_release_image(next(src for _, src, pub in parts if pub == "pocket_tank.bin"))   # (0.4.4: no bench build, no stock I2C driver)
         if board in builds:
             sys.exit(f"{d}: a second build for {board}")
         builds[board] = parts

@@ -41,6 +41,7 @@ typedef enum {
     CLOCK_SKIP_GOOD,      /* 0.3.9.6's: the last try worked, nothing seeded since */
     CLOCK_SKIP_RAN,       /* 0.4.1: the last try failed, but the chip ran since a good sync - nothing owed */
     CLOCK_SKIP_GAVE_UP,   /* the first sync onto real time, NET_FIRST_TRIES failed mornings: the chip keeps its own time */
+    CLOCK_ASK_CHECK,      /* 0.4.4: a chip that ran says the tank was away long (or before its save): a quick look, to check it */
 } clock_gate_t;
 
 typedef struct {
@@ -50,7 +51,7 @@ typedef struct {
     bool ok_before;  /* NVS "netok": the last try worked */
     int lag;         /* clock_lag_of(NVS "netlag") */
     int gave;        /* NVS "netgave": failed first-sync mornings */
-    int missed;      /* boot asks in a row that never saw the router (Wi-Fi namespace "miss") */
+    int missed;      /* boot asks in a row that never saw the router (Wi-Fi namespace "miss"; 0.4.2, several saved networks: that saw NONE of them) */
 } clock_gate_in_t;
 
 static inline clock_gate_t clock_gate(const clock_gate_in_t *g) {
@@ -71,6 +72,44 @@ static inline clock_gate_t clock_gate_040(const clock_gate_in_t *g) {
     return CLOCK_ASK;
 }
 
-static inline bool clock_gate_asks(clock_gate_t d) { return d == CLOCK_ASK || d == CLOCK_ASK_QUICK; }
+static inline bool clock_gate_asks(clock_gate_t d) { return d == CLOCK_ASK || d == CLOCK_ASK_QUICK || d == CLOCK_ASK_CHECK; }
+
+/* THE CLOCK CHECK (0.4.4, release-0.4.3.md H1 "candidate (e)"; C1704's 1.8, #help "Weird RTC behavior"). A chip that ran
+ * was trusted for good once a sync had worked: his chip came back from 2 to 3 hours in a pocket reading 8 h, then 20 h
+ * ahead with its stop flag down ("kept its time", "no sync at this boot"), and the boot lived a day that never happened.
+ * Nothing on the board can tell a jump inside a power-off from a long night - the chip is the only clock through it - so:
+ *   (0.4.4 scope: the pocket boards only - main.c passes no save stamp on TANK_P4, so a big screen never checks here.)
+ *   THE RULE: a board with a clock chip on real time and a saved network asks (the quick look, never the 30 s wait) at a
+ *   boot where the chip says the tank was away more than CLOCK_CHECK_AWAY_S since its save, or that the save is from
+ *   its future. A clock more than CLOCK_CHECK_SLACK_S off is put right BEFORE the tank loads, so the boot lives the
+ *   network's time away, never the chip's:
+ *    - the chip AHEAD of the network, the save before the network's now (C1704: the chip jumped while the tank was
+ *      off): the clock is set back before the load; the boot lives (network now - save), the real time away.
+ *    - the chip BEHIND, or the save AFTER the network's now (the save itself was stamped on a clock that was ahead, so
+ *      the chip's account is the one clock's): the boot lives the chip's account, then the clock steps after the load
+ *      with nothing lived for the step (the first sync's rebase, main.c net_clock_rebase: the shelf, the swap notes,
+ *      the battery stamp move with it). The save and the chip are written on the new clock in the order that leaves a
+ *      cut between them short, never long: the chip BEHIND, the save first; the chip AHEAD, the chip first (the save
+ *      first would leave an ahead chip over a right save, and a next boot with no network lived the jump).
+ *   Either way the boot lives no more than the chip's account and, unless the save itself was stamped ahead, no more
+ *   than the network's: a correction never adds time the tank did not have. (A chip that ran ahead while the tank was
+ *   up AND jumped again while it was off lives the second jump: no clock on the board saw it.)
+ * Costs: one TIME CHECK page at a boot after a long time off (a night's power-off: every morning) with a network saved -
+ * about 3 to 6 s with the router there, a few seconds of two sweeps when it is not (the quick look; this ask never
+ * counts toward netgave and never marks netok down). Boots after a short time off, and boards with no network saved,
+ * do not ask. Owed time (netlag 1) is untouched: its ask is clock_gate's and it lives what is owed, as since 0.4.1. */
+#define CLOCK_CHECK_AWAY_S  (3 * 3600)   /* away longer than this by the chip: check it (his jumps: +8 h, +20 h, on 2 to 3 h off) */
+#define CLOCK_CHECK_SLACK_S 300          /* a clock within 5 min of the network's is right: set, no step taken */
+/* d = clock_gate's answer; away_s = the chip's now minus the stored save's stamp; have_save: the stamp is known */
+static inline clock_gate_t clock_check(clock_gate_t d, const clock_gate_in_t *g, long long away_s, bool have_save) {
+    if ((d == CLOCK_SKIP_GOOD || d == CLOCK_SKIP_RAN) && g->rtc && g->real && g->set && have_save
+        && (away_s > CLOCK_CHECK_AWAY_S || away_s < -CLOCK_CHECK_SLACK_S)) return CLOCK_ASK_CHECK;
+    return d;
+}
+/* the check's answer: true = the step waits for the load (nothing lived for it) - the chip BEHIND past the slack, or the
+   save stamped after the network's now; false = the clock is set before the load (the boot lives network now - save) */
+static inline bool clock_check_after_load(long long chip_minus_net_s, long long net_minus_save_s) {
+    return chip_minus_net_s < -CLOCK_CHECK_SLACK_S || (chip_minus_net_s > CLOCK_CHECK_SLACK_S && net_minus_save_s < 0);
+}
 
 #endif

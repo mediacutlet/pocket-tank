@@ -2,6 +2,7 @@
  * Wall clock: esp time (set from the PCF85063 RTC at boot in Track 4; until
  * then it is 0 on a cold boot, which simply disables the ravenous rule). */
 #include "progression.h"
+#include "rtc_judge.h"   /* (0.4.4) rtcj_unix_sane: the year cap */
 #include "collection.h"
 #include "gift.h"
 #include "nvs_flash.h"
@@ -93,7 +94,9 @@ bool persist_port_blob_forget(const char *key) {
     return e == ESP_OK;
 }
 int64_t clock_port_now_unix(void) {
-    time_t now = time(NULL); return now > 1700000000 ? (int64_t)now : 0;   /* 0 until the RTC sets it */
+    /* 0 until the RTC sets it; (0.4.4) 0 too for a time past the year cap (rtc_judge.h): the system clock survives a
+       restart and a flash in RTC memory, so a year a never-set chip gave the run before (2044) would carry past the judge */
+    time_t now = time(NULL); return now > 1700000000 && rtcj_unix_sane((int64_t)now) ? (int64_t)now : 0;
 }
 
 /* ---- the shelf's ports (the tank switcher, common/shelf.h): the `storage`
@@ -148,6 +151,18 @@ bool shelf_port_frame_del(const char *key) {
     esp_err_t e = nvs_erase_key(h, key); if (e == ESP_OK) e = nvs_commit(h);
     nvs_close(h);
     return e == ESP_OK || e == ESP_ERR_NVS_NOT_FOUND;
+}
+bool persist_port_rescue_erase(void) {            /* storage's first SHELF_BASE: main.c's raw NVS copy, if one was ever made (shelf.h) */
+    const esp_partition_t *p = shelf_part();
+    if (!p) return true;                          /* (no storage partition: no copy) */
+    uint8_t b[256]; bool blank = true;
+    for (uint32_t o = 0; o < SHELF_BASE && blank; o += sizeof b) {
+        if (esp_partition_read(p, o, b, sizeof b) != ESP_OK) return false;
+        for (size_t k = 0; k < sizeof b && blank; k++) blank = b[k] == 0xff;
+    }
+    if (blank) return true;
+    ESP_LOGW(TAG, "the NVS rescue copy at storage+0 erased");
+    return esp_partition_erase_range(p, 0, SHELF_BASE) == ESP_OK;
 }
 bool persist_port_forget(void) {                  /* the save on the glass only: a fresh tank comes in */
     if (s_save_blocked) return false;             /* (a save we could not load is never thrown away for a fresh one) */

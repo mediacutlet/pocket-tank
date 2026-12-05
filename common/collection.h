@@ -37,6 +37,9 @@ typedef struct {
     uint32_t here_s;                      /* seconds it has spent in this tank, every visit */
     uint16_t visits;
     uint8_t  fry;                         /* cross-tank fry it had here */
+    uint8_t  evo;                         /* (0.4.3) the part a paragon wore when last seen (EVO_*; 0 = none, or met before 0.4.3) */
+    uint8_t  body[2], finl[3];            /* (0.4.3, audit SV-8) a lab-made visitor's own body and fin lengths (fish_t's; zeros = the
+                                             named body, the set's own fins: every older record) */
     char     home_name[16];               /* its home tank's keeper-given name when last seen ("" = none: its HOME WATERS alone) */
 } coll_entry_t;
 
@@ -80,6 +83,7 @@ int      collection_visits(uint32_t uid);
 typedef struct { uint32_t uid; char name[FISH_NAME_MAX + 1]; uint32_t color; float bold, sociable; } kin_t;
 void kin_learn(uint32_t uid, const char *name, uint32_t color, float bold, float sociable);
 const kin_t *kin_find(uint32_t uid);
+void kin_set_keep(bool (*keep)(uint32_t uid));             /* who the book never makes room by (a parent a fry here names, 0.4.2) */
 void kin_flush(void);                                      /* a change still waiting for its minute, written now */
 
 #endif

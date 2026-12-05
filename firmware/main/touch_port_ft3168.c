@@ -19,6 +19,10 @@
  * (display_port_panel_to_tank) and everything after that is the same.
  * The WATCH (2.06, 2026-10-02) has the FT3168 of the 1.8's V1 board, its
  * reset on a GPIO. Its own build is a portrait tank: panel px = tank px.
+ * The P4 HOME TANK (10.1, 2026-10-12) has a GT911-class chip (I2C 0x5D or
+ * 0x14, 16-bit registers), read here directly; its panel px go through the
+ * display port's turn and 2x (display_port_panel_to_tank), then the same
+ * gestures.
  * The SQUARE (2.16, 2026-10-12) has a CST9220 - the round board's CST9217
  * family, read the same way, on its own reset pin and a 480 px panel; its own
  * build is the panel too. Which way its report runs is `touch mirror`. */
@@ -49,6 +53,15 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <math.h>
+#include "xt_notice.h"
+/* the big screens' own touch chips (the 10.1's GT911, the Tab5's ST712x) and their maps: on the boards only - the
+   simulator's --selftest-touch-port runs this file against its stand-in chip in every world (TOUCH_PORT_HOST) */
+#if defined(TANK_P4) && !defined(TOUCH_PORT_HOST)
+#define TOUCH_P4 1
+#endif
+#if defined(TANK_TAB5_HW) && !defined(TOUCH_PORT_HOST)
+#define TOUCH_TAB5 1
+#endif
 
 static const char *TAG = "touch";
 static esp_lcd_touch_handle_t s_tp;
@@ -68,6 +81,7 @@ static float s_lx, s_ly;                          /* LAST touched position (rele
 static float s_fx[N_FISH_MAX], s_fy[N_FISH_MAX];  /* fish positions at press time */
 static int s_sel = -1; static int64_t s_sel_us;   /* tapped fish -> stats card */
 static bool s_quiet = true, s_quiet_press;   /* LOADING (the boot show, 0.4 sweep): the glass takes no tap; a finger down then is not a tap at its lift */
+static open_wait_t s_crit_back;   /* a critter's card put back as its name wheel closed (0.4.2): the double of DONE's / CANCEL's tap is spent */
 static int s_card_for = -1; static int64_t s_card_us;   /* which card is up, and since when (0.4: a visitor's DEPORT spends its opening tap's double since 11-06, not GIFT_HOLD_S) */
 static bool s_ms;                                 /* milestones page up (its CLOSE button ends it) */
 static bool s_cf; static int64_t s_cf_us; static int s_cf_ans; static open_wait_t s_cf_wait;   /* reset confirm prompt (its open wait: 0.4.1) */
@@ -83,6 +97,7 @@ static bool s_press_btn;                          /* this press landed on a butt
 static bool s_press_spent;                        /* main.c took this press as a hold (MY TANKS's MOVE, REMOVE): its lift is no tap */
 static int  s_shop_act;                           /* an UNLOCK / MOVE / SELL tapped: the raw tap code, for main (one-shot) */
 static bool s_held_page;                          /* this press opened a piece's page by holding on it (2026-09-24) */
+static bool s_page_gone;                          /* (0.4.3 audit r3, R3-L2) a page closed under this press: the rest of it strokes nothing */
 static int  s_adv_act;                            /* the ADVANCED page's CELL / FIT, for main (one-shot) */
 static int  s_set_what, s_set_val;                /* a segment tapped: SET_TAP_* + value, for main */
 static bool s_pill;                               /* main.c drew the battery pill this frame: a tap on it is its page's */
@@ -266,8 +281,129 @@ static bool ft3168_read(uint16_t *x, uint16_t *y) {
     *x = lx; *y = ly;
     return pr.down;
 }
+#ifdef TOUCH_P4
+/* ---- the home tank's GT911 (2026-10-12): status at 0x814E (bit 7 = a fresh
+ * report, the low nibble = fingers), the first point at 0x8150 (x, y, 16-bit
+ * little-endian, in panel px), the status written back to 0 to ask for the
+ * next. A report with no finger is the lift; no report for GT_LIFT_US while
+ * down (the chip stalled) is one too. ---- */
+static i2c_master_dev_handle_t s_gt;
+#define GT_LIFT_US 120000
+static bool gt911_init(void) {
+    uint8_t addr = 0;
+    for (int t = 0; t < 12 && !addr; t++) {          /* it boots on the panel's reset line: give it a moment */
+        if (i2c_master_probe(board_i2c_bus(), I2C_ADDR_GT911, 50) == ESP_OK) addr = I2C_ADDR_GT911;
+        else if (i2c_master_probe(board_i2c_bus(), I2C_ADDR_GT911_ALT, 50) == ESP_OK) addr = I2C_ADDR_GT911_ALT;
+        else vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    if (!addr) { ESP_LOGW(TAG, "no GT911 at 0x%02x / 0x%02x", I2C_ADDR_GT911, I2C_ADDR_GT911_ALT); return false; }
+    i2c_device_config_t cfg = { .dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = addr, .scl_speed_hz = 400000 };
+    if (i2c_master_bus_add_device(board_i2c_bus(), &cfg, &s_gt) != ESP_OK) { s_gt = NULL; return false; }
+    uint8_t reg[2] = { 0x81, 0x40 }, id[4] = { 0 };
+    i2c_master_transmit_receive(s_gt, reg, 2, id, 4, 50);
+    uint8_t rr[2] = { 0x80, 0x48 }, res[4] = { 0 };   /* the chip's own configured resolution */
+    i2c_master_transmit_receive(s_gt, rr, 2, res, 4, 50);
+    ESP_LOGI(TAG, "GT911 ready at 0x%02x: id %.4s, %d x %d (the home tank: read directly)", addr, (const char *)id, res[0] | res[1] << 8, res[2] | res[3] << 8);
+    return true;
+}
+/* director `touch gt`: ten raw reads a second apart - the status byte and the first point (bench) */
+void touch_port_gt911_dump(void) {
+    if (!s_gt) { ESP_LOGW(TAG, "no GT911 handle"); return; }
+    for (int i = 0; i < 10; i++) {
+        uint8_t reg[2] = { 0x81, 0x4E }, st = 0xEE, pr[2] = { 0x81, 0x50 }, d[8] = { 0 };
+        esp_err_t e1 = i2c_master_transmit_receive(s_gt, reg, 2, &st, 1, 50);
+        esp_err_t e2 = i2c_master_transmit_receive(s_gt, pr, 2, d, 8, 50);
+        uint8_t cfg[2] = { 0x80, 0x47 }, c[1] = { 0 }; i2c_master_transmit_receive(s_gt, cfg, 2, c, 1, 50);   /* config version */
+        uint8_t md[2] = { 0x80, 0x4D }, m[1] = { 0 }; i2c_master_transmit_receive(s_gt, md, 2, m, 1, 50);     /* module switch 1: INT trigger, X2Y, ... */
+        ESP_LOGI(TAG, "gt911: status %02x (%s/%s) point %02x %02x %02x %02x %02x %02x %02x %02x | cfg ver %02x switch1 %02x", st,
+                 esp_err_to_name(e1), esp_err_to_name(e2), d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], c[0], m[0]);
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+}
+static bool gt911_read(uint16_t *x, uint16_t *y) {
+    static uint16_t lx, ly; static int64_t seen_us; static bool down;
+    int64_t now = esp_timer_get_time();
+    uint8_t reg[2] = { 0x81, 0x4E }, st = 0;
+    if (i2c_master_transmit_receive(s_gt, reg, 2, &st, 1, 20) == ESP_OK && (st & 0x80)) {
+        int n = st & 0x0F;
+        if (n >= 1 && n <= 10) {
+            uint8_t pr[2] = { 0x81, 0x50 }, d[6] = { 0 };
+            if (i2c_master_transmit_receive(s_gt, pr, 2, d, 6, 20) == ESP_OK) {
+                int rx = d[0] | d[1] << 8, ry = d[2] | d[3] << 8;
+                if (rx > P4_PANEL_W - 1) rx = P4_PANEL_W - 1;
+                if (ry > P4_PANEL_H - 1) ry = P4_PANEL_H - 1;
+                lx = (uint16_t)rx; ly = (uint16_t)ry;
+                if (!down) s_cst_gaps = 0;
+                seen_us = s_seen_us = now; down = true;
+            }
+        } else down = false;                          /* a report with no finger: the lift, said plainly */
+        uint8_t clr[3] = { 0x81, 0x4E, 0 };
+        i2c_master_transmit(s_gt, clr, 3, 20);
+    } else if (down && now - seen_us > GT_LIFT_US) down = false;
+    *x = lx; *y = ly;
+    return down;
+}
+#ifdef TOUCH_TAB5
+/* ---- the Tab5's ST7121 / ST7123 (2026-10-19): the touch half of the panel's own chip at 0x55,
+ * 16-bit register addresses (Espressif's esp_lcd_touch_st7123): 0x0010 = "advanced info" (bit 3:
+ * a coordinate report is there), 0x0009 = how many report slots, 0x0014 = the reports, 7 bytes
+ * each: valid (bit 7) + x high (6 bits), x low, y high, y low, area, intensity, -. Panel px,
+ * 720 across x 1280 down. A report with no valid point is the lift; no report for ST_LIFT_US
+ * while down is one too (as on the GT911). The first Tab5s' GT911 (0x14) is read by the code above. ---- */
+static i2c_master_dev_handle_t s_st;
+#define ST_LIFT_US 120000
+static bool st_rd(uint16_t reg, uint8_t *d, int n) {
+    uint8_t r[2] = { (uint8_t)(reg >> 8), (uint8_t)reg };
+    return i2c_master_transmit_receive(s_st, r, 2, d, n, 20) == ESP_OK;
+}
+static bool st712x_init(void) {
+    for (int t = 0; t < 12; t++) {
+        if (i2c_master_probe(board_i2c_bus(), I2C_ADDR_ST712X, 50) == ESP_OK) break;
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    i2c_device_config_t cfg = { .dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = I2C_ADDR_ST712X, .scl_speed_hz = 400000 };
+    if (i2c_master_bus_add_device(board_i2c_bus(), &cfg, &s_st) != ESP_OK) { s_st = NULL; return false; }
+    uint8_t ver = 0, info[5] = { 0 };
+    if (!st_rd(0x0000, &ver, 1) || !st_rd(0x0005, info, 5)) { ESP_LOGW(TAG, "ST712x touch at 0x%02x does not answer", I2C_ADDR_ST712X); i2c_master_bus_rm_device(s_st); s_st = NULL; return false; }
+    ESP_LOGI(TAG, "ST712x touch ready (fw %u = %s): %d x %d, %d points (the Tab5: read directly)", ver, ver == 1 ? "ST7121" : ver == 3 ? "ST7123" : "?",
+             info[0] << 8 | info[1], info[2] << 8 | info[3], info[4]);
+    return true;
+}
+static bool st712x_read(uint16_t *x, uint16_t *y) {
+    static uint16_t lx, ly; static int64_t seen_us; static bool down;
+    int64_t now = esp_timer_get_time();
+    uint8_t adv = 0;
+    if (st_rd(0x0010, &adv, 1) && (adv & 0x08)) {
+        uint8_t n = 0, d[7 * 10];
+        if (st_rd(0x0009, &n, 1) && n >= 1) {
+            if (n > 10) n = 10;
+            bool got = false;
+            if (st_rd(0x0014, d, 7 * n))
+                for (int i = 0; i < n && !got; i++) {
+                    const uint8_t *r = d + 7 * i;
+                    if (!(r[0] & 0x80)) continue;
+                    int rx = (r[0] & 0x3F) << 8 | r[1], ry = r[2] << 8 | r[3];
+                    if (rx > P4_PANEL_W - 1) rx = P4_PANEL_W - 1;
+                    if (ry > P4_PANEL_H - 1) ry = P4_PANEL_H - 1;
+                    lx = (uint16_t)rx; ly = (uint16_t)ry; got = true;
+                }
+            if (got) { if (!down) s_cst_gaps = 0; seen_us = s_seen_us = now; down = true; }
+            else down = false;                    /* a report with no finger: the lift, said plainly */
+        }
+    } else if (down && now - seen_us > ST_LIFT_US) down = false;
+    *x = lx; *y = ly;
+    return down;
+}
+#endif
+#endif
 /* one read of the glass, whichever chip: true while a finger is down, in panel px */
 static bool panel_read(uint16_t *x, uint16_t *y) {
+#ifdef TOUCH_P4
+    if (s_gt) return gt911_read(x, y);
+#endif
+#ifdef TOUCH_TAB5
+    if (s_st) return st712x_read(x, y);
+#endif
     if (s_cst) return cst9217_read(x, y);
     if (s_ft) return ft3168_read(x, y);
     if (!s_tp) return false;
@@ -279,6 +415,12 @@ static bool panel_read(uint16_t *x, uint16_t *y) {
 }
 
 bool touch_port_init(void) {
+#ifdef TOUCH_TAB5
+    if (i2c_master_probe(board_i2c_bus(), I2C_ADDR_GT911_ALT, 50) != ESP_OK) return st712x_init();   /* no GT911 at 0x14: an ST712x panel */
+#endif
+#ifdef TOUCH_P4
+    return gt911_init();
+#endif
     if (board_is_round() || board_is_square()) return cst9217_init();
     if (board_is_watch()) return ft3168_init();
     esp_lcd_panel_io_handle_t io;
@@ -400,11 +542,38 @@ bool touch_port_init(void) {
 #define CAL_S_X_OFF  13.1f
 #define CAL_S_Y_GAIN 1.025f
 #define CAL_S_Y_OFF  6.8f
+/* the HOME TANK's GT9271 (2026-10-13, 18 presses, the board on its stand at 45
+ * degrees, the picture upright: docs/touch/2026-10-13_p4-pass1.log; the check
+ * sitting on this map, _p4-check.log: y mean off +0.8, x +5.0). x is true - press = 1.005 x - 0.1,
+ * 6 px across 1280, inside the scatter: left alone. y, with the 10 px landing
+ * bias taken off, read press = 1.013 y - 8.2: 7 px HIGH at the top row, 5 in the
+ * middle, 2 low at the bottom (the bias is a little much up there and the panel
+ * runs 1.3 % long). Fitted upright only: the offset folds the finger's landing
+ * and the panel's own into one number, as the pendant's once did - a sitting
+ * with SCREEN TURNED is owed before anyone mounts it that way. */
+#define CAL_P4_Y_GAIN 1.013f
+#define CAL_P4_Y_OFF  8.2f
+#define CAL_T5_X_GAIN 0.9958f
+#define CAL_T5_X_OFF  19.1f
+#define CAL_T5_Y_GAIN 0.9667f
+#define CAL_T5_Y_OFF  20.2f
 static void cal_point(float rx, float ry, float *tx, float *ty);
-/* an upright raw report -> the finger's point on the picture as shown: calibrated, then turned with the picture */
-static void cal_view(float rx, float ry, float *tx, float *ty) {
+/* an upright raw report -> the finger's point on the picture as shown: the board's own map, then the keeper's (0.3.9.2,
+ * the ADVANCED page; none unless one was kept), both upright - the panel's own frame - then turned with the picture.
+ * EVERY reading goes through this one path: a tap's (map_touch) and the panel's reach the stroke stretches to the glass
+ * (edge_stretch). Until 0.4.2 the reach left the keeper's map out: a calibrated tank's scrub stopped short of the glass
+ * where the keeper's map pulled the reading in (Machito on Discord 11-07: "impossible to clean ... along the right edge",
+ * fine after RESET TOUCH). */
+static void view_point(float rx, float ry, bool keeper, float *tx, float *ty) {
     cal_point(rx, ry, tx, ty);
+    if (keeper) touch_fit_apply(adv_touch_fit_at(s_q), tx, ty, 0);   /* (the map for this way up: advanced.h, its sittings) */
     tank_quarter_from_upright(s_q, tx, ty);
+}
+/* the panel's reach on the picture as shown: its raw extremes through view_point (the bias is live) */
+static void view_reach(bool keeper, float *x0, float *x1, float *y0, float *y1) {
+    view_point(0, 0, keeper, x0, y0); view_point(TANK_W - 1, TANK_H - 1, keeper, x1, y1);
+    if (*x0 > *x1) { float k = *x0; *x0 = *x1; *x1 = k; }   /* turned: the far corner is the near one (on a side the axes trade too) */
+    if (*y0 > *y1) { float k = *y0; *y0 = *y1; *y1 = k; }
 }
 static void cal_point(float rx, float ry, float *tx, float *ty) {                 /* a raw tank-space report -> where the finger is */
     /* the viewer's "down" and "right" on the upright glass: turned over they are its up and left, on a side
@@ -418,6 +587,14 @@ static void cal_point(float rx, float ry, float *tx, float *ty) {               
     else if (board_is_watch()) { rx = (rx + CAL_W_X_OFF) / CAL_W_X_GAIN; ry = (ry + CAL_W_Y_OFF) / CAL_W_Y_GAIN; }
     else if (board_is_v2()) { rx = (rx + CAL_X_OFF) / CAL_X_GAIN; ry = (ry + CAL_Y_OFF) / CAL_Y_GAIN; }
     else if (board_is_square()) { rx = (rx + CAL_S_X_OFF) / CAL_S_X_GAIN; ry = (ry + CAL_S_Y_OFF) / CAL_S_Y_GAIN; }
+#ifdef TOUCH_TAB5                                      /* the Tab5's ST7121 (2026-10-19, nine crosses twice, Strato's finger:
+                                                         docs/touch/2026-10-19_tab5-pass1.log): press = 0.996 x + 19.1, 0.967 y + 20.2 -
+                                                         the finger lands ~19 px right and ~20 px low; rms 10 / 7 px, a finger's scatter */
+    rx = (rx - CAL_T5_X_OFF) / CAL_T5_X_GAIN;
+    ry = (ry - CAL_T5_Y_OFF) / CAL_T5_Y_GAIN;
+#elif defined(TOUCH_P4)
+    ry = (ry + CAL_P4_Y_OFF) / CAL_P4_Y_GAIN;
+#endif
     if (rx < 0) rx = 0;
     if (rx > TANK_W - 1) rx = TANK_W - 1;
     if (ry < 0) ry = 0;
@@ -433,11 +610,14 @@ static void map_touch(uint16_t px, uint16_t py, float *tx, float *ty) {
     int fx = (int)px - ox, fy = (int)py - oy;
     /* the raw report in tank space AS IF UPRIGHT: the calibration below is the
      * panel's own stretch, fitted upright, so it is undone in that frame and the
-     * 180-degree turn comes after it (cal_view). Until 2026-10-02 the turn came
+     * 180-degree turn comes after it (view_point). Until 2026-10-02 the turn came
      * first, and a turned picture's taps were off by the fit's asymmetry: ~15 px
      * on the watch, ~20 at the top of the bowl, ~2 on the 1.8. */
 #if defined(TANK_WATCH) || defined(TANK_SQUARE)       /* the watch's portrait tank, the square's: the panel's px are the tank's */
     int rx = fx, ry = fy;
+#elif defined(TOUCH_P4)                                /* the home tank: the panel's px through the display port's turn */
+    float p4x, p4y; display_port_panel_to_tank(px, py, &p4x, &p4y);
+    int rx = (int)p4x, ry = (int)p4y;
 #else
     int rx = TANK_W - 1 - fy, ry = fx;
 #endif
@@ -449,9 +629,7 @@ static void map_touch(uint16_t px, uint16_t py, float *tx, float *ty) {
     if (rx > s_raw_x1) s_raw_x1 = rx;
     if (ry < s_raw_y0) s_raw_y0 = ry;
     if (ry > s_raw_y1) s_raw_y1 = ry;
-    cal_point((float)rx, (float)ry, tx, ty);
-    touch_fit_apply(adv_touch_fit(), tx, ty, 0);       /* the keeper's own map (0.3.9.2, the ADVANCED page), upright: none unless one was kept */
-    tank_quarter_from_upright(s_q, tx, ty);            /* ... then turned with the picture */
+    view_point((float)rx, (float)ry, true, tx, ty);   /* the board's map, the keeper's, then turned with the picture */
 }
 /* The STROKE's reach to the glass (2026-10-01). The panel's report runs out
  * before the glass does: its raw 0..max lands, through the map above, on x
@@ -506,11 +684,23 @@ static float edge_stretch1(float v, float lo, float hi, float max, float band, f
     return v;
 }
 static void edge_stretch(float x, float y, float *ox, float *oy) {
-    float x0, y0, x1, y1;                         /* the panel's reach: its raw extremes through the same map (the bias is live) */
-    cal_view(0, 0, &x0, &y0); cal_view(TANK_W - 1, TANK_H - 1, &x1, &y1);
-    if (x0 > x1) { float k = x0; x0 = x1; x1 = k; }   /* turned: the far corner is the near one (on a side the axes trade too) */
-    if (y0 > y1) { float k = y0; y0 = y1; y1 = k; }
+    float x0, y0, x1, y1;                         /* the panel's reach: its raw extremes through the same map a tap takes, the keeper's too */
+    view_reach(true, &x0, &x1, &y0, &y1);
     *ox = edge_stretch1(x, x0, x1, TANK_W - 1, EDGE_BAND_X, EDGE_SNAP_X); *oy = edge_stretch1(y, y0, y1, TANK_H - 1, EDGE_BAND_Y, EDGE_SNAP_Y);
+}
+/* A TAP on MY TANKS / THE LIBRARY at the glass's foot (0.4.2, Strato's 1.8 turned over, 2026-11-11: BACK and the icon
+ * foot took no tap, the library icon opened the tank above it). The panel's report stops short of the glass - turned
+ * over, the 1.8's ends near y 317 - and those pages keep their buttons in the last 40 px: a finger on one read 308..317,
+ * above every button and on the shelf's name plates. So a shelf tap within SHELF_EDGE_SNAP of the panel's last line is
+ * a tap at the glass's edge, and the SHELF_EDGE_BAND before it eases in; above that a tap is where it read. (y only,
+ * the foot only: the top of those pages holds a title. Narrower than a stroke's band: a tap on a name plate, 20 px
+ * above the limit, stays on its plate.) */
+#define SHELF_EDGE_BAND 22.0f
+#define SHELF_EDGE_SNAP 12.0f
+static float shelf_tap_y(float y) {
+    float x0, y0, x1, y1; view_reach(true, &x0, &x1, &y0, &y1);
+    (void)x0; (void)x1; (void)y0;
+    return edge_stretch1(y, 0, y1, TANK_H - 1, SHELF_EDGE_BAND, SHELF_EDGE_SNAP);
 }
 /* the calibrated point of a touched frame -> the stroke's point for tank_touch_drag */
 static void stroke_point(bool landed, float tx, float ty, float *dx, float *dy) {
@@ -531,13 +721,20 @@ static void stroke_point(bool landed, float tx, float ty, float *dx, float *dy) 
 }
 static bool s_upd; static int s_upd_act;                 /* the UPDATES page (2026-09-30) */
 static bool s_shelf;                                      /* MY TANKS (the tank switcher): BOOT twice opens it */
+static void (*s_jelly)(float x, float y, bool down, double now);   /* THE JELLY TANK on the glass (docs/jelly-tank-0.6.md): the bare glass is
+                                                                   its (tap, hold, stroke, the jet's fan, the double tap's light); NULL = fish */
+void touch_port_set_jelly(void (*cb)(float x, float y, bool down, double now)) { s_jelly = cb; }
+static bool s_set_from_shelf, s_shelf_return;      /* the settings page was opened by MY TANKS's cog; its CLOSE asks main.c for MY TANKS back */
 static bool s_shelf_tap; static float s_shelf_tx, s_shelf_ty; static int64_t s_shelf_press_us;   /* its last tap (and its press), for main.c */
 static open_wait_t s_shelf_wait;   /* MY TANKS's first OPEN_WAIT_US (0.4.1 audit round 1, TCH-5): a doubled MY TANKS on the keeper foot landed on
                                       its own page (CLOSE on the watch, THE LIBRARY on the bowl, a place on the 1.8). A press from before
                                       it opened, or within the window, is no MY TANKS tap (THE TOUCH RULE) */
 static bool s_fdown; static float s_fingx, s_fingy;           /* the finger this poll (touch_port_finger) */
 static finger_gate_t s_fgate;                                 /* ... hidden under the gift card / the prompt (touch_gate.h) */
+static bool s_modal_last;                                     /* a page, prompt or card owned the glass at the last poll */
 bool touch_port_finger(float *x, float *y) { *x = s_fingx; *y = s_fingy; return s_fdown; }
+#define XT_GLASS_US 60000                                    /* (0.4.3) from the first poll that finds the thank-you up to it on the glass: its frame's flush */
+static bool s_xt_jdown, s_xt_up_was; static int64_t s_xt_press_us, s_xt_up_us;     /* (0.4.3) the experimental tank has a press; when one on its thank-you began; when it came up */
 static bool s_tlock; static int64_t s_tlock_us;           /* THE TOUCH LOCK, and the last touch on the locked glass (its note) */
 #define TOUCH_LOCK_HINT_US 2000000
 void touch_port_set_touch_lock(bool on) { s_tlock = on; s_tlock_us = 0; }
@@ -551,20 +748,24 @@ bool touch_port_read_raw(float *x, float *y) {
 }
 
 /* A FIRM PRESS on the bare tank (0.4.1, touch_gate.h): does (x, y) land on one of the bare tank's buttons - the ones the
- * release below answers before the water: the tool chip, the battery pill, a fish card's GIVE / toolbox / LOCK / NEXT
+ * release below answers before the water: the tool chip, the battery pill, a fish card's toolbox (GIVE's tile too) / NEXT
  * FISH, a visitor's passport, a critter card's arrows, a card itself, the crab card's COLLECT. Such a press calls no fish
  * and is a tap at its lift however long it stayed. Same tests, same order as the release's. */
 static bool bare_button_at(const tank_t *t, float x, float y) {
     const bool fish_card = s_sel >= 0 && s_sel < t->n_fish;
+    if (t->tool == TOOL_BREED) return render_breed_button_at(t, x, y);   /* (SELECTIVE BREEDING: its card, the chip, a fish - a firm press too) */
     if (t->tool != TOOL_HAND) return render_tool_chip_hit(t, x, y);
     if (s_pill && RENDER_BAT_HIT(x, y)) return true;
-    if (fish_card && (render_give_hit(t, s_sel, x, y) || render_tools_hit(x, y) >= 0 || render_lock_hit(x, y))) return true;
+    if (fish_card && (render_give_hit(t, s_sel, x, y) || render_tools_hit(t, s_sel, x, y) >= 0)) return true;
     if (!fish_card && render_tool_chip_hit(t, x, y)) return true;
     if (tank_is_visitor(s_sel) && t->vis_used[s_sel - N_FISH_MAX] && render_passport_hit(x, y) != PASSPORT_HIT_NONE) return true;
     if (fish_card && render_next_hit(x, y)) return true;
     if (render_critter_here(t, s_sel) && render_critter_nav_hit(s_sel, x, y)) return true;
+    if (render_critter_name_hit(t, s_sel, x, y)) return true;   /* (a critter card's NAME / RENAME, 0.4.2) */
+    if (render_critter_shelve_hit(t, s_sel, x, y)) return true; /* (... and its SHELVE, 0.4.2) */
     if (s_sel >= 0 && s_sel != RENDER_CARD_SNAIL && s_sel != RENDER_CARD_SHRIMP && s_sel != RENDER_CARD_URCHIN && s_sel != RENDER_CARD_SEAHORSE
-        && s_sel != RENDER_CARD_CRAB && !tank_is_visitor(s_sel) && RENDER_CARD_HIT(x, y)) return true;
+        && s_sel != RENDER_CARD_CRAB && s_sel != RENDER_CARD_OCTOPUS && !tank_is_visitor(s_sel) && RENDER_CARD_HIT(x, y)) return true;
+    if (s_sel == RENDER_CARD_OCTOPUS && render_octo_collect_hit(t, x, y)) return true;
     return s_sel == RENDER_CARD_CRAB && render_crab_collect_hit(t, x, y);
 }
 void touch_port_spend_press(void) { s_press_spent = true; }
@@ -572,7 +773,8 @@ void touch_port_spend_press(void) { s_press_spent = true; }
 /* call every frame from the tank task */
 void touch_port_poll(tank_t *t) {
     int64_t now = esp_timer_get_time();
-    if (s_cf && now - s_cf_us > CONFIRM_TIMEOUT_US) touch_port_confirm_answer(-1);   /* nobody answered: keep the tank */
+    if (s_cf && now - s_cf_us > CONFIRM_TIMEOUT_US && !render_reset_holding() && !render_reset_erase_armed()) touch_port_confirm_answer(-1);   /* nobody answered: keep the tank
+                                                                  (each page has its own 20 s; never out from under a finger holding HOLD TO ERASE) */
     {   static uint8_t gen; static bool seen;                  /* a fish left, the slots shifted: the stat card follows its fish, and the
                                                                   card of the one that left closes (the 11-02 sweep; tank_t.removed_slot) */
         if (seen && t->roster_shift != gen && s_sel >= 0 && s_sel < N_FISH_MAX) {   /* (roster_shift: an arrival shifts nothing, the
@@ -582,7 +784,13 @@ void touch_port_poll(tank_t *t) {
         }
         gen = t->roster_shift; seen = true;
     }
+#ifdef TOUCH_TAB5
+    if (!s_gt && !s_st) return;
+#elif defined(TOUCH_P4)
+    if (!s_gt) return;
+#else
     if (!s_tp && !s_cst && !s_ft) return;
+#endif
     uint16_t x[1], y[1];
     bool touched = panel_read(x, y);
     /* portrait panel (px,py) -> landscape tank (tx,ty): tx = TANK_W-1-py, ty = px;
@@ -596,6 +804,7 @@ void touch_port_poll(tank_t *t) {
     if (touched && !s_down) {
         audio_port_prewarm();                   /* the release's cue plays warm */
         s_press_us = now; s_press_clock = t->clock; s_px = tx; s_py = ty;
+        tank_touch_press(t);                    /* (0.4.4) the light as the press found it, before its drags handle the tank */
         /* snapshot the school: the user aims at where a fish WAS - by release
            a darting fish has moved and the finger hid it the whole time */
         for (int i = 0; i < t->n_fish && i < N_FISH_MAX; i++) { s_fx[i] = t->fish[i].x; s_fy[i] = t->fish[i].y; }
@@ -605,10 +814,10 @@ void touch_port_poll(tank_t *t) {
        is let go at its lift. A page (a new tank's welcome, MY TANKS by BOOT twice) is not the show: it takes its taps */
     if (s_quiet && !s_ms && !s_set && !s_shop && !s_coll && !s_shelf && !s_bat && !s_upd && !s_cf && !setup_active() && !adv_up()) {
         if (touched) s_quiet_press = true;
-        s_down = touched; s_held_page = false;
+        s_down = touched; s_held_page = false; s_page_gone = false;
         return;
     }
-    if (s_quiet_press) { if (!touched) s_quiet_press = false; s_down = touched; s_held_page = false; return; }
+    if (s_quiet_press) { if (!touched) s_quiet_press = false; s_down = touched; s_held_page = false; s_page_gone = false; return; }
     /* THE TOUCH LOCK: the finger goes nowhere - the note says how to get back. Not over MY TANKS (its padlock is the way back), and
        not over a page the tank opened itself and only a tap closes - a new tank's welcome after SWAP IN, a fry's naming (0.3.9.6,
        Migima's #help thread 11-01 "Stuck in the Welcome Screen": the lock is the board's and stays across the swap's restart, the
@@ -616,7 +825,7 @@ void touch_port_poll(tank_t *t) {
     if (s_tlock && !s_shelf && !setup_active()) {
         if (touched) s_tlock_us = now;                       /* (held: the note stays up, then 2 s past the lift) */
         if (touched != s_down && s_log) ESP_LOGI(TAG, "touch locked: the %s ignored", touched ? "press" : "lift");
-        s_down = touched; s_held_page = false;
+        s_down = touched; s_held_page = false; s_page_gone = false;
         return;
     }
     bool su = setup_active();                                /* before the touch: BEGIN's release is not a tank tap */
@@ -635,37 +844,84 @@ void touch_port_poll(tank_t *t) {
                                                                 that closed the page brought it back - its double's second half is no tap
                                                                 on it (W). A new one comes by itself: G1 only */
         const bool nvis = nt && !s_ms && !s_set && !s_upd && !s_shop && !s_coll && !s_shelf && !adv_up();
-        if (nvis && !s_nvis_was && notice_came_back()) open_wait_start(&s_notice_back, now);
+        if (nvis && !s_nvis_was && (notice_came_back() || notice_after_page())) open_wait_start(&s_notice_back, now);   /* (0.4.3 audit r2, R2-4:
+                                                                also one that queued under the page, or that the closing tap earned - its
+                                                                double's second half took it unread) */
         s_nvis_was = nvis; }
+    const bool xtn = xt_notice_up();                         /* (0.4.3) THE EXPERIMENTAL TANK'S THANK-YOU: the first poll that finds it up -
+                                                                drawn, not yet on the glass (its frame's flush) - every poll, so it is never stale */
+    if (xtn && !s_xt_up_was) s_xt_up_us = now;
+    s_xt_up_was = xtn;
+    if (s_jelly && !s_ms && !s_set && !s_shop && !s_coll && !s_shelf && !s_bat && !s_upd && !s_cf && !su && !adv_up() && !card) {
+        if (xtn && !(s_xt_jdown && s_down)) {                /* THE EXPERIMENTAL TANK'S THANK-YOU (0.4.3, xt_notice.h) has the glass: a tap on it
+                                                                closes it, the tank sees nothing. A press the tank already had when it came
+                                                                stays the tank's to its lift (THE TOUCH RULE, G1: no tap on the notice);
+                                                                s_xt_jdown with no finger down: its lift went to a card or the lock */
+            if (pressed) s_xt_press_us = now;
+            else if (!touched && s_down) { const bool took = xt_notice_tap(s_xt_press_us < s_xt_up_us + XT_GLASS_US ? 1e9f : (float)(now - s_xt_press_us) / 1e6f);   /* (a press
+                                                                from before it reached the glass: spent, G1) */
+                                           s_xt_up_was = xt_notice_up();   /* (closed: the next one up is stamped afresh) */
+                                           ESP_LOGI(TAG, "tap %s the experimental tank's thank-you", !took ? "missed" : xt_notice_up() ? "held by" : "closed"); }
+            s_down = touched; s_held_page = false; s_page_gone = false;
+            return;
+        }
+        s_xt_jdown = touched;
+        s_jelly(tx, ty, touched, now / 1e6);                 /* the jellies have the bare glass (jelly_touch): nothing of the fish tank's below */
+        if (touched) { s_lx = tx; s_ly = ty; }               /* (a release keeps the last place) */
+        s_down = touched; s_held_page = false; s_page_gone = false;
+        return;
+    }
     if (s_set && !s_cf && !su && !card) {                             /* the settings page owns the glass: segments, LIGHTS OUT's arrows, CLOSE */
         int v = 0, r = render_settings_touch(t, tx, ty, page_gate(&s_page_gate, touched, pressed, now), &v);   /* (a press just
                                                                        as it opened is not its own: page_gate) */
-        if (r && r != SET_TAP_BRIGHT_LIVE && r != SET_TAP_VOLUME_LIVE) ESP_LOGI(TAG, "settings: %s %d", r == SET_TAP_CLOSE ? "CLOSE" : r == SET_TAP_BRIGHT ? "brightness" : r == SET_TAP_VOLUME ? "volume"
+        if (r && r != SET_TAP_BRIGHT_LIVE && r != SET_TAP_VOLUME_LIVE && (!PT_SWITCH_OFF || r < SET_TAP_SWO_PAGE)) ESP_LOGI(TAG, "settings: %s %d", r == SET_TAP_CLOSE ? "CLOSE" : r == SET_TAP_BRIGHT ? "brightness" : r == SET_TAP_VOLUME ? "volume"
                                                   : r == SET_TAP_LIGHT ? "lights out" : r == SET_TAP_SCREEN ? "screen (1 = turned)"
                                                   : r == SET_TAP_FEED ? "auto feed (1 = on)" : r == SET_TAP_ROTATE ? "rotation (1 = locked)"
-                                                  : r == SET_TAP_UPDATES ? "UPDATES" : r == SET_TAP_LINK ? "LINK" : "idle seconds", v);
-        if (r == SET_TAP_CLOSE) { s_set = false; s_ms = true; spent_lift_set(&s_back); }   /* back to the milestones page (2026-09-16); the release is spent */
+                                                  : r == SET_TAP_UPDATES ? "UPDATES" : r == SET_TAP_LINK ? "LINK" : r == SET_TAP_GFX ? "graphics quality (1 low .. 3 high)"
+                                                  : r == SET_TAP_VIG ? "vignette (1 = on)" : r == SET_TAP_GFX_PAGE ? "the GRAPHICS page (1 = opened, 0 = BACK)" : "idle seconds", v);
+        if (r == SET_TAP_CLOSE && s_set_from_shelf) { s_set = false; s_set_from_shelf = false; s_shelf_return = true; spent_lift_set(&s_back); }   /* opened by MY TANKS's cog (0.4.2, Strato 11-12): CLOSE goes back there (main.c takes it) */
+        else if (r == SET_TAP_CLOSE) { s_set = false; s_ms = !s_jelly; spent_lift_set(&s_back); }   /* back to the milestones page (2026-09-16); the release is spent
+                                                                       (a jelly tank has no keeper page: back to the jellies) */
+#ifdef TANK_P4                                          /* THE BIG SCREENS' SETTINGS PAGE: its rail (render_big.c). CLOSE from a page MY TANKS' cog opened goes back
+                                                           there, as the pocket page's; a jelly tank has no keeper pages: the rail's others close to the jellies */
+        else if (r == SET_TAP_TO_TANK && s_set_from_shelf) { s_set = false; s_set_from_shelf = false; s_shelf_return = true; spent_lift_set(&s_back); }
+        else if (r == SET_TAP_TO_TANK || (s_jelly && (r == SET_TAP_TO_KEEPER || r == SET_TAP_TO_SHOP || r == SET_TAP_TO_VISITORS))) { s_set = false; s_set_from_shelf = false; spent_lift_set(&s_back); }
+        else if (r == SET_TAP_TO_KEEPER) { s_set = false; s_set_from_shelf = false; s_ms = true; spent_lift_set(&s_back); }
+        else if (r == SET_TAP_TO_SHOP) { s_set = false; s_set_from_shelf = false; s_shop = true; open_wait_start(&s_pg_wait, now); spent_lift_set(&s_back); }
+        else if (r == SET_TAP_TO_VISITORS) { s_set = false; s_set_from_shelf = false; s_coll = true; render_collection_leave(); open_wait_start(&s_pg_wait, now); spent_lift_set(&s_back); }
+        else if (r == SET_TAP_TO_TANKS) { s_set = false; s_set_from_shelf = false; s_ms = !s_jelly; s_set_what = SET_TAP_TANKS; s_set_val = 0; spent_lift_set(&s_back); }   /* (as the keeper page's: main opens MY TANKS) */
+#endif
         else if (r == SET_TAP_UPDATES) { s_set = false; s_upd = true; updates_page_open(); spent_lift_set(&s_back); page_gate_open(&s_page_gate, now); ESP_LOGI(TAG, "updates page up"); }
-        else if (r == SET_TAP_LINK) { s_set = false; spent_lift_set(&s_back); page_gate_open(&s_page_gate, now); link_dev_page_open(t); }   /* link mode over the live tank (0.4) */
-        else if (r == SET_TAP_BRIGHT || r == SET_TAP_BRIGHT_LIVE || r == SET_TAP_VOLUME || r == SET_TAP_VOLUME_LIVE || r == SET_TAP_LIGHT || r == SET_TAP_IDLE || r == SET_TAP_FEED || r == SET_TAP_ROTATE) { s_set_what = r; s_set_val = v; }
+#if PT_SWITCH_OFF                                       /* SWITCH OFF (0.4.4, the Tab5): main lets the power go - or, the cable in, darkens the glass */
+        else if (r == SET_TAP_SWO_PAGE) ESP_LOGI(TAG, "settings: the SWITCH OFF page %s (%s)", v ? "up" : "closed: NO", render_switch_off_page() == SWO_PG_ASK ? "on battery: SWITCH OFF?" : "THE CABLE IS IN");
+        else if (r == SET_TAP_SWITCH_OFF) { s_set_what = r; s_set_val = 0; ESP_LOGI(TAG, "settings: SWITCH OFF"); }
+        else if (r == SET_TAP_DARK_GLASS) { s_set = false; s_set_from_shelf = false; spent_lift_set(&s_back); s_set_what = r; s_set_val = 0; ESP_LOGI(TAG, "settings: DARK GLASS (the cable is in)"); }
+#endif
+        else if (r == SET_TAP_LINK && s_jelly) ESP_LOGI(TAG, "settings: LINK - not in a jelly tank (its fish are on the shelf)");
+        else if (r == SET_TAP_LINK) { s_set = false; s_set_from_shelf = false; spent_lift_set(&s_back); page_gate_open(&s_page_gate, now); link_dev_page_open(t); }   /* link mode over the live tank (0.4) */
+        else if (r == SET_TAP_BRIGHT || r == SET_TAP_BRIGHT_LIVE || r == SET_TAP_VOLUME || r == SET_TAP_VOLUME_LIVE || r == SET_TAP_LIGHT || r == SET_TAP_IDLE || r == SET_TAP_FEED || r == SET_TAP_ROTATE || r == SET_TAP_GFX || r == SET_TAP_VIG) { s_set_what = r; s_set_val = v; }
     } else {                                                 /* not fed this poll (the card, the prompt, closed): its press forgotten (R2T-3) -
                                                                 and a slider in hand saved where the glass shows it (the release would have) */
         int v = 0, w = render_settings_cut(&v);
         if (w) { s_set_what = w; s_set_val = v; ESP_LOGI(TAG, "settings: %s %d (the drag cut: kept as shown)", w == SET_TAP_BRIGHT ? "brightness" : "volume", v); }
     }
     if (adv_up() && !s_cf && !su) {                          /* the ADVANCED page (0.3.9.2): its taps, the crosses, the check (a gift card waits under it) */
+        { float x0, x1, y0, y1; view_reach(false, &x0, &x1, &y0, &y1); adv_set_reach(x0, x1, y0, y1); }   /* a cross read at the panel's end
+                                                                is no aim (0.4.2: turned over, the 1.8's bottom row lies past it) */
         int r = adv_touch(tx, ty, touched, s_q);
-        if (r == ADV_ACT_BACK) { s_set = true; spent_lift_set(&s_back); page_gate_open(&s_page_gate, now); ESP_LOGI(TAG, "advanced: BACK -> settings"); }
+        if (r == ADV_ACT_BACK) { s_set = true; render_settings_home(); spent_lift_set(&s_back); page_gate_open(&s_page_gate, now); ESP_LOGI(TAG, "advanced: BACK -> settings"); }
         else if (r == ADV_ACT_TICK) tank_emit(TEV_WHEEL_TICK, -1);
         else if (r) s_adv_act = r;                           /* main saves it (and tells the charger) */
     }
     if (s_upd && !s_cf && !su && !card) {                    /* the UPDATES page: CHECK (main restarts), FORGET, CLOSE */
         int r = updates_page_touch(tx, ty, page_gate(&s_page_gate, touched, pressed, now), now);
-        if (r == UPD_TAP_CLOSE) { s_upd = false; s_set = true; spent_lift_set(&s_back); page_gate_open(&s_page_gate, now);   /* (the watch: its CLOSE over
+        if (r == UPD_TAP_CLOSE) { s_upd = false; s_set = true; render_settings_home(); render_settings_from_updates(t); spent_lift_set(&s_back); page_gate_open(&s_page_gate, now);   /* (the watch: its CLOSE over
                                                                        settings' SCREEN - a double tap turned the picture; 0.4.1) */
                                   ESP_LOGI(TAG, "updates page: CLOSE -> settings"); }
         else if (r == UPD_TAP_CHECK) { s_upd_act = r; ESP_LOGI(TAG, "updates page: CHECK FOR UPDATES"); }
-        else if (r == UPD_TAP_FORGET) ESP_LOGI(TAG, "updates page: network forgotten");
+        else if (r == UPD_TAP_ADD) { s_upd_act = r; ESP_LOGI(TAG, "wi-fi page: ADD A NETWORK"); }               /* (0.4.2: main restarts into update mode at the list) */
+        else if (r == UPD_TAP_NETS || r == UPD_TAP_NETS_BACK) ESP_LOGI(TAG, "%s", r == UPD_TAP_NETS ? "updates page: the WI-FI page" : "wi-fi page: BACK -> updates");   /* (the face turned in update.c) */
+        else if (r >= UPD_TAP_FORGET) ESP_LOGI(TAG, "updates page: a network forgotten (row %d)", r - UPD_TAP_FORGET + 1);
     } else updates_page_cancel();                            /* not fed this poll: its press forgotten (R2T-3: CHECK fired as the card
                                                                 went, or the next time UPDATES opened after BOOT twice) */
     if (touched && !s_down && !link_dev_page_up() && !s_cf && !su                                  /* the DRIFTED notice's DISCONNECT: only where it is */
@@ -679,32 +935,55 @@ void touch_port_poll(tank_t *t) {
         float dt = s_link_us ? (now - s_link_us) / 1e6f : 0; if (dt > 0.1f) dt = 0.1f;
         s_link_us = now;
         if (link_dev_touch(tx, ty, page_gate(&s_page_gate, touched, pressed, now), dt) == LINK_UI_DONE) spent_lift_set(&s_back);   /* the release is spent */
-    } else render_link_leave();                              /* not fed this poll: the press and an arrow's hold forgotten (R2T-3) */
+    } else { render_link_leave(); link_dev_touch_cancel(); }   /* not fed this poll: the press and an arrow's hold forgotten (R2T-3), the radio note's too */
     if (su && !s_cf) {
-        bool birth = setup_is_birth(), rename = setup_is_rename(); int who = setup_fish(), place = setup_item();
+        bool birth = setup_is_birth(), rename = setup_is_rename(); int who = setup_fish(), place = setup_item(), crit = setup_crit();
         setup_touch(t, tx, ty, touched);                     /* taps and the letter wheel, classified in setup.c */
+        if (!setup_active() && touched) { spent_lift_set(&s_back); s_press_spent = true; s_held_page = true; s_page_gone = true; }   /* (0.4.3 audit r2, R2-L32: the page
+                                                                closed under the finger - KEEP?'s YES held full - its lift is nothing, and the
+                                                                rest of the press no hold: no fish called, no piece's page - as a held page's) */
         if (!setup_active()) {
-            if (rename) ESP_LOGI(TAG, "rename closed: the fish is %s", who >= 0 && who < t->n_fish ? t->fish[who].name : "?");
+            if (rename && crit >= 0) ESP_LOGI(TAG, "rename closed: the critter is %s", t->crit_name[crit][0] ? t->crit_name[crit] : "(no name)");
+            else if (rename) ESP_LOGI(TAG, "rename closed: the fish is %s", who >= 0 && who < t->n_fish ? t->fish[who].name : "?");
             else if (birth) ESP_LOGI(TAG, "birth flow done: %s named and saved", who >= 0 && who < t->n_fish ? t->fish[who].name : "?");
             else if (place >= 0) ESP_LOGI(TAG, "placed: %s at x %.0f, %s layer, saved", SD_ITEMS[place].name, tank_decor_x(t, place),
                                           tank_decor_z(t, place) == DECOR_Z_BACK ? "BEHIND" : tank_decor_z(t, place) == DECOR_Z_FRONT ? "IN FRONT" : "AMONG");
             else ESP_LOGI(TAG, "setup done: %s + %s", t->fish[0].name, t->fish[1].name);
         }
     }
+    {   static bool s_su_press;                              /* (0.4.3 audit r3, R3-L2) a page was up under this press */
+        if (touched && s_down && s_su_press && !setup_active() && !s_held_page) { spent_lift_set(&s_back); s_press_spent = true; s_held_page = true; s_page_gone = true; }
+                                                             /* the page went BETWEEN polls under the finger (its fish left: a trade
+                                                                finishing, a gift landing - setup_fish_removed): as when it closes in
+                                                                setup_touch above, the rest of the press and its lift are nothing */
+        s_su_press = touched && ((s_down && s_su_press) || setup_active());
+    }
+    { int se, sn = setup_take_sdgift(&se);                   /* the sand dollar dial's SEND (0.4.2): back to link mode, the gift on its way */
+      if (sn > 0) link_dev_sd_send(t, se, sn); }
     { int rf = setup_take_renamed();                         /* a rename closed (2026-10-01): back to the milestones page, the fish's card up */
-      if (rf >= 0) { s_ms = true; s_set = false; s_shop = false; s_coll = false; s_sel = -1; render_milestones_show_fish(t, rf); } }
+      if (rf >= 0) { s_ms = true; s_set = false; s_shop = false; s_coll = false; s_sel = -1; render_milestones_show_fish(t, rf);
+                     open_wait_start(&s_pg_wait, esp_timer_get_time()); } }   /* (the card back: DONE / BACK doubled is spent, not RENAME or MORE - 0.4.2 review) */
     bool modal = s_ms || s_set || s_shop || s_coll || s_cf || su || s_bat || s_upd || s_shelf || adv_up() || link_dev_page_up() || card
                  || render_card_over_tank(t);   /* a page, a prompt, the gift card or the GIVE modal owns the glass (its holds and
                                                    swipes opened a piece's page, called the fish, wiped: the evening sweep; the VISITORS
                                                    pages were missing - a hold opened the castle's page under them, 0.4 rc round two) */
-    if (pressed) { s_press_btn = !modal && bare_button_at(t, tx, ty); s_press_spent = false; }   /* a button on the bare tank: no hold (0.4.1) */
+    s_modal_last = modal;                                    /* (touch_port_page_open: the radio's update waits for the bare tank) */
+    if (pressed) { s_press_btn = !modal && bare_button_at(t, tx, ty); s_press_spent = false; s_page_gone = false; }   /* a button on the bare tank: no hold (0.4.1) */
     if (touched) {                                           /* stroke = wipe/slash, reaching the glass (stroke_point above) */
         float dx, dy; stroke_point(!s_down, tx, ty, &dx, &dy);
         if (!s_down) { s_dx0 = s_dx1 = dx; s_frames = 0; s_raw_px = x[0]; s_raw_py = y[0]; }
         if (dx < s_dx0) s_dx0 = dx;
         if (dx > s_dx1) s_dx1 = dx;
         s_dlx = dx; s_dly = dy; s_frames++;
-        s_lx = tx; s_ly = ty; if (!modal) tank_touch_drag(t, dx, dy);
+        s_lx = tx; s_ly = ty; if (!modal && !s_page_gone) tank_touch_drag(t, dx, dy);   /* (R3-L2: a tool in hand wipes / cuts nothing after its page went) */
+    }
+    if (s_cf) {                         /* ERASE EVERYTHING's last answer is a HOLD (0.4.2, render_reset_hold): the finger every poll, of a
+                                           press that began on this page (G1 + W, as its taps) */
+        const bool counts = touched && s_press_us > s_cf_us && !open_wait_spent_at(&s_cf_wait, s_press_us, now);
+        static int64_t last;            /* (the hold is what the polls that saw the finger add up to, never the press's age: 0.4.2 review) */
+        int h = render_reset_hold(counts, s_px, s_py, tx, ty, last ? (float)((now - last) / 1e6) : 0);
+        last = now;
+        if (h) { touch_port_confirm_answer(h); spent_lift_set(&s_back); }   /* (the finger is still down: its lift is nothing) */
     }
     /* tap-and-hold on a decoration (2026-09-24, Strato: "right now it's like 5
        taps to get back to the edit"): a still finger 700 ms on an owned
@@ -715,7 +994,14 @@ void touch_port_poll(tank_t *t) {
                        ESP_LOGI(TAG, "held on the %s: placement page up", SD_ITEMS[it].name); }
     }
     if (touched && !modal && !s_held_page && !s_press_btn && now - s_press_us > 300000 && fabsf(ty - s_py) < 30) tank_touch_hold(t, tx, ty);
+#ifndef TOUCH_PORT_HOST
+    {   /* the director's `finger` (0.4.3, the frame-rate tests): a finger held on the glass with nobody's hand on it */
+        extern int64_t director_finger_until_us; extern float director_finger_x, director_finger_y;
+        if (now < director_finger_until_us) tank_touch_hold(t, director_finger_x, director_finger_y); }
+#endif
     if (!touched && s_down) {
+        if (!render_critter_shelve_hit(t, s_sel, s_px, s_py)) render_critter_shelve_disarm();   /* a critter card's SHELVE asks again after any other
+                                                                   tap: a card closed, an arrow, NAME, COLLECT, the water (0.4.2) */
         /* release: classify with the LAST touched position (the old code fell
            back to the PRESS position here, so dx/dy were always 0 - every
            quick swipe read as a tap and the drag-feed could never fire) */
@@ -734,10 +1020,12 @@ void touch_port_poll(tank_t *t) {
         if (s_cf) {                     /* the prompt owns the glass: a press AND release on the
                                            same button answers it, nothing else counts - not
                                            even the tap that opened it (it began before) */
-            int h = s_press_us > s_cf_us && !open_wait_spent_at(&s_cf_wait, s_press_us, now) ? render_confirm_hit(s_px, s_py) : 0;   /* (and not in its
+            int h = s_press_us > s_cf_us && !open_wait_spent_at(&s_cf_wait, s_press_us, now) ? render_reset_tap(s_px, s_py, s_lx, s_ly) : 0;   /* (and not in its
                                            first OPEN_WAIT_US, its opening tap's double, never restarted: a kid's mash as the prompt came reset
                                            the tank - 0.4.1 audit P8; THE TOUCH RULE since 11-06) */
-            if (h && h == render_confirm_hit(s_lx, s_ly)) touch_port_confirm_answer(h);
+            if (h == RESET_EV_PAGE) { s_cf_us = now; open_wait_start(&s_cf_wait, now); }   /* (0.4.2) another of its pages: a page a tap brought -
+                                           its own stamp (G1 + W) and its own 20 s */
+            else if (h) touch_port_confirm_answer(h);   /* NO, or RESET THIS TANK's YES. ERASE EVERYTHING is never a tap: the hold, above */
             goto released;
         }
         if (su) {                       /* the setup had the glass (setup_touch above); just the log:
@@ -754,7 +1042,12 @@ void touch_port_poll(tank_t *t) {
                                            out its time, as over the locked tank */
                 ESP_LOGI(TAG, "gift card up: touch locked - no answer"); goto released;
             }
-            if (still) {
+            if (still && !(gcard && gcard->ask.on)) {   /* FISH SWAP (0.4.3): its card in the gift card's place */
+                static const char *const SW_TAP[] = { "off the card - nothing", "the card", "spent (a press from before its step, or its opening tap's double)",
+                                                      "SWAP / PICK", "NO THANKS / BACK", "BACK", "CALL OFF", "OK", "a fish" };
+                int r = render_swap_tap(t, s_px, s_py);
+                ESP_LOGI(TAG, "swap card tap at %.0f,%.0f -> %s", s_px, s_py, SW_TAP[r]);
+            } else if (still) {
                 int gh = render_gift_hit(s_px, s_py);
                 if ((gh == GIFT_HIT_ACCEPT || gh == GIFT_HIT_NO) && render_gift_back_window(t, s_press_clock)) {   /* back from under a page a tap
                                                                        closed: that tap's double (W, touch_gate.h) */
@@ -773,17 +1066,21 @@ void touch_port_poll(tank_t *t) {
         }
         if (s_bat) { s_bat = false; ESP_LOGI(TAG, "battery page closed"); goto released; }   /* any release closes it */
         if (s_shelf) {                                              /* MY TANKS: main.c knows what is up (the shelf, a card, the library) and acts */
-            if (still && !s_press_spent && s_press_us >= s_shelf_wait.at && !open_wait_spent_at(&s_shelf_wait, s_press_us, now)) { s_shelf_tap = true; s_shelf_tx = s_px; s_shelf_ty = s_py; s_shelf_press_us = s_press_us; }   /* (a press main.c took as a hold - MOVE's
+            if (still && !s_press_spent && s_press_us >= s_shelf_wait.at && !open_wait_spent_at(&s_shelf_wait, s_press_us, now)) { s_shelf_tap = true; s_shelf_tx = s_px; s_shelf_ty = shelf_tap_y(s_py); s_shelf_press_us = s_press_us; }   /* (a press main.c took as a hold - MOVE's
                                                                        lift, REMOVE done - is no tap: touch_port_spend_press) */
             goto released;
         }
         if (still) {
-            if (notice_current() && (quick || modal) && render_give_modal_step(t) == RENDER_GM_OFF) {   /* (the lights-out notice lets its tap
+            if (!s_page_gone && notice_current() && (quick || modal) && render_give_modal_step(t) == RENDER_GM_OFF) {   /* (R3-L2: the lift of a
+                                                                       press its page closed under is no tap on a notice) */   /* (the lights-out notice lets its tap
                                                                        through: notice.h; over the bare tank a slow press was the fish's hold
                                                                        and leaves the notice up. Not under the GIVE modal, drawn over it: its
                                                                        taps are the modal's - BACK went to the notice, 0.4.1 audit TCH-8) */
                 if (s_notice_back.on && open_wait_spent_at(&s_notice_back, s_press_us, now)) { ESP_LOGI(TAG, "tap at %.0f,%.0f - spent (the announcement just came back: the double of the tap that closed the page)", s_px, s_py); goto released; }
-                bool took = notice_dismiss_held((float)(now - s_press_us) / 1e6f); ESP_LOGI(TAG, "tap %s the announcement", notice_current() ? "held by" : "closed"); if (took) goto released; }
+                int ef = render_notice_evolve_tap(t, s_px, s_py);   /* (0.4.3) ON the READY TO EVOLVE card: its reveal; beside it: closed */
+                bool took = notice_dismiss_held((float)(now - s_press_us) / 1e6f); ESP_LOGI(TAG, "tap %s the announcement", notice_current() ? "held by" : "closed");
+                if (took && !notice_current() && ef >= 0) { s_sel = -1; setup_begin_evolve_tank(t, ef); ESP_LOGI(TAG, "the READY TO EVOLVE card tapped: %s's reveal", t->fish[ef].name); }
+                if (took) goto released; }
             if (s_set || s_upd || back || adv_up() || link_dev_page_up()) goto released;   /* the settings / updates page had the glass (their touch calls above) */
             if ((s_ms || s_shop || s_coll) && open_wait_spent_at(&s_pg_wait, s_press_us, now)) {   /* the tap that brought this page, doubled (above) */
                 ESP_LOGI(TAG, "page tap at %.0f,%.0f - spent (the double of the tap that brought the page)", s_px, s_py);
@@ -794,12 +1091,24 @@ void touch_port_poll(tank_t *t) {
                 ESP_LOGI(TAG, "collection tap at %.0f,%.0f -> %s (page %d of %d)", s_px, s_py, r == COLL_TAP_CLOSE ? "CLOSE" :
                          render_collection_page() != pg ? "PAGE" : r == COLL_TAP_KEPT ? "passport" : "nothing", render_collection_page() + 1, collection_pages());
                 if (r == COLL_TAP_CLOSE) { s_coll = false; render_collection_leave(); s_ms = true; open_wait_start(&s_pg_wait, now); }   /* back to the milestones page */
+#ifdef TANK_P4                                                /* the big screens' rail (render_big.c) */
+                else if (r == COLL_TAP_TO_TANK) { s_coll = false; render_collection_leave(); }
+                else if (r == COLL_TAP_TO_SHOP) { s_coll = false; render_collection_leave(); s_shop = true; open_wait_start(&s_pg_wait, now); }
+                else if (r == COLL_TAP_TO_SETTINGS) { s_coll = false; render_collection_leave(); s_set = true; s_set_from_shelf = false; render_settings_home(); page_gate_open(&s_page_gate, now); }
+                else if (r == COLL_TAP_TO_TANKS) { s_coll = false; render_collection_leave(); s_ms = true; s_set_what = SET_TAP_TANKS; s_set_val = 0; }   /* (as the keeper page's: main opens MY TANKS) */
+#endif
                 goto released;
             }
             if (s_shop) {                                           /* the shop: a row's modal, UNLOCK, HOW TO EARN, CLOSE */
                 int r = render_shop_tap(t, s_px, s_py);
                 ESP_LOGI(TAG, "shop tap at %.0f,%.0f -> %s", s_px, s_py, r == SHOP_TAP_CLOSE ? "CLOSE" : r >= SHOP_TAP_BG_USE ? "USE A BACKGROUND" : r >= SHOP_TAP_BG_BUY ? "UNLOCK A BACKGROUND" : r >= SHOP_TAP_PLACE ? "PUT BACK" : r >= SHOP_TAP_SHELVE ? "SHELVE" : r >= SHOP_TAP_FRY ? "BUY A FRY" : r >= SHOP_TAP_SELL ? "SELL" : r >= SHOP_TAP_MOVE ? "MOVE" : r >= SHOP_TAP_BUY ? "UNLOCK" : r == SHOP_TAP_KEPT ? "modal" : "nothing");
                 if (r == SHOP_TAP_CLOSE) { s_shop = false; s_coll = false; render_shop_leave(); s_ms = true; open_wait_start(&s_pg_wait, now); }   /* back to the milestones page (2026-09-16) */
+#ifdef TANK_P4                                                  /* THE BIG SCREENS' UPGRADES PAGE: its rail's other pages (render_big.c) */
+                else if (r == SHOP_TAP_TO_TANK) { s_shop = false; s_coll = false; render_shop_leave(); }
+                else if (r == SHOP_TAP_TO_SETTINGS) { s_shop = false; s_coll = false; render_shop_leave(); s_set = true; s_set_from_shelf = false; render_settings_home(); page_gate_open(&s_page_gate, now); }
+                else if (r == SHOP_TAP_TO_VISITORS) { s_shop = false; render_shop_leave(); s_coll = true; render_collection_leave(); open_wait_start(&s_pg_wait, now); }
+                else if (r == SHOP_TAP_TO_TANKS) { s_shop = false; s_coll = false; render_shop_leave(); s_ms = true; s_set_what = SET_TAP_TANKS; s_set_val = 0; }   /* (as the keeper page's: main opens MY TANKS, closing that page) */
+#endif
                 else if (r >= SHOP_TAP_BUY) s_shop_act = r;   /* main.c buys (and plays the cue) or opens the placement page */
                 goto released;
             }
@@ -808,7 +1117,7 @@ void touch_port_poll(tank_t *t) {
                 int gs = render_give_modal_step(t);
                 if (gs != RENDER_GM_OFF && !setup_active() && !s_cf && (s_ms || !(gb && gb->ask.on))) {
                     int r = render_give_modal_tap(t, s_px, s_py);
-                    static const char *const GM_TAP[] = { "off the card - nothing", "the card", "spent (its opening tap's double, or a press from before its step)", "GIVE", "the LEFT tank", "the RIGHT tank", "BACK", "CALL OFF", "OK" };
+                    static const char *const GM_TAP[] = { "off the card - nothing", "the card", "spent (its opening tap's double, or a press from before its step)", "GIVE", "the LEFT tank", "the RIGHT tank", "BACK", "CALL OFF", "OK", "MOVE (the travel bowl)", "LET IN (the travel bowl)" };
                     ESP_LOGI(TAG, "give modal tap at %.0f,%.0f -> %s", s_px, s_py, GM_TAP[r]);
                     if (r == RENDER_GM_TAP_GIVE || r == RENDER_GM_TAP_LEFT || r == RENDER_GM_TAP_RIGHT) s_sel_us = now;   /* (the stat card stays while it asks) */
                     goto released;
@@ -818,8 +1127,20 @@ void touch_port_poll(tank_t *t) {
                                                                        button ends it, the brightness row cycles */
                 int r = render_milestones_tap(t, s_px, s_py);     /* CLOSE / SETTINGS / the sand dollar, detail modal, nothing */
                 ESP_LOGI(TAG, "page tap at %.0f,%.0f (release %.0f,%.0f) -> %s", s_px, s_py, s_lx, s_ly,
-                         r >= MS_TAP_SELL ? "SELL (a fish's card)" : r >= MS_TAP_RENAME ? "RENAME (a fish's card)" :
+                         r >= MS_TAP_EVOLVE ? "EVOLVE (a fish's card)" : r >= MS_TAP_ABOUT ? "MORE (a fish's card)" : r >= MS_TAP_SELL ? "SELL (a fish's card)" : r >= MS_TAP_RENAME ? "RENAME (a fish's card)" :
                          r == MS_TAP_CLOSE ? "CLOSE" : r == MS_TAP_SETTINGS ? "SETTINGS" : r == MS_TAP_SHOP ? "SHOP" : r == MS_TAP_VISITORS ? "VISITORS" : r == MS_TAP_TANKS ? "MY TANKS" : r == MS_TAP_KEPT ? "detail" : "nothing");
+                if (r >= MS_TAP_EVOLVE) {                           /* ... EVOLVE (0.4.3): the reveal page over the tank; setup_take_renamed
+                                                                       brings the card back */
+                    s_ms = false; s_sel = -1;
+                    setup_begin_evolve(t, r - MS_TAP_EVOLVE);
+                    goto released;
+                }
+                if (r >= MS_TAP_ABOUT) {                            /* ... MORE (0.4.2): its pages over the keeper page, halved (main draws
+                                                                       them: render_keeper_about); setup_take_renamed brings the card back */
+                    s_ms = false; s_sel = -1;
+                    setup_begin_about(t, r - MS_TAP_ABOUT);
+                    goto released;
+                }
                 if (r >= MS_TAP_SELL) {                             /* a fish's card: SELL, confirmed - the page stays, a row shorter */
                     int fi = r - MS_TAP_SELL, worth = progression_fish_value(t, fi);
                     char nm[FISH_NAME_MAX + 1]; snprintf(nm, sizeof nm, "%s", fi < t->n_fish ? t->fish[fi].name : "?");
@@ -836,7 +1157,8 @@ void touch_port_poll(tank_t *t) {
                     goto released;
                 }
                 if (r != MS_TAP_CLOSE && r != MS_TAP_SETTINGS && r != MS_TAP_SHOP && r != MS_TAP_VISITORS) goto released;   /* only a button leaves the page */
-                s_ms = false; s_sel = -1; s_set = r == MS_TAP_SETTINGS; s_shop = r == MS_TAP_SHOP;
+                s_ms = false; s_sel = -1; s_set = r == MS_TAP_SETTINGS; s_set_from_shelf = false; s_shop = r == MS_TAP_SHOP;
+                if (s_set) render_settings_home();           /* (the settings page itself, never its GRAPHICS face left up - 0.4.2) */
                 if (s_set) page_gate_open(&s_page_gate, now);   /* (its double's second half is not a settings tap) */
                 s_coll = r == MS_TAP_VISITORS; if (s_coll) render_collection_leave();
                 if (s_shop || s_coll) open_wait_start(&s_pg_wait, now);   /* (the shop's foot, the collection's CLOSE under it: TCH-4) */
@@ -844,8 +1166,19 @@ void touch_port_poll(tank_t *t) {
                 goto released;
             }
             if (!quick && !s_press_btn) goto released;      /* the bare tank: a slow press is a tap only where it landed on a button (bare_button_at) */
+            if (open_wait_spent_at(&s_crit_back, s_press_us, now)) {   /* the double of the DONE / CANCEL that put a critter's card back (0.4.2): DONE and
+                                                                   CANCEL stand over the card's arrows - a kid's double tap stepped it to another critter */
+                ESP_LOGI(TAG, "tap at %.0f,%.0f - spent (the double of the tap that closed the name wheel)", s_px, s_py);
+                goto released;
+            }
             if (t->tool != TOOL_HAND) {                      /* a tool in hand owns the glass (2026-10-04): only its chip's DONE answers a tap */
                 s_sel = -1;
+                if (t->tool == TOOL_BREED) {                 /* SELECTIVE BREEDING (0.4.2): the card's buttons, CANCEL, a fish marked */
+                    static const char *const BT_WORD[] = { "nothing", "held (a press before the card)", "first fish marked", "unmarked", "second fish: the PAIR card", "a visitor (THAT FISH IS VISITING)", "PAIRED", "refused (short of sand dollars)", "UNPAIRED (refunded)", "CANCEL - the tool back in the box", "DONE - the tool back in the box" };
+                    int r = render_breed_tap(t, s_px, s_py);
+                    ESP_LOGI(TAG, "breeding tool tap at %.0f,%.0f: %s (balance %d)", s_px, s_py, BT_WORD[r], (int)t->sd_balance);
+                    goto released;
+                }
                 if (render_tool_chip_hit(t, s_px, s_py)) { tank_set_tool(t, TOOL_HAND); ESP_LOGI(TAG, "tool chip tapped at %.0f,%.0f: back to bare hands", s_px, s_py); }
                 else ESP_LOGI(TAG, "tap at %.0f,%.0f ignored: a tool is in hand (DONE first)", s_px, s_py);
                 goto released;
@@ -855,23 +1188,17 @@ void touch_port_poll(tank_t *t) {
                 ESP_LOGI(TAG, "battery pill tapped at %.0f,%.0f: battery page up", s_px, s_py);
                 goto released;
             }
-            if (s_sel >= 0 && s_sel < t->n_fish && render_give_hit(t, s_sel, s_px, s_py)) {   /* GIVE on the stat card while linked (0.4): before the
-                                                                                 toolbox and the lock, whose columns run down past it */
+            if (s_sel >= 0 && s_sel < t->n_fish && render_give_hit(t, s_sel, s_px, s_py)) {   /* GIVE's tile in the toolbox while linked (0.4; a tile 0.4.2) */
                 render_give_tap(t, s_sel); s_sel_us = now;
                 ESP_LOGI(TAG, "give box tap at %.0f,%.0f (%s) -> the GIVE modal %s", s_px, s_py, t->fish[s_sel].name, render_give_modal_step(t) != RENDER_GM_OFF ? "up" : "not up");
                 goto released;
             }
-            if (s_sel >= 0 && s_sel < t->n_fish && render_tools_hit(s_px, s_py) >= 0) {   /* the toolbox under the card (2026-10-01):
+            if (s_sel >= 0 && s_sel < t->n_fish && render_tools_hit(t, s_sel, s_px, s_py) >= 0) {   /* the toolbox with the card (2026-10-01):
                                                                                      pick a tool up, or put the one in hand back */
-                int tl = render_tools_hit(s_px, s_py);
+                int tl = render_tools_hit(t, s_sel, s_px, s_py);
                 tank_set_tool(t, t->tool == tl ? TOOL_HAND : tl); s_sel = -1;
-                ESP_LOGI(TAG, "toolbox tap at %.0f,%.0f -> %s", s_px, s_py, t->tool == TOOL_SPONGE ? "SPONGE" : t->tool == TOOL_SCISSORS ? "SCISSORS" : "bare hands");
-                goto released;
-            }
-            if (s_sel >= 0 && s_sel < t->n_fish && render_lock_hit(s_px, s_py)) {   /* the LOCK beside it (0.3.5): bare fingers
-                                                                                 wipe and cut, or only the tools do; the card stays */
-                tank_lock_tools(t, !t->tools_locked); progression_settings_changed(); s_sel_us = now;
-                ESP_LOGI(TAG, "lock tap at %.0f,%.0f -> %s", s_px, s_py, t->tools_locked ? "LOCKED: only the tools wipe and cut" : "unlocked: bare fingers wipe and cut");
+                if (t->tool == TOOL_BREED) render_breed_tool_up(t);   /* SELECTIVE BREEDING: a pair already set shows its card at once */
+                ESP_LOGI(TAG, "toolbox tap at %.0f,%.0f -> %s", s_px, s_py, t->tool == TOOL_SPONGE ? "SPONGE" : t->tool == TOOL_SCISSORS ? "SCISSORS" : t->tool == TOOL_BREED ? "BREEDING" : "bare hands");
                 goto released;
             }
             if ((s_sel < 0 || s_sel >= t->n_fish) && render_tool_chip_hit(t, s_px, s_py)) {   /* the tool chip's DONE */
@@ -914,8 +1241,42 @@ void touch_port_poll(tank_t *t) {
                 ESP_LOGI(TAG, "critter arrow %s at %.0f,%.0f -> card %d", dir < 0 ? "left" : "right", s_px, s_py, s_sel);
                 goto released;
             }
-            if (s_sel >= 0 && s_sel != RENDER_CARD_SNAIL && s_sel != RENDER_CARD_SHRIMP && s_sel != RENDER_CARD_URCHIN && s_sel != RENDER_CARD_SEAHORSE && s_sel != RENDER_CARD_CRAB && !tank_is_visitor(s_sel) && RENDER_CARD_HIT(s_px, s_py)) {   /* a tap ON the card (or the slop
+            if (render_critter_shelve_hit(t, s_sel, s_px, s_py)) {   /* a critter card's SHELVE (0.4.2): asked twice (SURE?), then into its jar
+                                                                     on the shelf with a poof and the card closes; the shop's PUT BACK returns it */
+                if (hold_spent_us_at(&s_card_us, s_press_us, now, TAP_W_US)) {   /* (the double of the tap that opened the card, or a press from before: spent) */
+                    ESP_LOGI(TAG, "critter card: SHELVE spent (the double of the tap that opened it, or a press from before)");
+                    s_sel_us = now; goto released;
+                }
+                int r = render_critter_shelve_tap(t, s_sel, s_px, s_py), item = render_crit_item_of_card(s_sel);
+                if (r == CRIT_SHELVE_GO && progression_shelve(t, item)) { tank_emit(TEV_CONFIRM, -1); s_sel = -1;
+                    ESP_LOGI(TAG, "critter card: %s on the shelf (the shop's PUT BACK returns it)", SD_ITEMS[item].name); }
+                else { s_sel_us = now; ESP_LOGI(TAG, "critter card: SHELVE %s", r == CRIT_SHELVE_ARMED ? "armed (SURE?)" : "refused"); }
+                goto released;
+            }
+            if (render_critter_name_hit(t, s_sel, s_px, s_py)) {   /* a critter card's NAME / RENAME (0.4.2): the letter wheel over the live tank,
+                                                                   as a fish card's RENAME; its card back up when the wheel closes (below) */
+                if (hold_spent_us_at(&s_card_us, s_press_us, now, TAP_W_US)) {   /* (the double of the tap that opened the card - a kid's second
+                                                                   tap on a seahorse in front of the button - or a press from before: spent, THE TOUCH RULE) */
+                    ESP_LOGI(TAG, "critter card: NAME spent (the double of the tap that opened it, or a press from before)");
+                    s_sel_us = now; goto released;
+                }
+                int k = render_crit_name_of_card(s_sel);
+                s_sel = -1; setup_begin_crit_rename(t, k);
+                ESP_LOGI(TAG, "critter card: NAME at %.0f,%.0f -> %s", s_px, s_py, setup_active() ? "the wheel is up (CANCEL / DONE)" : "refused");
+                goto released;
+            }
+            if (s_sel >= 0 && s_sel != RENDER_CARD_SNAIL && s_sel != RENDER_CARD_SHRIMP && s_sel != RENDER_CARD_URCHIN && s_sel != RENDER_CARD_SEAHORSE && s_sel != RENDER_CARD_CRAB && s_sel != RENDER_CARD_OCTOPUS && !tank_is_visitor(s_sel) && RENDER_CARD_HIT(s_px, s_py)) {   /* a tap ON the card (or the slop
                 ESP_LOGI(TAG, "card tap at %.0f,%.0f -> milestones", s_px, s_py);         under its MORE button) = milestones page */
+                if (s_sel < t->n_fish && tank_evo_ready(&t->fish[s_sel]) && !t->fish[s_sel].away) {   /* (0.4.3) its stat card says EVOLVE: the reveal */
+                    if (hold_spent_us_at(&s_card_us, s_press_us, now, TAP_W_US)) {   /* (0.4.3 audit r1 TP-5) the double of the tap that opened the
+                                                                   card - a READY fish under its corner, tapped twice - or a press from before: spent */
+                        ESP_LOGI(TAG, "card tap: EVOLVE spent (the double of the tap that opened the card, or a press from before)");
+                        s_sel_us = now; goto released;
+                    }
+                    int ef = s_sel; s_sel = -1; setup_begin_evolve_tank(t, ef);
+                    ESP_LOGI(TAG, "card tap: %s is ready to evolve -> its reveal", t->fish[ef].name);
+                    goto released;
+                }
                 s_ms = true; goto released;
             }
             if (s_sel == RENDER_CARD_CRAB && render_crab_collect_hit(t, s_px, s_py)) {   /* the crab card's COLLECT (0.3.9.4): the find taken, the card stays up */
@@ -923,7 +1284,17 @@ void touch_port_poll(tank_t *t) {
                 ESP_LOGI(TAG, "crab card: COLLECT - the keeper took its sand dollar (%u so far)", (unsigned)t->cr_found);
                 goto released;
             }
+            if (s_sel == RENDER_CARD_OCTOPUS && render_octo_collect_hit(t, s_px, s_py)) {   /* the octopus card's COLLECT (0.4.3): the crab's, to the letter */
+                tank_octopus_collect(t); s_sel_us = now;
+                ESP_LOGI(TAG, "octopus card: COLLECT - the keeper took its sand dollar (%u so far)", (unsigned)t->oc_found);
+                goto released;
+            }
             if (!quick) goto released;                       /* (the water, a fish, a critter: a slow press was the hold) */
+            if (tank_octopus_find_hit(t, s_px, s_py)) {      /* the octopus's sand dollar held up: first in line, as the crab's (0.4.3) */
+                tank_octopus_tap(t, s_px, s_py);
+                ESP_LOGI(TAG, "octopus tapped: the keeper took its sand dollar (%u so far), first in line", (unsigned)t->oc_found);
+                goto released;
+            }
             if (tank_crab_find_hit(t, s_px, s_py)) {   /* a sand dollar held up: before everything that swims or crawls in front (0.3.9.4) */
                 tank_crab_tap(t, s_px);
                 ESP_LOGI(TAG, "crab tapped: the keeper took its sand dollar (%u so far), first in line", (unsigned)t->cr_found);
@@ -960,6 +1331,9 @@ void touch_port_poll(tank_t *t) {
                 else if (taps >= 3 && s_sel == RENDER_CARD_CRAB) s_sel = -1;
                 if (taps == 0) ESP_LOGI(TAG, "crab tapped: the keeper took its sand dollar (%u so far)", (unsigned)t->cr_found);
                 else ESP_LOGI(TAG, "crab tapped (%d): card %s%s", taps, s_sel == RENDER_CARD_CRAB ? "up" : "down", taps >= 3 ? ", running for cover" : ""); }
+            else if (tank_octopus_hit(t, s_px, s_py)) {   /* the octopus (0.4.3): its card */
+                s_sel = s_sel == RENDER_CARD_OCTOPUS ? -1 : RENDER_CARD_OCTOPUS; s_sel_us = now;
+                ESP_LOGI(TAG, "octopus tapped: card %s (%u found)", s_sel >= 0 ? "up" : "down", (unsigned)t->oc_found); }
             else if (tank_seahorse_hit(t, s_px, s_py)) {  /* the seahorse: its card (0.3.6) */
                 s_sel = s_sel == RENDER_CARD_SEAHORSE ? -1 : RENDER_CARD_SEAHORSE; s_sel_us = now;
                 ESP_LOGI(TAG, "seahorse tapped: card %s (%d hitches, %.1f days)", s_sel >= 0 ? "up" : "down", (int)t->sh_hitches, tank_seahorse_days(t)); }
@@ -983,9 +1357,12 @@ void touch_port_poll(tank_t *t) {
     }
 released:
     render_tap_press_end();
-    if (!touched) s_held_page = false;
+    if (!touched) { s_held_page = false; s_page_gone = false; }
     s_down = touched;
-    if (s_sel >= t->n_fish && s_sel != RENDER_CARD_SNAIL && s_sel != RENDER_CARD_SHRIMP && s_sel != RENDER_CARD_URCHIN && s_sel != RENDER_CARD_SEAHORSE && s_sel != RENDER_CARD_CRAB
+    { int rk = setup_take_crit_renamed();                   /* a critter's rename closed (0.4.2): its card back up - here, past the release's
+                                                               setup branch (DONE's own lift clears the card there) */
+      if (rk >= 0 && render_critter_here(t, render_card_of_crit_name(rk))) { s_sel = render_card_of_crit_name(rk); s_sel_us = now; open_wait_start(&s_crit_back, now); } }
+    if (s_sel >= t->n_fish && s_sel != RENDER_CARD_SNAIL && s_sel != RENDER_CARD_SHRIMP && s_sel != RENDER_CARD_URCHIN && s_sel != RENDER_CARD_SEAHORSE && s_sel != RENDER_CARD_CRAB && s_sel != RENDER_CARD_OCTOPUS
         && !(tank_is_visitor(s_sel) && t->vis_used[s_sel - N_FISH_MAX])) s_sel = -1;   /* fresh tank / save load / a visitor gone home */
     if (s_sel >= 0 && now - s_sel_us > 10 * 1000000) s_sel = -1; /* auto-dismiss */
     if (s_sel != s_card_for) { s_card_for = s_sel; s_card_us = now; }   /* a card's first poll: its stamp (DEPORT's double window) */
@@ -993,6 +1370,7 @@ released:
 }
 
 int touch_port_selected(void) { return s_sel; }
+void touch_port_select(int fish, int64_t now_us) { s_sel = fish; s_sel_us = now_us; }
 bool touch_port_milestones(void) { return s_ms; }
 void touch_port_show_milestones(bool on) {   /* (put up: TCH-4's page wait, 0.4.1 audit round 2 R2T-5 - MY TANKS's CLOSE doubled shut
                                                 the keeper page shelf_close brought back; its callers: shelf_close, the director) */
@@ -1005,6 +1383,7 @@ void touch_port_set_quiet(bool on) { s_quiet = on; }
    the locked tank with every tap on its BACK dropped; the birth flow came up under it. Closing it is BACK: an asked gift goes on) */
 void touch_port_dismiss(void) { adv_close(); render_give_modal_close(); s_sel = -1; if (s_ms) render_milestones_leave(); if (s_shop) render_shop_leave(); if (s_coll) render_collection_leave(); s_ms = false; s_set = false; s_shop = false; s_coll = false; s_bat = false; s_upd = false; s_shelf = false; }
 bool touch_port_updates(void) { return s_upd; }
+bool touch_port_page_open(void) { return s_modal_last; }
 void touch_port_show_updates(bool on) { s_upd = on; if (on) { updates_page_open(); s_ms = false; s_set = false; s_shop = false; s_coll = false; s_sel = -1; s_bat = false; } }
 bool touch_port_shelf(void) { return s_shelf; }
 void touch_port_shelf_back(void) { open_wait_start(&s_shelf_wait, esp_timer_get_time()); }   /* MY TANKS's main page is back (R2T-5) */
@@ -1013,7 +1392,9 @@ bool touch_port_take_shelf_tap(float *x, float *y, int64_t *press_us) { if (!s_s
 int  touch_port_take_update(void) { int r = s_upd_act; s_upd_act = 0; return r; }
 
 /* ---- reset confirm prompt ---- */
-void touch_port_confirm_open(void) {
+void touch_port_confirm_open(void) { touch_port_confirm_open_page(RESET_PG_CHOOSE); }
+void touch_port_confirm_open_page(int page) {   /* (a page by name: the director's staging, the selftests) */
+    render_reset_open(page);
     s_cf = true; s_cf_us = esp_timer_get_time(); s_cf_ans = 0; open_wait_start(&s_cf_wait, s_cf_us);
     if (s_ms) render_milestones_leave();       /* (as touch_port_dismiss: a card's SELL armed under the prompt was still armed */
     if (s_coll) render_collection_leave();     /*  when the keeper page came back - one tap sold the fish) */
@@ -1022,11 +1403,12 @@ void touch_port_confirm_open(void) {
                                                    prompt, after YES the welcome drew over MY TANKS, which went on reading the finger - a 2 s
                                                    press on the welcome's NEXT over REMOVE's HOLD TO SELL removed a shelved tank; main.c closes
                                                    its own MY TANKS first, this is the port's half) */
-    ESP_LOGI(TAG, "reset prompt up (YES / NO on the glass; NO by itself in %d s)", (int)(CONFIRM_TIMEOUT_US / 1000000));
+    ESP_LOGI(TAG, "reset prompt up (page %d: RESET THIS TANK / ERASE EVERYTHING / BACK on the glass; NO by itself in %d s)", render_reset_page(), (int)(CONFIRM_TIMEOUT_US / 1000000));
 }
 bool touch_port_confirm_answer(int ans) {
     if (!s_cf) return false;
-    s_cf = false; s_cf_ans = ans > 0 ? 1 : -1;
+    s_cf = false; s_cf_ans = ans == RESET_ANS_ERASE || ans == RESET_ANS_ERASE_WIFI ? ans : ans > 0 ? RESET_ANS_TANK : RESET_ANS_NO;
+    render_reset_close();
     return true;
 }
 bool  touch_port_confirm_up(void)   { return s_cf; }
@@ -1045,8 +1427,25 @@ int touch_port_open_advanced(void) { s_set = false; int v = 0, w = render_settin
     adv_open(); ESP_LOGI(TAG, "ADVANCED page up%s", w ? " (the chord's tap was on a slider: its level goes back)" : "");
     return w; }
 int  touch_port_take_adv(void) { int r = s_adv_act; s_adv_act = 0; return r; }
-void touch_port_show_settings(bool on) { s_set = on; if (on) { s_ms = false; s_sel = -1; s_bat = false; } }
-int  touch_port_take_setting(int *value) { int w = s_set_what; *value = s_set_val; s_set_what = 0; return w; }
+void touch_port_settings_from_shelf(void) { s_set_from_shelf = s_set; }   /* right after touch_port_show_settings(true): its CLOSE returns to MY TANKS */
+bool touch_port_take_shelf_return(void) { bool r = s_shelf_return; s_shelf_return = false; return r; }
+void touch_port_show_settings(bool on) { s_set = on; s_set_from_shelf = false; s_shelf_return = false; if (on) page_gate_open(&s_page_gate, esp_timer_get_time()); if (on) { render_settings_home(); s_ms = false; s_sel = -1; s_bat = false; } }
+/* A SETTING PUSHED OFF THE GLASS (the director's `gfx`, `vignette`) waits in its OWN place, one a kind, the latest value of each (the
+   second review of the GRAPHICS page: pushed into the page's slot, `gfx low` and `vignette off` read in one director poll saved only
+   the second, and a push could take the place of a slider's release from the touch poll just before it). main takes one setting a
+   loop: the glass's first, then these - nothing is overwritten, nothing lost. Two bytes: 0 none, else the value + 1 */
+static uint8_t s_push_gfx, s_push_vig;
+int  touch_port_take_setting(int *value) {
+    int w = s_set_what; *value = s_set_val; s_set_what = 0;
+    if (!w && s_push_gfx) { w = SET_TAP_GFX; *value = s_push_gfx - 1; s_push_gfx = 0; }
+    else if (!w && s_push_vig) { w = SET_TAP_VIG; *value = s_push_vig - 1; s_push_vig = 0; }
+    return w;
+}
+void touch_port_push_setting(int what, int value) {
+    if (what == SET_TAP_GFX) s_push_gfx = (uint8_t)(value + 1);
+    else if (what == SET_TAP_VIG) s_push_vig = (uint8_t)((value != 0) + 1);
+    else ESP_LOGW(TAG, "a pushed setting of kind %d is not one main saves from here: dropped", what);
+}
 bool touch_port_shop(void) { return s_shop; }
 bool touch_port_collection(void) { return s_coll; }
 void touch_port_show_collection(bool on) { if (s_coll && !on) render_collection_leave(); s_coll = on; if (on) { s_ms = false; s_set = false; s_shop = false; s_sel = -1; s_bat = false; s_upd = false; } }

@@ -74,8 +74,9 @@ Two images now, one per board. Each recognizes the board at boot over I2C
   0x42, not 0x40. Probe all four strap addresses and use the detected address
   for the boot-time mic suspend. The prior pocket-terrarium fork build
   detected the board, lit the panel, reported CST9217 touch ready and
-  suspended the ES7210 at 0x42; this upstream port has not had a fresh
-  hardware test.
+  suspended the ES7210 at 0x42. Confirmed here on a rev1.1 board with the
+  0.4.2 test build (2026-11-09); the probe is `probe_es7210()` and the
+  address it found is `board_es7210_addr()`.
 
 - **ALDO1 must stay on.** The ES7210 has every supply on A3V3 (ALDO1), its
   digital and I/O pins too. The 1.8's boot trim switched ALDO1 off and the

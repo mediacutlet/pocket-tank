@@ -30,7 +30,7 @@ and its common/version.h must agree with the model file (model_trailer.py
 --check runs first). Refuses an unsigned image."""
 import argparse, hashlib, json, os, re, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from pt_boards import board_of_image
+from pt_boards import board_of_image, check_release_image, refuse_bench_image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -72,8 +72,10 @@ def main():
                     "--out", os.devnull], check=True)   # the check alone: CI's build dirs are root-owned (the IDF action's docker), nothing may be written there
     img = os.path.join(a.build_dir, "pocket_tank.bin")
     if not os.path.isfile(img): sys.exit(f"no {img}")
+    refuse_bench_image(img)
     if not is_signed(img): sys.exit(f"{img} carries no signature block - the build must sign (tools/ota_key.sh, CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES)")
     board = board_of_image(img)
+    check_release_image(img)                     # (0.4.4: no bench build, no stock I2C driver)
     data = open(img, "rb").read()
     name = f"pocket_tank-v{rel}-{board}.bin"
     os.makedirs(a.out, exist_ok=True)

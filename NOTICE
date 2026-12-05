@@ -15,8 +15,7 @@ fiatminimalist (pull request #21, the starving clocks and the settings docs).
 
 THIRD-PARTY CODE
 
-model/llama2.c/ and sim/lvgl/ are cloned separately and carry their own
-MIT licenses.
+model/llama2.c/ is cloned separately and carries its own MIT license.
 
 firmware/i2c-s3/esp_driver_i2c/ is ESP-IDF 5.4.1's I2C driver (Apache License
 2.0, Espressif Systems), with Pocket Tank's patches marked POCKET TANK in

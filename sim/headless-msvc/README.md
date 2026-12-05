@@ -1,10 +1,10 @@
 # sim/headless-msvc - the `--snapshot` pages on a Windows box
 
-The sim proper is a Mac build (`make`, SDL2, LVGL). This folder builds only what
+The sim proper is a `make` build on SDL3. This folder builds only what
 `./fishsim --snapshot` needs - `common/` + `sim/main.c` - with the Visual Studio
-C++ build tools and nothing else: SDL, the LVGL calls, pthread and the LLM
-worker are link-level stubs (`stubs.c`, `stub/`), none of which the snapshot
-path reaches. No window, no sound, rules brain. Needs `sim/lvgl/` cloned (headers only).
+C++ build tools and nothing else: SDL, pthread and the LLM worker are
+link-level stubs (`stubs.c`, `stub/`), none of which the snapshot path
+reaches. No window, no sound, rules brain.
 
     build.bat            448x368, the 1.8" board
     build.bat 480 480    any size: tank.h's TANK_W / TANK_H take a -D override

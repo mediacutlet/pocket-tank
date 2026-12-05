@@ -19,8 +19,7 @@
 #include <math.h>
 #include <time.h>
 #include "jelly.h"
-#include "lvgl/lvgl.h"
-#include <SDL2/SDL.h>
+#include <SDL3/SDL.h>
 
 static jelly_tank_t jt;
 static uint16_t jbg[TANK_W * TANK_H];
@@ -325,13 +324,11 @@ static int selftest_jelly(void) {
 }
 
 /* ---- the window ---------------------------------------------------------- */
-static lv_draw_buf_t jdraw;
-static lv_obj_t *jcanvas;
+static SDL_Renderer *jren;
+static SDL_Texture  *jtex;
 static uint32_t jlast;
 static bool jprint;
-static uint32_t tick_cb(void) { return SDL_GetTicks(); }
-static void frame_cb(lv_timer_t *tm) {
-    (void)tm;
+static void frame_cb(void) {
     uint32_t now = SDL_GetTicks();
     float dt = (now - jlast) / 1000.0f; jlast = now;
     jelly_tick(&jt, dt);
@@ -345,7 +342,10 @@ static void frame_cb(lv_timer_t *tm) {
                jelly_prof_us[2] / 1000.0 / frames, jelly_prof_us[3] / 1000.0 / frames, jelly_prof_us[4] / 1000.0 / frames, jt.n);
         acc = 0; frames = 0; since = now; memset(jelly_prof_us, 0, sizeof jelly_prof_us);
     }
-    lv_obj_invalidate(jcanvas);
+    SDL_UpdateTexture(jtex, NULL, jfb, TANK_W * 2);
+    SDL_RenderClear(jren);                       /* the letterbox bars */
+    SDL_RenderTexture(jren, jtex, NULL, NULL);
+    SDL_RenderPresent(jren);
 }
 
 static int jelly_window(void) {
@@ -355,22 +355,27 @@ static int jelly_window(void) {
     seed_tank(6);
     printf("THE JELLY TANK (spike): J jet, D direction, L light, C color, N add, X remove, F feed, P cost\n"
            "mouse: click = ripple (top band = feed), hold = a light, drag = a current\n");
-    lv_init();
-    lv_tick_set_cb(tick_cb);
-    lv_display_t *disp = lv_sdl_window_create(TANK_W, TANK_H);
-    lv_sdl_window_set_title(disp, "pocket-tank: the jelly tank (spike)");
-    lv_draw_buf_init(&jdraw, TANK_W, TANK_H, LV_COLOR_FORMAT_RGB565, TANK_W * 2, jfb, sizeof(jfb));
-    jcanvas = lv_canvas_create(lv_screen_active());
-    lv_canvas_set_draw_buf(jcanvas, &jdraw);
-    lv_obj_center(jcanvas);
+    SDL_Window *win;
+    if (!SDL_Init(SDL_INIT_VIDEO) ||
+        !SDL_CreateWindowAndRenderer("pocket-tank: the jelly tank (spike)", TANK_W, TANK_H, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY, &win, &jren) ||
+        !(jtex = SDL_CreateTexture(jren, SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_STREAMING, TANK_W, TANK_H))) {
+        printf("SDL video failed: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_SetRenderLogicalPresentation(jren, TANK_W, TANK_H, SDL_LOGICAL_PRESENTATION_LETTERBOX);   /* resize the window: the tank scales */
+    SDL_SetTextureScaleMode(jtex, SDL_SCALEMODE_NEAREST);
     jlast = SDL_GetTicks();
-    lv_timer_create(frame_cb, 16, NULL);
 
-    bool was[SDL_NUM_SCANCODES] = {0};
+    bool was[SDL_SCANCODE_COUNT] = {0};
     int add_k = 0;
     while (1) {
-        uint32_t wait = lv_timer_handler();
-        const Uint8 *k = SDL_GetKeyboardState(NULL);
+        bool quit = false;                       /* the window's close button */
+        for (SDL_Event ev; SDL_PollEvent(&ev); ) quit |= ev.type == SDL_EVENT_QUIT;
+        if (quit) break;
+        uint32_t since = (uint32_t)SDL_GetTicks() - jlast;   /* a frame every 16 ms (frame_cb stamps jlast) */
+        if (since >= 16) { frame_cb(); since = 0; }
+        uint32_t wait = 16 - since;
+        const bool *k = SDL_GetKeyboardState(NULL);
 #define EDGE(sc) (k[sc] && !was[sc])
         if (EDGE(SDL_SCANCODE_J)) { jt.jet = (jt.jet + 1) % 3; printf("jet: %s\n", jt.jet == JET_OFF ? "OFF" : jt.jet == JET_GENTLE ? "GENTLE" : "STEADY"); }
         if (EDGE(SDL_SCANCODE_D)) { jelly_jet_set(&jt, jt.jet == JET_OFF ? JET_GENTLE : jt.jet, (jt.jet_aim + 1) % JET_AIMS); printf("jet aim %d (the water eases to a stop, then turns)\n", jt.jet_aim); }
@@ -382,9 +387,10 @@ static int jelly_window(void) {
         if (EDGE(SDL_SCANCODE_F)) jelly_feed(&jt, TANK_W * 0.5f);
         if (EDGE(SDL_SCANCODE_P)) { jprint = !jprint; memset(jelly_prof_us, 0, sizeof jelly_prof_us); }
         memcpy(was, k, sizeof was);
-        int mx, my;
-        bool m = SDL_GetMouseState(&mx, &my) & SDL_BUTTON(SDL_BUTTON_LEFT);
-        jelly_touch(&jt, (float)mx, (float)my, m, SDL_GetTicks() / 1000.0);   /* tap, hold, stroke, the jet's fan: jelly.c */
+        float mx, my;
+        bool m = SDL_GetMouseState(&mx, &my) & SDL_BUTTON_LMASK;
+        SDL_RenderCoordinatesFromWindow(jren, mx, my, &mx, &my);   /* window -> tank pixels */
+        jelly_touch(&jt, mx, my, m, SDL_GetTicks() / 1000.0);   /* tap, hold, stroke, the jet's fan: jelly.c */
         if (wait < 5) wait = 5;
         SDL_Delay(wait);
     }

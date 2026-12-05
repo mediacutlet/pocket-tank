@@ -145,18 +145,18 @@ changed in each release is on the
 
 ## Try it: PC simulator
 
-The simulator runs the exact same `common/` code in an LVGL + SDL2 window,
-with the shipped model as the brain:
+The simulator runs the exact same `common/` code in an SDL3 window, with
+the shipped model as the brain. Needs SDL3:
 
 ```bash
 git clone https://github.com/mediacutlet/pocket-tank.git
 cd pocket-tank
-git clone --depth 1 --branch v9.2.2 https://github.com/lvgl/lvgl.git sim/lvgl
-brew install sdl2        # macOS; apt install libsdl2-dev on Linux
+brew install sdl3 pkgconf   # macOS; apt install pkg-config libsdl3-dev on Linux (Ubuntu 25.04 or later)
 cd sim && make && ./fishsim
 ```
 
-On an Apple Silicon Mac, build with `make ARCH=`. The mouse is your finger.
+The Makefile builds for your machine's own architecture (Apple Silicon on a
+current Mac). The mouse is your finger.
 Keys, flags and the headless self-tests (`make check`) are in
 [sim/README.md](sim/README.md).
 
@@ -287,7 +287,6 @@ strato@pocketank.com. Just ask.
 
 The terms are the [PolyForm Noncommercial License 1.0.0](LICENSE). Versions up
 to v0.3.9.2 were released under MIT and stay under it; see [NOTICE](NOTICE).
-`model/llama2.c/` and `sim/lvgl/` are cloned separately and carry their own
-MIT licenses.
+`model/llama2.c/` is cloned separately and carries its own MIT license.
 
 Want to send a pull request? Read [CONTRIBUTING.md](CONTRIBUTING.md) first.

@@ -1,4 +1,4 @@
-/* main.c — PC simulator entry: LVGL v9 + SDL window, 448x368 to match the
+/* main.c — PC simulator entry: an SDL3 window, 448x368 to match the
  * ESP32 AMOLED (landscape). This is the only platform-specific file; tank.c,
  * advisor.c and render.c compile unchanged for firmware.
  *
@@ -4366,18 +4366,19 @@ static int selftest_tend(void) {
     return 0;
 }
 
-/* ---------- LVGL + SDL ---------- */
-#include "lvgl/lvgl.h"
-#include <SDL2/SDL.h>
+/* ---------- SDL ---------- */
+#include <SDL3/SDL.h>
 
-static lv_draw_buf_t draw_buf;
 static uint16_t canvas_buf[TANK_W * TANK_H];
 static uint16_t scene_buf[TANK_W * TANK_H];
 static uint8_t  vig_buf[TANK_W * TANK_H];     /* vignette LUT, as on the device */
 static uint16_t card_buf[RENDER_CARD_W * RENDER_CARD_H];   /* stats card cache, as on the device */
 static uint16_t give_buf[GIFT_CARD_W * GIFT_CARD_H], gift_buf[GIFT_CARD_W * GIFT_CARD_H];   /* the GIVE modal's and the gift card's bakes, as on the device */
 static uint32_t dirty_buf[RENDER_DIRTY_WORDS];
-static lv_obj_t *canvas;
+static SDL_Window   *s_win;
+static SDL_Renderer *s_ren;
+static SDL_Texture  *s_tex;         /* canvas_buf, drawn into the window at a whole-pixel scale */
+static int  s_full_zoom;            /* --fullscreen with an explicit --zoom N: at most N (0: the biggest that fits) */
 static uint32_t last_ms;
 static bool llm_available = false;
 static bool llm_active = false;
@@ -4439,16 +4440,22 @@ static bool sim_pill_up(void) {
             (bat_popup_ms && SDL_GetTicks() - bat_popup_ms < BAT_POPUP_S * 1000));
 }
 
-static uint32_t tick_cb(void) { return SDL_GetTicks(); }
-
 /* ---- sound (docs/AUDIO.md): the mixer in common/audio.c fed by an SDL
  * callback; the tank's events and the notice queue become cues here, the
  * same way the device's audio port does it ---- */
-static SDL_AudioDeviceID s_adev;
+static SDL_AudioStream *s_adev;
 static int16_t *s_bank;
 static bool s_loop_on;               /* bubbles_loop running (the setup's bubble page) */
 static int  s_prev_sel = -1;
-static void audio_cb(void *ud, Uint8 *stream, int len) { (void)ud; audio_render((int16_t *)stream, len / 2); }
+static void audio_cb(void *ud, SDL_AudioStream *st, int need, int total) {   /* runs with the stream locked */
+    (void)ud; (void)total;
+    int16_t buf[512];
+    for (int n = need / 2; n > 0; n -= 512) {
+        int c = n < 512 ? n : 512;
+        audio_render(buf, c);
+        SDL_PutAudioStreamData(st, buf, c * 2);
+    }
+}
 /* THE IDLE SOAK's sound count (PT_SOAK_S, below): every cue, and the codec ups the board would make - a cue after more
    than the audio port's 5 s idle (firmware/main/audio_port_es8311.c s_idle_us) brings the ES8311 up again */
 static long g_soak_cue_n[SND_COUNT], g_soak_cues, g_soak_ups; static uint32_t g_soak_last_cue;
@@ -4458,7 +4465,7 @@ static void snd(int cue, int pitch_q8) {
       g_soak_cues++; if (!g_soak_last_cue || now - g_soak_last_cue > 5000u) g_soak_ups++;
       g_soak_last_cue = now; }
     if (!s_adev) return;
-    SDL_LockAudioDevice(s_adev); audio_play(cue, pitch_q8, SDL_GetTicks()); SDL_UnlockAudioDevice(s_adev);
+    SDL_LockAudioStream(s_adev); audio_play(cue, pitch_q8, SDL_GetTicks()); SDL_UnlockAudioStream(s_adev);
 }
 static int stage_pitch(int fish) {   /* fry high, elder low */
     if (fish < 0 || fish >= tank.n_fish) return AUDIO_PITCH_ONE;
@@ -4494,14 +4501,14 @@ static void sound_init(void) {
     size_t got = s_bank ? fread(s_bank, 1, SND_BANK_BYTES, f) : 0; fclose(f);
     if (got != SND_BANK_BYTES) { printf("sound: bank is %zu bytes, sounds.h says %u - rebuild (tools/make_sounds.py build)\n", got, (unsigned)SND_BANK_BYTES); free(s_bank); s_bank = NULL; return; }
     audio_init(s_bank, SND_BANK_BYTES);
-    if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) { printf("sound: SDL audio init failed: %s\n", SDL_GetError()); return; }   /* LVGL brings up video later */
-    SDL_AudioSpec want = { 0 }, have;
-    want.freq = SND_RATE; want.format = AUDIO_S16SYS; want.channels = 1; want.samples = 256; want.callback = audio_cb;
-    s_adev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "256");   /* a tap's click lands with the tap */
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) { printf("sound: SDL audio init failed: %s\n", SDL_GetError()); return; }   /* video comes up later */
+    const SDL_AudioSpec spec = { SDL_AUDIO_S16, 1, SND_RATE };
+    s_adev = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, audio_cb, NULL);
     if (!s_adev) { printf("sound: SDL audio failed: %s\n", SDL_GetError()); return; }
-    SDL_PauseAudioDevice(s_adev, 0);
+    SDL_ResumeAudioStreamDevice(s_adev);
     tank_events_set(on_tank_event, NULL);
-    printf("sound: %u cues, %u KB bank, %d Hz (V cycles the volume)\n", (unsigned)SND_COUNT, (unsigned)(SND_BANK_BYTES / 1024), have.freq);
+    printf("sound: %u cues, %u KB bank, %d Hz (V cycles the volume)\n", (unsigned)SND_COUNT, (unsigned)(SND_BANK_BYTES / 1024), SND_RATE);
 }
 /* per frame: the notice queue, the bubble loop, the card cue, night */
 static void sound_frame(uint32_t now, float dt) {
@@ -4511,9 +4518,9 @@ static void sound_frame(uint32_t now, float dt) {
     if (cue >= 0) snd(cue, AUDIO_PITCH_ONE);
     bool loop = setup_active() && !setup_is_birth() && setup_page() == SETUP_PG_BUBBLES;
     if (loop != s_loop_on && s_adev) {
-        SDL_LockAudioDevice(s_adev);
+        SDL_LockAudioStream(s_adev);
         if (loop) audio_play(SND_BUBBLES_LOOP, AUDIO_PITCH_ONE, now); else audio_stop(SND_BUBBLES_LOOP);
-        SDL_UnlockAudioDevice(s_adev);
+        SDL_UnlockAudioStream(s_adev);
         s_loop_on = loop;
     }
     if (selected_fish >= 0 && s_prev_sel < 0) snd(SND_CARD_OPEN, AUDIO_PITCH_ONE);
@@ -4555,8 +4562,32 @@ static void sim_flip_canvas(void) {
     s_canvas_flipped = !s_canvas_flipped;
 }
 
-static void frame_cb(lv_timer_t *timer) {
-    (void)timer;
+/* where the glass sits in the window, in the renderer's pixels: a whole-pixel scale (any window the glass fits in;
+ * fullscreen: the biggest, or --zoom's if smaller), centered, black bars round it. A window smaller than the glass
+ * shrinks it to fit (the only time a scale is not whole) */
+static float sim_scale(float *ox, float *oy) {
+    int ow = TANK_W, oh = TANK_H;
+    if (s_ren) SDL_GetCurrentRenderOutputSize(s_ren, &ow, &oh);
+    int fit = ow / TANK_W < oh / TANK_H ? ow / TANK_W : oh / TANK_H;
+    float sc = (float)fit;
+    if (fit < 1) sc = (float)ow / TANK_W < (float)oh / TANK_H ? (float)ow / TANK_W : (float)oh / TANK_H;
+    else if (s_full_zoom > 0) {
+        int want = (int)(s_full_zoom * SDL_GetWindowPixelDensity(s_win) + 0.5f);
+        if (want >= 1 && want < fit) sc = (float)want;
+    }
+    *ox = SDL_floorf((ow - TANK_W * sc) / 2); *oy = SDL_floorf((oh - TANK_H * sc) / 2);
+    return sc;
+}
+static void sim_present(void) {
+    float ox, oy, sc = sim_scale(&ox, &oy);
+    const SDL_FRect dst = { ox, oy, TANK_W * sc, TANK_H * sc };
+    SDL_UpdateTexture(s_tex, NULL, canvas_buf, TANK_W * 2);
+    SDL_RenderClear(s_ren);                      /* the bars */
+    SDL_RenderTexture(s_ren, s_tex, NULL, &dst);
+    SDL_RenderPresent(s_ren);
+}
+
+static void frame_cb(void) {
     if (s_canvas_flipped) sim_flip_canvas();
     uint32_t now = SDL_GetTicks();
     float dt = (now - last_ms) / 1000.0f;
@@ -4572,7 +4603,7 @@ static void frame_cb(lv_timer_t *timer) {
             printf("update mode: %s (radio %s)\n", o == UPD_RESTART ? "installed - the device would restart into the new image now" : "back to the tank", net_sim_radio_on() ? "ON?!" : "off");
             if (o == UPD_RESTART) notice_updated();   /* what the first boot of the new release shows */
         }
-        lv_obj_invalidate(canvas);
+        sim_present();
         return;
     }
     tank.hold_light = (setup_active() && !setup_is_about()) || confirm_view;   /* no lights-out mid-name (MORE's pages: no hold, as the keeper page) */
@@ -4640,7 +4671,7 @@ static void frame_cb(lv_timer_t *timer) {
     if (confirm_view) render_reset_prompt(canvas_buf, TANK_W, 1.0f - (SDL_GetTicks() - confirm_ms) / (float)CONFIRM_MS);   /* (0.4.2: the page of it that is up) */
     round_mask();
     if (sim_view_turned()) sim_flip_canvas();
-    lv_obj_invalidate(canvas);
+    sim_present();
 }
 
 /* --selftest-temper (2026-10-29, Strato: "i want to make sure we end up
@@ -26767,51 +26798,41 @@ int main(int argc, char **argv) {
     printf(llm_available
            ? "LLM advisor loaded (press L to toggle rule/LLM brain)\n"
            : "model.bin/tokenizer.bin not found; rule brain only\n");
-    lv_init();
-    lv_tick_set_cb(tick_cb);
-    lv_display_t *disp = lv_sdl_window_create(TANK_W, TANK_H);
-    if (fullscreen) {                            /* the biggest whole-pixel zoom the desktop fits; bars take the rest */
-        SDL_DisplayMode dm;
-        if (SDL_GetDesktopDisplayMode(0, &dm) == 0) {
-            int fit = dm.w / TANK_W < dm.h / TANK_H ? dm.w / TANK_W : dm.h / TANK_H;
-            if (fit < 1) fit = 1; if (fit > 8) fit = 8;
-            if (zoom == 1 || fit < zoom) zoom = fit;   /* an explicit --zoom only ever shrinks it */
-        }
-    } else if (zoom > 1) {                       /* never ask for a window the desk cannot hold: macOS clamps it and the picture squashes */
+    if (!SDL_Init(SDL_INIT_VIDEO)) { printf("SDL video failed: %s\n", SDL_GetError()); return 1; }
+    if (!fullscreen && zoom > 1) {               /* never ask for a window the desk cannot hold: the OS clamps it and the picture squashes */
         SDL_Rect ub;
-        if (SDL_GetDisplayUsableBounds(0, &ub) == 0) {
+        if (SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &ub)) {
             int fit = ub.w / TANK_W < ub.h / TANK_H ? ub.w / TANK_W : ub.h / TANK_H;
             if (fit < 1) fit = 1;
             if (zoom > fit) zoom = fit;
         }
     }
-    if (zoom > 1) lv_sdl_window_set_zoom(disp, (uint8_t)zoom);
-    SDL_Window *win = NULL;                      /* the driver keeps its window; ours is the only one, find it by id */
-    for (uint32_t id = 1; id < 16 && !win; id++) win = SDL_GetWindowFromID(id);
-    if (fullscreen) {
-        if (win) SDL_SetWindowFullscreen(win, SDL_WINDOW_FULLSCREEN_DESKTOP);
-        lv_obj_set_style_bg_color(lv_screen_active(), lv_color_black(), 0);
-    }
     { char title[64];
-      snprintf(title, sizeof title, zoom > 1 ? "pocket-tank sim %dx%d x%d" : "pocket-tank sim %dx%d", TANK_W, TANK_H, zoom);
-      lv_sdl_window_set_title(disp, title); }
-    if (win && (zoom > 1 || fullscreen)) {
-        int ww = 0, wh = 0; SDL_GetWindowSize(win, &ww, &wh);
-        printf("window %dx%d: the glass %dx%d at x%d%s\n", ww, wh, TANK_W, TANK_H, zoom, fullscreen ? ", fullscreen" : "");
+      snprintf(title, sizeof title, zoom > 1 && !fullscreen ? "pocket-tank sim %dx%d x%d" : "pocket-tank sim %dx%d", TANK_W, TANK_H, zoom);
+      if (!SDL_CreateWindowAndRenderer(title, TANK_W * zoom, TANK_H * zoom, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY, &s_win, &s_ren) ||
+          !(s_tex = SDL_CreateTexture(s_ren, SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_STREAMING, TANK_W, TANK_H))) {
+          printf("SDL video failed: %s\n", SDL_GetError());
+          return 1;
+      } }
+    SDL_SetTextureScaleMode(s_tex, SDL_SCALEMODE_NEAREST);   /* pixels stay crisp */
+    SDL_SetRenderDrawColor(s_ren, 0, 0, 0, 255);
+    if (fullscreen) {                            /* the biggest whole-pixel zoom the desktop fits (an explicit --zoom only ever shrinks it) */
+        s_full_zoom = zoom > 1 ? zoom : 0;
+        SDL_SetWindowFullscreen(s_win, true);
+        SDL_SyncWindow(s_win);
+    }
+    if (zoom > 1 || fullscreen) {
+        int ww = 0, wh = 0; SDL_GetWindowSize(s_win, &ww, &wh);
+        float ox, oy, sc = sim_scale(&ox, &oy);
+        printf("window %dx%d: the glass %dx%d at x%g%s\n", ww, wh, TANK_W, TANK_H, sc / SDL_GetWindowPixelDensity(s_win), fullscreen ? ", fullscreen" : "");
     }
 
-    lv_draw_buf_init(&draw_buf, TANK_W, TANK_H, LV_COLOR_FORMAT_RGB565,
-                     TANK_W * 2, canvas_buf, sizeof(canvas_buf));
-    canvas = lv_canvas_create(lv_screen_active());
-    lv_canvas_set_draw_buf(canvas, &draw_buf);
-    lv_obj_center(canvas);
     render_set_scene_cache(scene_buf);
     render_set_vignette_cache(vig_buf);
     render_set_card_cache(card_buf); render_set_modal_cache(give_buf, gift_buf);
     render_set_dirty_mask(dirty_buf);
 
     last_ms = SDL_GetTicks();
-    lv_timer_create(frame_cb, 16, NULL);
 
     bool fdown = false, ndown = false, ldown = false;
     bool udown = false, mdown = false, mkdown = false, rdown = false, zdown = false, gdown = false, xdown = false, sdown = false, vdown = false, bdown = false, fourdown = false, ddown = false;
@@ -26830,13 +26851,20 @@ int main(int argc, char **argv) {
     bool su_press = false;               /* (R3-L2) a page was up under this press */
     float press_fx[N_FISH_MAX] = {0}, press_fy[N_FISH_MAX] = {0};
     while (1) {
-        uint32_t wait = lv_timer_handler();
-        const Uint8 *k = SDL_GetKeyboardState(NULL);
+        bool quit = false;                       /* the window's close button: as Q */
+        for (SDL_Event ev; SDL_PollEvent(&ev); ) quit |= ev.type == SDL_EVENT_QUIT;
+        uint32_t since = (uint32_t)SDL_GetTicks() - last_ms;   /* a frame every 16 ms (frame_cb stamps last_ms) */
+        if (since >= 16) { frame_cb(); since = 0; }
+        uint32_t wait = 16 - since;
+        const bool *k = SDL_GetKeyboardState(NULL);
         int mx, my;
-        bool mpress = SDL_GetMouseState(&mx, &my) & SDL_BUTTON(SDL_BUTTON_LEFT);
-        if (zoom > 1 || fullscreen) {            /* window pixels -> glass pixels (fullscreen centers the canvas) */
-            mx = mx / zoom - lv_obj_get_x(canvas);
-            my = my / zoom - lv_obj_get_y(canvas);
+        float fmx, fmy;
+        bool mpress = SDL_GetMouseState(&fmx, &fmy) & SDL_BUTTON_LMASK;
+        {   /* window -> glass pixels (the scale and the bars sim_present draws) */
+            float ox, oy, sc = sim_scale(&ox, &oy);
+            SDL_RenderCoordinatesFromWindow(s_ren, fmx, fmy, &fmx, &fmy);   /* (points -> the renderer's pixels) */
+            mx = (int)SDL_floorf((fmx - ox) / sc);
+            my = (int)SDL_floorf((fmy - oy) / sc);
             if (mx < 0 || mx >= TANK_W || my < 0 || my >= TANK_H) {   /* the bars: a hand near the tank, never a touch */
                 mpress = false;
                 mx = mx < 0 ? 0 : mx >= TANK_W ? TANK_W - 1 : mx;
@@ -26941,7 +26969,7 @@ int main(int argc, char **argv) {
             else if (r == SET_TAP_UPDATES) { settings_view = false; updates_view = true; updates_page_open(); ms_back = true; printf("updates page\n"); }
             else if (r == SET_TAP_BRIGHT || r == SET_TAP_BRIGHT_LIVE) sim_bright = v;
             else if (r == SET_TAP_VOLUME || r == SET_TAP_VOLUME_LIVE) {   /* the slider: heard as it moves (a tick a step), the lift keeps it */
-                if (s_adev) { SDL_LockAudioDevice(s_adev); audio_set_volume(v); SDL_UnlockAudioDevice(s_adev); } else audio_set_volume(v);
+                if (s_adev) { SDL_LockAudioStream(s_adev); audio_set_volume(v); SDL_UnlockAudioStream(s_adev); } else audio_set_volume(v);
                 if (v) snd(r == SET_TAP_VOLUME ? SND_CONFIRM : SND_WHEEL_TICK, AUDIO_PITCH_ONE);
                 if (r == SET_TAP_VOLUME) { if (v) printf("volume: %d%%\n", v); else printf("volume: off\n"); } }
             else if (r == SET_TAP_LIGHT) printf("lights out: %s\n", v ? "AUTO (the idle rule)" : "MANUAL (double-tap the glass, the default)");
@@ -27246,7 +27274,7 @@ int main(int argc, char **argv) {
             else { setup_begin(&tank); selected_fish = -1; milestones_view = false; printf("setup: welcome page (click through; BEGIN saves)\n"); }
         }
         sdown = k[SDL_SCANCODE_S];
-        if (k[SDL_SCANCODE_V] && !vdown) { int v = audio_volume() >= 100 ? 0 : audio_volume() >= 50 ? 100 : 50; if (s_adev) { SDL_LockAudioDevice(s_adev); audio_set_volume(v); SDL_UnlockAudioDevice(s_adev); }
+        if (k[SDL_SCANCODE_V] && !vdown) { int v = audio_volume() >= 100 ? 0 : audio_volume() >= 50 ? 100 : 50; if (s_adev) { SDL_LockAudioStream(s_adev); audio_set_volume(v); SDL_UnlockAudioStream(s_adev); }
                                            if (v) printf("volume: %d%%\n", v); else printf("volume: off\n"); }
         vdown = k[SDL_SCANCODE_V];
         if (k[SDL_SCANCODE_B] && !bdown) { notice_low_battery(); printf("low battery notice queued\n"); }
@@ -27378,7 +27406,7 @@ int main(int argc, char **argv) {
                    tank.veg_growth[0], tank.veg_growth[1], tank.veg_growth[2]);
         }
         gdown = k[SDL_SCANCODE_G];
-        if (k[SDL_SCANCODE_Q] || k[SDL_SCANCODE_ESCAPE]) { progression_save(&tank); break; }
+        if (k[SDL_SCANCODE_Q] || k[SDL_SCANCODE_ESCAPE] || quit) { progression_save(&tank); break; }
         if (k[SDL_SCANCODE_F] && !fdown) tank_feed(&tank, (float)mx, 3);
         if (k[SDL_SCANCODE_N] && !ndown) tank_toggle_light(&tank);
         if (k[SDL_SCANCODE_A]) tank_light_auto(&tank);

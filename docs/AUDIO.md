@@ -246,8 +246,8 @@ void audio_port_sleep(void);                          // amp low, codec down, AL
   down, ALDO1 off on the 1.8; ALDO1 stays pinned on the boards with an ES7210). Raising it from 0 warms the port,
   so the first tick plays ~255 ms late, once. Director: `snd <id>`, `snd off`,
   `snd list` for b-roll; the existing `codec` dump stays.
-- **Sim parity:** `sim/` gets the same `audio_port.h` on SDL2 audio
-  (`SDL_QueueAudio`, 16 kHz s16). Same bank, same mixer code in `common/`
+- **Sim parity:** `sim/` gets the same `audio_port.h` on an SDL3 audio
+  stream (a pull callback, 16 kHz s16). Same bank, same mixer code in `common/`
   so pitch and cooldown behave identically on the desk and on the device.
 - **Host tests:** the mixer and rate limiter are pure C in `common/`;
   `host_test/` gets cases for cooldown, clipping and the fade.

@@ -25,7 +25,7 @@ forks. They are not built or tested here, and they may lag behind this repo.
   [Pull request #14](https://github.com/mediacutlet/pocket-tank/pull/14) has
   the details.
 - [HaikuZen](https://github.com/HaikuZen) ported it to the Freenove
-  **FNK0115** (4.3-inch and 5-inch 800×480 IPS, GT911 touch, ES8311 audio;
+  **FNK0115** (4.3-inch and 5-inch 800×480 IPS, GT911 touch, no sound;
   experimental) and the Elecrow **CrowPanel Advanced** 7-inch and 10.1-inch
   (ESP32-P4, 1024×600) in
   [their fork](https://github.com/HaikuZen/pocket-tank/tree/advance-p4-support).

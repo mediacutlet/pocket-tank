@@ -139,6 +139,7 @@ const char *adv_touch_msg(void);          /* the TOUCH page's line now (NULL = n
 void adv_open(void);                      /* the chord: the page up */
 bool adv_up(void);
 int  adv_page(void);
+int adv_back(void);                       /* existing BACK/CANCEL; never accepts a calibration */
 void adv_close(void);                     /* the tank goes to sleep, a flow takes the glass: the page goes, the saved map stays */
 void adv_tick(float dt);
 /* the finger every frame while the page is up: x, y on the picture as shown (through adv_touch_fit),

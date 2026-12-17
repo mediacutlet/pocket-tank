@@ -24,7 +24,7 @@ estimates) are in git history; what follows is the board on the bench.
 | ES7210 mics | 0x40 | suspended at boot like the 1.75C's / the watch's |
 | RTC | PCF85063 at 0x51 | time runs through a power-off; the clock sync page once (0.3.9), and after a stop (no cell, unplugged) |
 | IMU | QMI8658 at 0x6B | axes not read yet: the 1.8's default |
-| keys | PWR through the PMIC, SYS_OUT on GPIO 16; BOOT GPIO 0; KEY3 GPIO 18 (unused) | |
+| keys | PWR through the PMIC, SYS_OUT on GPIO 16; BOOT GPIO 0; KEY3 GPIO 18 (keeper-menu shortcut in the square build) | |
 | cell | 3.7 V **1000 mAh** (Waveshare's optional pack; the 1.8 = 200, the pendant 500, the watch 400) | 4.3 h awake at 60% brightness, the light on: 100 -> 66%, the firmware learned 8.5 %/h = ~12 h on screen, ~79 mA (docs/batlog/2026-10-12_square-4h-awake.txt); VBAT 4127 -> 3841 mV over it. A NIGHT POWERED OFF (2026-10-12/13): 77% -> 77% in 10 h 10 min, 3936 -> 3968 mV - under the gauge's 1%, so under ~1 mA (docs/batlog/2026-10-13_square-night-off.txt); the RTC keeps the time |
 | other | TF slot (1/2/3/41), vibration none | unused |
 
@@ -144,3 +144,22 @@ The sim: `make SQUARE=1` -> `./fishsim-square`; `make SQUARE=1 check` and
 - Audio: the other cues by ear over days; the PWR key (sleep / wake /
   power-off), a night's draw, the installer / OTA / site for a fourth
   image (pt_boards.py, the workflows and make_installer take it already).
+
+## User-key shortcut (square build)
+
+A short press of KEY3 (GPIO 18, the third/user button) opens the existing
+keeper menu, as tapping a fish and then MORE does. Inside the menu, the
+key acts as the current page's X/BACK: it first closes a detail panel,
+then returns one page at a time (for example GRAPHICS -> SETTINGS ->
+keeper menu -> tank). MY TANKS also returns through its nested pages. The action is independent of screen rotation. BOOT and PWR keep
+their existing actions. Other board builds do not enable KEY3.
+
+The shortcut waits until loading has finished and does not interrupt an
+active tool, a touch, touch lock, setup/renaming (except the read-only fish story), notices, confirmation
+prompts or an active calibration. It can replace an ordinary fish/creature stats
+card. Presses begun while blocked are consumed even if the blocker closes
+before release. Holding the key at boot or wake does not open the menu.
+
+During the 20-minute light-sleep grace, KEY3 wakes the screen without also
+opening the menu. Use PWR after a full power-off (KEY3 is not connected to
+the PMIC's power-on input).

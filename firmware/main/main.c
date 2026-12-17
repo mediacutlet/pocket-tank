@@ -98,6 +98,7 @@ static bool s_rtc;                         /* an RTC chip answered: the wall clo
                                               clockless way (THE STOPPED CLOCK below) */
 #include "board_pins.h"
 #include "touch_gate.h"
+#include "button_press.h"
 #include "jelly.h"
 #include "school.h"
 #include "piranha_spike.h"
@@ -300,8 +301,10 @@ void device_wdt(int hang) {                     /* director `wdt` [hang]: the lo
 }
 static bat_t s_bh;                          /* the battery page's history: NVS "bat"/"hist" (its own namespace - a tank reset leaves it) */
 static void bat_hist_save(void);            /* at sleep too: the screen-on time so far */
-static bool s_btn_armed; static int64_t s_btn_low_since;   /* sleep_button_poll state */
-static bool s_btn_used;   /* this press opened the reset prompt: no drowse, no power-off from it */
+static button_press_t s_boot_press;   /* a consumed reset chord never also sleeps */
+#ifdef TANK_SQUARE
+static button_press_t s_menu_press;
+#endif
 
 /* Sleep (2026-09-14, revised the same day after Strato found a quick
  * sleep/wake "feels like a soft boot"): two stages.
@@ -724,7 +727,11 @@ void device_clock_log(void) {               /* director `clock` */
    watch found dark). Past KEY_UP_WAIT_US it says which key and goes on; false = one is still down */
 #define KEY_UP_WAIT_US (3000000LL)
 static bool keys_up_wait(const char *when) {
-    for (int64_t t0 = esp_timer_get_time(); !gpio_get_level(BTN_SLEEP) || pwr_sense_down(); vTaskDelay(pdMS_TO_TICKS(10))) {
+    for (int64_t t0 = esp_timer_get_time(); !gpio_get_level(BTN_SLEEP) || pwr_sense_down()
+#ifdef TANK_SQUARE
+         || !gpio_get_level(S_PIN_KEY3)
+#endif
+         ; vTaskDelay(pdMS_TO_TICKS(10))) {
         wdt_feed();
         if (esp_timer_get_time() - t0 < KEY_UP_WAIT_US) continue;
         ESP_LOGW(TAG, "sleep: %s - a key still down after %d s (BOOT %s, PWR %s): not waiting for it", when, (int)(KEY_UP_WAIT_US / 1000000),
@@ -768,6 +775,9 @@ static void enter_sleep_for(int wake_after_s) {
     keys_up_wait("before the grace");
     const bool boot_stuck = !gpio_get_level(BTN_SLEEP), pwr_stuck = pwr_sense_down();   /* (a stuck line's GPIO wake is not armed - it would
                                                    end the grace at once; the PMIC poll and the other key still wake it) */
+#ifdef TANK_SQUARE
+    const bool menu_stuck = !gpio_get_level(S_PIN_KEY3);
+#endif
     vTaskDelay(pdMS_TO_TICKS(30));
     while (battery_port_key_poll()) { }         /* the press that asked for this sleep is not the one that ends it */
     /* stage 1: the grace, RAM alive - light sleep in 1 s slices, each wake a
@@ -803,12 +813,18 @@ static void enter_sleep_for(int wake_after_s) {
         blackbox_crumb_phase(BB_PH_LIGHT_SLEEP);   /* (RTC memory: an RTC watchdog reset from inside the sleep says so) */
         if (!boot_stuck) gpio_wakeup_enable(BTN_SLEEP, GPIO_INTR_LOW_LEVEL);
         if (pwr_sensed() && !pwr_stuck) gpio_wakeup_enable(PWR_SENSE, GPIO_INTR_HIGH_LEVEL);   /* the PWR key itself: no second of polling to wait out */
+#ifdef TANK_SQUARE
+        if (!menu_stuck) gpio_wakeup_enable(S_PIN_KEY3, GPIO_INTR_LOW_LEVEL);
+#endif
         esp_sleep_enable_gpio_wakeup();
         esp_sleep_enable_timer_wakeup(left < KEY_POLL_US ? left : KEY_POLL_US);
         esp_light_sleep_start();
         blackbox_crumb_phase(BB_PH_GRACE);
         esp_sleep_wakeup_cause_t why = esp_sleep_get_wakeup_cause();
         if (!boot_stuck) gpio_wakeup_disable(BTN_SLEEP);
+#ifdef TANK_SQUARE
+        if (!menu_stuck) { gpio_wakeup_disable(S_PIN_KEY3); gpio_set_intr_type(S_PIN_KEY3, GPIO_INTR_DISABLE); }
+#endif
         if (pwr_sensed() && !pwr_stuck) gpio_wakeup_disable(PWR_SENSE);
         /* wake sources are STICKY in ESP-IDF (s_config.wakeup_triggers): the
          * grace's timer would otherwise follow us into stage 2 and boot the
@@ -830,7 +846,10 @@ static void enter_sleep_for(int wake_after_s) {
         wdt_feed();
         batlog_add(battery_pct(), battery_port_vbat_mv(), 0, true, "nap");
         bb_fill(&bs, false, 0); blackbox_event(BB_EV_GRACE_OUT, &bs);
-        s_snap_n = 0; s_btn_armed = false; s_btn_low_since = 0;   /* require a fresh press */
+        s_snap_n = 0; s_boot_press = (button_press_t){0};
+#ifdef TANK_SQUARE
+        s_menu_press = (button_press_t){0};
+#endif   /* require a fresh press */
         ESP_LOGI(TAG, "wake within the grace: resumed in place after %.0f s", napped);
         return;
     }
@@ -1804,16 +1823,32 @@ static void shelf_hold_poll(void) {
     }
     s_hold_down = down;
 }
+/* MY TANKS' X/BACK/CANCEL, one page at a time; no tank is changed. */
+static void shelf_menu_back(void) {
+    s_shelf_baked = false;
+    if (s_sh_tlnote) s_sh_tlnote = false;
+    else if (s_sh_moving) s_sh_moving = false;
+    else if (s_sh_ren) { s_sh_ren = false; open_wait_start(&s_card_wait, esp_timer_get_time()); }
+    else if (s_sh_rm) { s_sh_rm = false; s_rm_t0 = 0; s_rm_hold = 0; }
+    else if (s_sh_lib) {
+        if (s_sh_note) { s_sh_note = false; s_note_name = NULL; open_wait_start(&s_lib_wait, esp_timer_get_time()); }
+        else if (s_sh_pick) { s_sh_pick = false; open_wait_start(&s_lib_wait, esp_timer_get_time()); }
+        else s_sh_lib = false;
+    } else if (s_sh_card >= 0 || s_sh_card == SH_CARD_GLASS) s_sh_card = -1;
+    else { shelf_close(); return; }
+    touch_port_shelf_back();
+}
+
 static void shelf_tap(float x, float y, int64_t press_us) {   /* (press_us: when the tap's press began - the waits read it, TCH-1) */
     if (s_swap_i >= 0) return;                                /* (SWAP IN under way) */
     s_shelf_baked = false;                                    /* whatever happens, the page is drawn afresh */
     if (s_sh_tlnote) {                                        /* the touch lock's note: any tap closes it (not the padlock tap's own double) */
         if (open_wait_spent_at(&s_tl_wait, press_us, esp_timer_get_time())) return;
-        s_sh_tlnote = false; touch_port_shelf_back(); return;
+        shelf_menu_back(); return;
     }
     if (s_sh_moving) {                                        /* MOVE: a place takes it (a tank there trades), CANCEL puts it back */
         int r = render_shelf_tap(x, y);
-        if (r == SHELF_TAP_LIBRARY) { s_sh_moving = false; touch_port_shelf_back(); ESP_LOGI(TAG, "MY TANKS: MOVE cancelled"); }
+        if (r == SHELF_TAP_LIBRARY) { shelf_menu_back(); ESP_LOGI(TAG, "MY TANKS: MOVE cancelled"); }
         else if (r == SHELF_TAP_PREV && s_sh_page > 0) s_sh_page--;
         else if (r == SHELF_TAP_NEXT && s_sh_page < shelf_pages() - 1) s_sh_page++;
         else if (r >= SHELF_TAP_SLOT0) {
@@ -1834,7 +1869,7 @@ static void shelf_tap(float x, float y, int64_t press_us) {   /* (press_us: when
         }
         if (s_sh_pick) {                                      /* PICK A THEME (J2): a picture picks, NEW TANK makes it - for good */
             int r = render_jelly_pick_tap(x, y);
-            if (r == JP_TAP_BACK) { s_sh_pick = false; open_wait_start(&s_lib_wait, esp_timer_get_time()); return; }
+            if (r == JP_TAP_BACK) { shelf_menu_back(); return; }
             if (r >= JP_TAP_THEME0 && r < JP_TAP_THEME0 + JELLY_THEME_N) {
                 if (shelf_jelly_themes() >> (r - JP_TAP_THEME0) & 1) { ESP_LOGI(TAG, "MY TANKS: %s - installed already (one a theme)", jelly_theme_name(r - JP_TAP_THEME0)); return; }
                 s_pick = r - JP_TAP_THEME0; tank_emit(TEV_WHEEL_TICK, -1); return; }
@@ -1877,7 +1912,7 @@ static void shelf_tap(float x, float y, int64_t press_us) {   /* (press_us: when
             return;
         }
         if (s_lib_pg != 0 && r != LIB_TAP_BACK) return;
-        if (r == LIB_TAP_BACK) { s_sh_lib = false; touch_port_shelf_back(); return; }   /* (BACK stands where CLOSE does: its double, R2T-5) */
+        if (r == LIB_TAP_BACK) { shelf_menu_back(); return; }   /* (BACK stands where CLOSE does: its double, R2T-5) */
         if (r == LIB_TAP_ROW0 + 1) {                          /* THE JELLY TANK's row */
             if (shelf_jelly_themes() == (1u << JELLY_THEME_N) - 1) return;       /* ALL THREE INSTALLED: nothing to tap (0.4.3: one a theme) */
             if (!net_port_crew()) { s_sh_note = true; ESP_LOGI(TAG, "MY TANKS: the jelly row on a board off the crew - its note"); }
@@ -1916,7 +1951,7 @@ static void shelf_tap(float x, float y, int64_t press_us) {   /* (press_us: when
 #endif
         if (open_wait_spent_at(&s_card_wait, press_us, esp_timer_get_time())) { ESP_LOGI(TAG, "MY TANKS: a tap as the card opened - spent (the opening tap's double)"); return; }
         int r = render_shelf_card_tap(x, y), i = s_sh_card;
-        if (r == SHC_TAP_OUTSIDE) { s_sh_card = -1; touch_port_shelf_back(); }   /* (the padlock lies outside every card: R2T-5) */
+        if (r == SHC_TAP_OUTSIDE) { shelf_menu_back(); }   /* (the padlock lies outside every card: R2T-5) */
         else if (r == SHC_TAP_RENAME) { s_sh_ren = true; render_shelf_rename_begin(&s_shr, sh_card_tank()->name); ESP_LOGI(TAG, "MY TANKS: RENAME %s", sh_card_tank()->name); }
         else if (r == SHC_TAP_SETTINGS && i == SH_CARD_GLASS && shelf_now()->type == SHELF_TYPE_JELLY) {   /* the jelly tank's way to settings (J7) */
             if (touch_port_touch_lock()) ESP_LOGI(TAG, "MY TANKS: SETTINGS - the board is locked (the padlock first)");   /* (a locked page takes no touch:
@@ -1941,7 +1976,7 @@ static void shelf_tap(float x, float y, int64_t press_us) {   /* (press_us: when
 #ifdef TANK_P4
     if (r == SHELF_TAP_CLOSE) s_shelf_from_ms = false;        /* (the rail's CLOSE is the way to the tank, as on every wide page) */
 #endif
-    if (r == SHELF_TAP_CLOSE) { shelf_close(); ESP_LOGI(TAG, "MY TANKS: CLOSE"); }
+    if (r == SHELF_TAP_CLOSE) { shelf_menu_back(); ESP_LOGI(TAG, "MY TANKS: CLOSE"); }
     else if (r == SHELF_TAP_TOUCH_LOCK) {                     /* THE TOUCH LOCK: the board's, kept across restarts */
         bool on = !touch_port_touch_lock();
         touch_port_set_touch_lock(on); nvs_u8_put("tlock", on);
@@ -2010,25 +2045,21 @@ static void boot_dark_or_tanks(bool short_press, int64_t up_at) {
 }
 #endif
 static void sleep_button_poll(int64_t now) {
-    if (gpio_get_level(BTN_SLEEP)) {
-        if (s_btn_armed && s_btn_low_since && !s_btn_used) {
-            int64_t held = now - s_btn_low_since;
-            if (held >= BTN_DEBOUNCE_US && held < BTN_DOUBLE_US) {
-                if (s_btn_once && s_btn_low_since - s_btn_up_at <= BTN_DOUBLE_US) { s_btn_once = false; shelf_toggle(); }
-                else { s_btn_once = true; s_btn_up_at = now; }
-            } else s_btn_once = false;
+    int64_t held = button_press_poll(&s_boot_press, !gpio_get_level(BTN_SLEEP), true, now);
+    if (held >= 0) {
+        if (held >= BTN_DEBOUNCE_US && held < BTN_DOUBLE_US) {
+            if (s_btn_once && now - held - s_btn_up_at <= BTN_DOUBLE_US) { s_btn_once = false; shelf_toggle(); }
+            else { s_btn_once = true; s_btn_up_at = now; }
+        } else s_btn_once = false;
 #if defined(TANK_P4) && !defined(TANK_TAB5_HW)
-            if (!s_pmic && held >= BTN_DEBOUNCE_US) boot_dark_or_tanks(s_btn_once && s_btn_up_at == now, now);
+        if (!s_pmic && held >= BTN_DEBOUNCE_US) boot_dark_or_tanks(s_btn_once && s_btn_up_at == now, now);
 #else
-            if (!s_pmic && held >= BTN_DEBOUNCE_US) enter_sleep();
+        if (!s_pmic && held >= BTN_DEBOUNCE_US) enter_sleep();
 #endif
-        }
-        s_btn_armed = true; s_btn_low_since = 0; s_btn_used = false;
-    } else if (s_btn_armed) {
-        if (!s_btn_low_since) s_btn_low_since = now;
-        else if (!s_btn_used && !touch_port_touch_lock() && now - s_btn_low_since >= BTN_CHORD_US && touch_port_pressed_since(s_btn_low_since + BTN_CHORD_US)
+    } else if (s_boot_press.armed && s_boot_press.down_since) {
+        if (!s_boot_press.used && !touch_port_touch_lock() && now - s_boot_press.down_since >= BTN_CHORD_US && touch_port_pressed_since(s_boot_press.down_since + BTN_CHORD_US)
                  && !touch_port_confirm_up() && !adv_up()) {
-            s_btn_used = true;
+            s_boot_press.used = true;
             if (touch_port_settings()) { ESP_LOGI(TAG, "BOOT held %.0f s + tap on the settings page: the ADVANCED page", ADV_BOOT_HOLD_S);
                 int w = touch_port_open_advanced();          /* (its tap on a slider jumped the knob: the saved level back, nothing written) */
                 if (w == SET_TAP_BRIGHT) brightness_restore(); else if (w == SET_TAP_VOLUME) audio_port_restore_volume(); }
@@ -2040,6 +2071,19 @@ static void sleep_button_poll(int64_t now) {
         }
     }
 }
+
+#ifdef TANK_SQUARE
+/* KEY3 is a direct shortcut; BOOT's double press and PWR retain their jobs. */
+static void menu_button_poll(int64_t now) {
+    bool allowed = !s_loading_last && !s_jm && s_swap_i < 0 && touch_port_keeper_shortcut_allowed(&tank);
+    int64_t held = button_press_poll(&s_menu_press, !gpio_get_level(S_PIN_KEY3), allowed, now);
+    if (held >= BTN_DEBOUNCE_US && held < BTN_DOUBLE_US) {
+        if (touch_port_shelf()) shelf_menu_back();
+        else touch_port_keeper_shortcut(&tank);
+        ESP_LOGI(TAG, "KEY3: keeper menu open/back");
+    }
+}
+#endif
 
 /* the keeper said YES: every saved tank goes - the live one and a director-
  * parked copy alike - and a fresh pair of fry takes the glass, saved at once
@@ -2371,6 +2415,9 @@ static void tank_task(void *arg) {
         if (slept_from) sleep_us += now - slept_from;
         sleep_button_poll(now);
         pwr_key_poll(now);
+#ifdef TANK_SQUARE
+        menu_button_poll(now);
+#endif
         imu_port_poll(now);
         if (imu_port_moving()) audio_port_prewarm();   /* in a hand: the codec stays warm (docs/AUDIO.md) */
         if (imu_port_handled()) tank_moved(&tank);     /* ... and the light stays on (not just after an AUTO double-tap put it out, 0.4.4) (two polls of motion: a bump on the desk is not a pick-up) */
@@ -3165,6 +3212,9 @@ void app_main(void) {
     blackbox_boot_begin();                   /* THE BLACK BOX (0.4.3): the reset reason and the run before's breadcrumb, before anything else runs */
     gpio_config_t btn = { .pin_bit_mask = 1ULL << BTN_SLEEP, .mode = GPIO_MODE_INPUT,
                           .pull_up_en = GPIO_PULLUP_ENABLE };
+#ifdef TANK_SQUARE
+    btn.pin_bit_mask |= 1ULL << S_PIN_KEY3;
+#endif
     gpio_config(&btn);
 #if defined(TANK_P4) && !defined(TANK_TAB5_HW) && defined(TANK_POWER_BENCH)
     p4slp_boot_note();                       /* (0.4.4 bench) a `p4sleep`'s pins let go; the clock it came back with */

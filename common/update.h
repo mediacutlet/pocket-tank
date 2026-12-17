@@ -134,6 +134,7 @@ int  updates_page_tap(float x, float y);                    /* the bare hit test
 int  updates_page_touch(float x, float y, bool down, int64_t now_us);   /* every frame: UPD_TAP_* on a tap's release; FORGET is applied
                                                                     here, on its second tap (SURE?) - now_us: the board's clock */
 void updates_page_cancel(void);                             /* the port, each poll it does not feed the page: forget the press in hand */
+int updates_page_back(int64_t now_us);                       /* the same BACK action, without a screen tap */
 void updates_page_open(void);                               /* the page comes up: the UPDATES face, FORGET not armed */
 void updates_page_show_nets(bool on);                       /* (the director, the tests) the WI-FI face up, or the UPDATES face, with no tap */
 bool updates_page_nets(void);                               /* the WI-FI face is the one up */

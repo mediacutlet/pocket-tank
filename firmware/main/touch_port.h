@@ -15,6 +15,8 @@ int  touch_port_selected(void);   /* tapped fish for the stats card, RENDER_CARD
 bool touch_port_milestones(void);
 bool touch_port_page_open(void);   /* a page, a prompt or a card owned the glass at the last poll (the big screens' radio update waits for the bare tank) */
 void touch_port_show_milestones(bool on);
+bool touch_port_keeper_shortcut_allowed(const tank_t *t);
+void touch_port_keeper_shortcut(tank_t *t);   /* open keeper menu, or its current page's X/BACK */ /* no modal, tool or touch may be interrupted */
 void touch_port_dismiss(void);    /* drop the card and the page: a flow (the birth flow) took the glass */
 void touch_port_set_inverted(bool inverted);   /* mirror coords when the screen is flipped */
 void touch_port_set_quarter(int q);            /* ... or turned a quarter at a time (tank_orient; 0.3.9.3) */

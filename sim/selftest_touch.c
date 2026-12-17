@@ -121,6 +121,7 @@ void audio_port_prewarm(void) { }
 /* ---- link mode: the page and who saw the finger ---- */
 static bool g_link_page; static int g_link_down, g_link_calls;
 bool link_dev_page_up(void) { return g_link_page; }
+void link_dev_page_close(void) { g_link_page = false; }
 void link_dev_page_open(tank_t *t) { (void)t; g_link_page = true; }
 static int g_link_ui;                                       /* what the real link page (render_link_touch) made of it - read by R2T-3's gate */
 void link_dev_touch_cancel(void) {}                         /* (the radio note: the big screens' firmware only) */
@@ -3651,6 +3652,82 @@ static void light_more_port(void) {
     bare();
 }
 
+/* The physical shortcut uses the same page and must not interrupt another
+ * owner of the glass. Exercise the real firmware guard in each rotation. */
+static void keeper_shortcut(void) {
+    bare(); notice_sync(&T);
+    for (int q = 0; q < 4; q++) {
+        touch_port_set_quarter(q);
+        if (!touch_port_keeper_shortcut_allowed(&T)) TFAIL("keeper shortcut blocked on bare tank, rotation %d", q);
+        touch_port_select(0, g_now);
+        if (!touch_port_keeper_shortcut_allowed(&T)) TFAIL("keeper shortcut blocked by an ordinary fish card");
+        touch_port_select(-1, g_now);
+        touch_port_keeper_shortcut(&T);
+        if (!touch_port_milestones() || !touch_port_keeper_shortcut_allowed(&T)) TFAIL("keeper shortcut cannot close its own page");
+        touch_port_keeper_shortcut(&T);
+        if (touch_port_milestones()) TFAIL("keeper shortcut did not return to tank");
+    }
+    touch_port_set_quarter(0);
+    touch_port_show_settings(true);
+    render_gfx_page_show(true);
+    touch_port_keeper_shortcut(&T);
+    if (!s_set || render_gfx_page()) TFAIL("graphics BACK skipped settings");
+    touch_port_keeper_shortcut(&T);
+    if (s_set || !s_ms) TFAIL("settings BACK did not return to keeper");
+    touch_port_show_shop(true);
+    int sx, sy; render_shop_foot_box(SHF_EARN, &sx, &sy);
+    render_shop_tap(&T, PAGE_X + sx + MSP_FOOT_SQ / 2, PAGE_Y + sy + MSP_FOOT_SQ / 2);
+    int wallet = T.sd_balance;
+    if (!render_shop_modal_up()) TFAIL("earn detail not opened for BACK test");
+    touch_port_keeper_shortcut(&T);
+    if (!s_shop || render_shop_modal_up() || T.sd_balance != wallet) TFAIL("shop detail BACK skipped shop or changed balance");
+    touch_port_keeper_shortcut(&T);
+    if (s_shop || !s_ms) TFAIL("shop BACK did not return to keeper");
+    touch_port_show_collection(true);
+    touch_port_keeper_shortcut(&T);
+    if (s_coll || !s_ms) TFAIL("collection BACK did not return to keeper");
+    touch_port_show_updates(true);
+    updates_page_show_nets(true);
+    touch_port_keeper_shortcut(&T);
+    if (!s_upd || updates_page_nets()) TFAIL("Wi-Fi BACK skipped updates");
+    touch_port_keeper_shortcut(&T);
+    if (s_upd || !s_set) TFAIL("updates BACK did not return to settings");
+    touch_port_keeper_shortcut(&T);
+    render_milestones_show_fish(&T, 0);
+    touch_port_keeper_shortcut(&T);
+    int fish;
+    if (!s_ms || render_milestones_card(&T, &fish, NULL, NULL, NULL)) TFAIL("fish detail BACK skipped keeper");
+    touch_port_keeper_shortcut(&T);
+    if (s_ms) TFAIL("keeper BACK did not return to tank after fish detail");
+    bare();
+    setup_begin_about(&T, 0);
+    setup_activate(&T, SETUP_HIT_NEXT);
+    touch_port_keeper_shortcut(&T);
+    if (!setup_is_about() || setup_page() != SETUP_PG_ABOUT) TFAIL("about BACK skipped the preceding page");
+    touch_port_keeper_shortcut(&T);
+    hold_for(80);
+    if (setup_active() || !s_ms) TFAIL("about BACK did not return to keeper card");
+    adv_open();
+    touch_port_keeper_shortcut(&T);
+    if (adv_up() || !s_set) TFAIL("advanced BACK did not return to settings");
+    bare();
+    bool *blocked[] = { &s_down, &s_quiet, &s_tlock, &s_cf };
+    for (size_t i = 0; i < sizeof blocked / sizeof *blocked; i++) {
+        *blocked[i] = true;
+        if (touch_port_keeper_shortcut_allowed(&T)) TFAIL("keeper shortcut interrupted blocker %zu", i);
+        *blocked[i] = false;
+    }
+    g_link_page = true;
+    if (!touch_port_keeper_shortcut_allowed(&T)) TFAIL("keeper shortcut blocked link BACK");
+    touch_port_keeper_shortcut(&T);
+    if (g_link_page) TFAIL("link BACK did not close link page");
+    T.tool = TOOL_SCISSORS;
+    if (touch_port_keeper_shortcut_allowed(&T)) TFAIL("keeper shortcut interrupted scissors");
+    T.tool = TOOL_HAND;
+    if (!touch_port_keeper_shortcut_allowed(&T)) TFAIL("keeper shortcut stayed blocked");
+    bare();
+}
+
 int selftest_touch_port(void) {
     g_log = getenv("PT_TOUCH_LOG") != NULL;
     char sav[700]; const char *tmp = getenv("PT_TMP");
@@ -3662,6 +3739,7 @@ int selftest_touch_port(void) {
     touch_port_set_quiet(false);                             /* (LOADING is over) */
     printf("selftest-touch-port: the %s's port (%s), its calibration and bias on every tap\n",
            HB_ROUND ? "bowl" : HB_WATCH ? "watch" : HB_SQUARE ? "square" : "1.8", s_cst ? "CST92xx" : s_ft ? "FT3168" : "CST816 via esp_lcd");
+    TP_GROUP(keeper_shortcut);
     TP_GROUP(settings_nav);
     TP_GROUP(firm_press);
     TP_GROUP(slow_close);

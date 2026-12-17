@@ -7,6 +7,8 @@ void touch_port_select(int fish, int64_t now_us) { (void)fish; (void)now_us; }
 static bool s_ms;
 bool touch_port_milestones(void) { return s_ms; }
 void touch_port_show_milestones(bool on) { s_ms = on; }
+bool touch_port_keeper_shortcut_allowed(const tank_t *t) { (void)t; return false; }
+void touch_port_keeper_shortcut(tank_t *t) { (void)t; }
 void touch_port_set_inverted(bool inverted) { (void)inverted; }
 void touch_port_set_quarter(int q) { (void)q; }
 /* no glass to tap: the prompt can only be answered by the director */

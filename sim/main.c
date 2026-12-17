@@ -28631,6 +28631,17 @@ int main(int argc, char **argv) {
                     shop_view = false; render_shop_leave(); setup_begin_lab(&tank);
                     printf("shop: THE FISH LAB opened (a fry is %d, balance %d)\n", SD_PRICE_LAB_FRY, tank.sd_balance);
                 }
+                else if (r >= SHOP_TAP_BG_USE) {            /* a background switched to (0.4.1): the shop stays up, the row says IN USE;
+                                                               the tank bakes it when the shop closes (render_tank sees bg_now) */
+                    int bg = r - SHOP_TAP_BG_USE;
+                    if (progression_bg_use(&tank, bg)) { snd(SND_CONFIRM, AUDIO_PITCH_ONE); printf("shop: background %s in use\n", bg_name(bg)); }
+                }
+                else if (r >= SHOP_TAP_BG_BUY) {            /* a background bought (0.4.1): from the wallet, in use at once */
+                    int bg = r - SHOP_TAP_BG_BUY;
+                    if (progression_bg_buy(&tank, bg)) { snd(SND_CONFIRM, AUDIO_PITCH_ONE);
+                        printf("shop: background %s unlocked and in use, %d sand dollars left\n", bg_name(bg), tank.sd_balance); }
+                    else printf("shop: background %s refused (balance %d, price %d)\n", bg_name(bg), tank.sd_balance, SD_PRICE_BG);
+                }
                 else if (r >= SHOP_TAP_PLACE) {             /* back from the shelf (0.3.9): the placement page, its old spot in place */
                     int item = r - SHOP_TAP_PLACE;
                     if (progression_unshelve(&tank, item)) { snd(SND_CONFIRM, AUDIO_PITCH_ONE);

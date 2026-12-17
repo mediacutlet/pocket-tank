@@ -17173,6 +17173,11 @@ int render_settings_cut(int *value) {
     render_settings_cancel();
     return h;
 }
+int render_settings_back(const tank_t *t) {
+    if (!s_gfxp) return SET_TAP_CLOSE;
+    s_gfxp = false; s_set_turn_at = t->clock; s_set_turn_on = true;
+    return SET_TAP_GFX_PAGE;
+}
 int render_settings_touch(tank_t *t, float x, float y, bool down, int *value) {
     int r = SET_TAP_NONE; *value = 0;
     if (down && !s_set_down) {                                  /* press */
@@ -17196,8 +17201,7 @@ int render_settings_touch(tank_t *t, float x, float y, bool down, int *value) {
             bool changed = false;
             if (what == SET_TAP_GFX_PAGE) {                    /* BACK: the settings page again - and what stands there now (CLOSE, the tiles) takes no
                                                                   press for SET_TURN_WAIT_S, as a page that just appeared (a double tap's second half) */
-                s_gfxp = false; s_set_turn_at = t->clock; s_set_turn_on = true;
-                r = SET_TAP_GFX_PAGE; *value = 0;
+                r = render_settings_back(t); *value = 0;
             } else if (what == SET_TAP_GFX) {                  /* QUALITY: the setting now (the port saves it; a frame takes it up). A tap on the one chosen
                                                                   changes nothing and is still handed over: what the page shows is what is kept (the
                                                                   director sets a level without saving it - the review of 662dd49) */

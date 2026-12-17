@@ -770,6 +770,25 @@ static bool bare_button_at(const tank_t *t, float x, float y) {
 }
 void touch_port_spend_press(void) { s_press_spent = true; }
 
+/* One level back, shared by the screen's CLOSE buttons and the user key. */
+static void keeper_back(tank_t *t, int64_t now) {
+    if (s_upd || s_set) spent_lift_set(&s_back);
+    if (s_upd) {
+        s_upd = false; s_set = true; render_settings_home(); render_settings_from_updates(t);
+        page_gate_open(&s_page_gate, now);
+    } else if (s_set) {
+        s_set = false;
+        if (s_set_from_shelf) { s_set_from_shelf = false; s_shelf_return = true; }
+        else s_ms = !s_jelly;
+    } else if (s_coll) {
+        s_coll = false; render_collection_leave(); s_ms = true; open_wait_start(&s_pg_wait, now);
+    } else if (s_shop) {
+        s_shop = false; s_coll = false; render_shop_leave(); s_ms = true; open_wait_start(&s_pg_wait, now);
+    } else if (s_ms) {
+        s_ms = false; s_sel = -1; progression_ack_milestones(t); render_milestones_leave();
+    }
+}
+
 /* call every frame from the tank task */
 void touch_port_poll(tank_t *t) {
     int64_t now = esp_timer_get_time();
@@ -879,9 +898,7 @@ void touch_port_poll(tank_t *t) {
                                                   : r == SET_TAP_FEED ? "auto feed (1 = on)" : r == SET_TAP_ROTATE ? "rotation (1 = locked)"
                                                   : r == SET_TAP_UPDATES ? "UPDATES" : r == SET_TAP_LINK ? "LINK" : r == SET_TAP_GFX ? "graphics quality (1 low .. 3 high)"
                                                   : r == SET_TAP_VIG ? "vignette (1 = on)" : r == SET_TAP_GFX_PAGE ? "the GRAPHICS page (1 = opened, 0 = BACK)" : "idle seconds", v);
-        if (r == SET_TAP_CLOSE && s_set_from_shelf) { s_set = false; s_set_from_shelf = false; s_shelf_return = true; spent_lift_set(&s_back); }   /* opened by MY TANKS's cog (0.4.2, Strato 11-12): CLOSE goes back there (main.c takes it) */
-        else if (r == SET_TAP_CLOSE) { s_set = false; s_ms = !s_jelly; spent_lift_set(&s_back); }   /* back to the milestones page (2026-09-16); the release is spent
-                                                                       (a jelly tank has no keeper page: back to the jellies) */
+        if (r == SET_TAP_CLOSE) keeper_back(t, now);
 #ifdef TANK_P4                                          /* THE BIG SCREENS' SETTINGS PAGE: its rail (render_big.c). CLOSE from a page MY TANKS' cog opened goes back
                                                            there, as the pocket page's; a jelly tank has no keeper pages: the rail's others close to the jellies */
         else if (r == SET_TAP_TO_TANK && s_set_from_shelf) { s_set = false; s_set_from_shelf = false; s_shelf_return = true; spent_lift_set(&s_back); }
@@ -915,9 +932,7 @@ void touch_port_poll(tank_t *t) {
     }
     if (s_upd && !s_cf && !su && !card) {                    /* the UPDATES page: CHECK (main restarts), FORGET, CLOSE */
         int r = updates_page_touch(tx, ty, page_gate(&s_page_gate, touched, pressed, now), now);
-        if (r == UPD_TAP_CLOSE) { s_upd = false; s_set = true; render_settings_home(); render_settings_from_updates(t); spent_lift_set(&s_back); page_gate_open(&s_page_gate, now);   /* (the watch: its CLOSE over
-                                                                       settings' SCREEN - a double tap turned the picture; 0.4.1) */
-                                  ESP_LOGI(TAG, "updates page: CLOSE -> settings"); }
+        if (r == UPD_TAP_CLOSE) keeper_back(t, now);
         else if (r == UPD_TAP_CHECK) { s_upd_act = r; ESP_LOGI(TAG, "updates page: CHECK FOR UPDATES"); }
         else if (r == UPD_TAP_ADD) { s_upd_act = r; ESP_LOGI(TAG, "wi-fi page: ADD A NETWORK"); }               /* (0.4.2: main restarts into update mode at the list) */
         else if (r == UPD_TAP_NETS || r == UPD_TAP_NETS_BACK) ESP_LOGI(TAG, "%s", r == UPD_TAP_NETS ? "updates page: the WI-FI page" : "wi-fi page: BACK -> updates");   /* (the face turned in update.c) */
@@ -1090,7 +1105,7 @@ void touch_port_poll(tank_t *t) {
                 int pg = render_collection_page(), r = render_collection_tap(t, s_px, s_py);
                 ESP_LOGI(TAG, "collection tap at %.0f,%.0f -> %s (page %d of %d)", s_px, s_py, r == COLL_TAP_CLOSE ? "CLOSE" :
                          render_collection_page() != pg ? "PAGE" : r == COLL_TAP_KEPT ? "passport" : "nothing", render_collection_page() + 1, collection_pages());
-                if (r == COLL_TAP_CLOSE) { s_coll = false; render_collection_leave(); s_ms = true; open_wait_start(&s_pg_wait, now); }   /* back to the milestones page */
+                if (r == COLL_TAP_CLOSE) keeper_back(t, now);   /* back to the milestones page */
 #ifdef TANK_P4                                                /* the big screens' rail (render_big.c) */
                 else if (r == COLL_TAP_TO_TANK) { s_coll = false; render_collection_leave(); }
                 else if (r == COLL_TAP_TO_SHOP) { s_coll = false; render_collection_leave(); s_shop = true; open_wait_start(&s_pg_wait, now); }
@@ -1102,7 +1117,7 @@ void touch_port_poll(tank_t *t) {
             if (s_shop) {                                           /* the shop: a row's modal, UNLOCK, HOW TO EARN, CLOSE */
                 int r = render_shop_tap(t, s_px, s_py);
                 ESP_LOGI(TAG, "shop tap at %.0f,%.0f -> %s", s_px, s_py, r == SHOP_TAP_CLOSE ? "CLOSE" : r >= SHOP_TAP_BG_USE ? "USE A BACKGROUND" : r >= SHOP_TAP_BG_BUY ? "UNLOCK A BACKGROUND" : r >= SHOP_TAP_PLACE ? "PUT BACK" : r >= SHOP_TAP_SHELVE ? "SHELVE" : r >= SHOP_TAP_FRY ? "BUY A FRY" : r >= SHOP_TAP_SELL ? "SELL" : r >= SHOP_TAP_MOVE ? "MOVE" : r >= SHOP_TAP_BUY ? "UNLOCK" : r == SHOP_TAP_KEPT ? "modal" : "nothing");
-                if (r == SHOP_TAP_CLOSE) { s_shop = false; s_coll = false; render_shop_leave(); s_ms = true; open_wait_start(&s_pg_wait, now); }   /* back to the milestones page (2026-09-16) */
+                if (r == SHOP_TAP_CLOSE) keeper_back(t, now);   /* back to the milestones page (2026-09-16) */
 #ifdef TANK_P4                                                  /* THE BIG SCREENS' UPGRADES PAGE: its rail's other pages (render_big.c) */
                 else if (r == SHOP_TAP_TO_TANK) { s_shop = false; s_coll = false; render_shop_leave(); }
                 else if (r == SHOP_TAP_TO_SETTINGS) { s_shop = false; s_coll = false; render_shop_leave(); s_set = true; s_set_from_shelf = false; render_settings_home(); page_gate_open(&s_page_gate, now); }
@@ -1156,6 +1171,7 @@ void touch_port_poll(tank_t *t) {
                     progression_ack_milestones(t); s_set_what = SET_TAP_TANKS; s_set_val = 0;
                     goto released;
                 }
+                if (r == MS_TAP_CLOSE) { keeper_back(t, now); goto released; }
                 if (r != MS_TAP_CLOSE && r != MS_TAP_SETTINGS && r != MS_TAP_SHOP && r != MS_TAP_VISITORS) goto released;   /* only a button leaves the page */
                 s_ms = false; s_sel = -1; s_set = r == MS_TAP_SETTINGS; s_set_from_shelf = false; s_shop = r == MS_TAP_SHOP;
                 if (s_set) render_settings_home();           /* (the settings page itself, never its GRAPHICS face left up - 0.4.2) */
@@ -1372,11 +1388,41 @@ released:
 int touch_port_selected(void) { return s_sel; }
 void touch_port_select(int fish, int64_t now_us) { s_sel = fish; s_sel_us = now_us; }
 bool touch_port_milestones(void) { return s_ms; }
+bool touch_port_keeper_shortcut_allowed(const tank_t *t) {
+    return !s_down && !s_quiet && !s_tlock && !s_jelly && !s_cf
+        && (!setup_active() || setup_is_about())
+        && (!adv_up() || adv_page() == ADV_PG_MAIN || adv_page() == ADV_PG_WARN || adv_page() == ADV_PG_TOUCH) && !render_card_over_tank(t)
+        && !render_gift_up(t) && !notice_current() && t->tool == TOOL_HAND;
+}
 void touch_port_show_milestones(bool on) {   /* (put up: TCH-4's page wait, 0.4.1 audit round 2 R2T-5 - MY TANKS's CLOSE doubled shut
                                                 the keeper page shelf_close brought back; its callers: shelf_close, the director) */
     if (s_ms && !on) render_milestones_leave();
     if (on) open_wait_start(&s_pg_wait, esp_timer_get_time());
     s_ms = on;
+}
+void touch_port_keeper_shortcut(tank_t *t) {
+    if (!touch_port_keeper_shortcut_allowed(t)) return;
+    int64_t now = esp_timer_get_time();
+    int x, y;
+    if (s_shelf) return;   /* main owns MY TANKS and its nested pages */
+    if (setup_is_about()) { setup_activate(t, SETUP_HIT_BACK); return; }
+    if (link_dev_page_up()) { link_dev_page_close(); return; }
+    if (adv_up()) {
+        if (adv_back() == ADV_ACT_BACK) { s_set = true; render_settings_home(); page_gate_open(&s_page_gate, now); }
+        return;
+    }
+    if (s_bat) { s_bat = false; return; }
+    if (s_set) { if (render_settings_back(t) == SET_TAP_CLOSE) keeper_back(t, now); }
+    else if (s_upd) { if (updates_page_back(now) == UPD_TAP_CLOSE) keeper_back(t, now); }
+    else if (s_coll) {
+        if (render_collection_tap(t, PAGE_X + MSP_CLOSE_X, PAGE_Y + MSP_CLOSE_Y) == COLL_TAP_CLOSE) keeper_back(t, now);
+    } else if (s_shop) {
+        render_shop_foot_box(SHF_CLOSE, &x, &y);
+        if (render_shop_tap(t, PAGE_X + x + MSP_FOOT_SQ / 2, PAGE_Y + y + MSP_FOOT_SQ / 2) == SHOP_TAP_CLOSE) keeper_back(t, now);
+    } else if (s_ms) {
+        render_ms_foot_box(MSF_CLOSE, &x, &y);
+        if (render_milestones_tap(t, PAGE_X + x + MSP_FOOT_SQ / 2, PAGE_Y + y + MSP_FOOT_SQ / 2) == MS_TAP_CLOSE) keeper_back(t, now);
+    } else { touch_port_select(-1, now); touch_port_show_milestones(true); }
 }
 void touch_port_set_quiet(bool on) { s_quiet = on; }
 /* (and the GIVE modal, 0.4.1 audit round 1, TCH-7: BOOT twice left it up - set the padlock on MY TANKS, CLOSE, and it stood over

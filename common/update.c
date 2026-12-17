@@ -404,6 +404,12 @@ static bool s_down; static float s_px, s_py, s_lx, s_ly; static int s_hit; stati
    the page closed by BOOT twice or a birth) - the press is forgotten, so the next feed's "up" is no release of it (CHECK FOR
    UPDATES fired as the card went, or the next time the page opened). An armed SURE? stays armed: only the press goes */
 void updates_page_cancel(void) { s_down = false; s_hit = UPD_TAP_NONE; }
+int updates_page_back(int64_t now_us) {
+    s_forget_ssid[0] = 0;
+    if (!s_nets) return UPD_TAP_CLOSE;
+    s_nets = false; s_face_at = now_us; s_face_on = true;
+    return UPD_TAP_NETS_BACK;
+}
 int updates_page_touch(float x, float y, bool down, int64_t now_us) {
     int r = UPD_TAP_NONE;
     if (down) { s_lx = x; s_ly = y; }
@@ -425,7 +431,8 @@ int updates_page_touch(float x, float y, bool down, int64_t now_us) {
         } else {
             s_forget_ssid[0] = 0;                                                    /* anything else: not armed */
             if (tap) r = h;
-            if (r == UPD_TAP_NETS || r == UPD_TAP_NETS_BACK) { s_nets = r == UPD_TAP_NETS; s_face_at = now_us; s_face_on = true; }   /* the face turns */
+            if (r == UPD_TAP_NETS_BACK) r = updates_page_back(now_us);
+            else if (r == UPD_TAP_NETS) { s_nets = true; s_face_at = now_us; s_face_on = true; }   /* the face turns */
         }
     }
     s_down = down;

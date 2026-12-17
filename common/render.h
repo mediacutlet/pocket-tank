@@ -821,6 +821,7 @@ void render_gfx_page_box(int which, int *x, int *y, int *w, int *h);   /* where 
 int  render_gfx_page_tap(float x, float y, int *value);                 /* the bare hit test (FRAME px): SET_TAP_GFX / _VIG / _GFX_PAGE (BACK) / _NONE */
 bool render_gfx_page(void);                                             /* the GRAPHICS face is the one up */
 void render_settings_home(void);
+int render_settings_back(const tank_t *t);   /* physical BACK: GRAPHICS -> settings, otherwise CLOSE */
 /* BACK FROM UPDATES (0.4.2, Strato): the UPDATES page's BACK stands in the middle of the settings foot's band, over LINK
  * (and the near ends of UPDATES and CLOSE). The platform calls this as that BACK brings the settings page back; for
  * SET_UPD_BACK_S from then a NEW press that lands where that BACK was (its whole reach) is spent - no tap, nothing

@@ -34,6 +34,11 @@ jobs:
           cc -O2 -std=c11 -Wall -Wextra -Werror -I../../common \
             -o audio_host audio_host.c ../../common/audio.c ../../common/sounds.c
           ./audio_host
+      - name: Test shared GPIO press tracking
+        working-directory: firmware/host_test
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -o button_press_host button_press_host.c
+          ./button_press_host
       - name: Compare batched and sequential inference
         if: hashFiles('model/out/model_q4.bin') != ''
         working-directory: firmware/host_test

@@ -103,7 +103,7 @@
 #define S_PIN_LCD_TE      13       /* unused (the RTC's INT shares the number on the wiki table: TE is on the panel header) */
 #define S_PIN_PWR_SENSE   16       /* SYS_OUT: high while the PWR key is down */
 #define S_PIN_I2S_MCLK    42
-#define S_PIN_KEY3        18       /* the user button (unused) */
+#define S_PIN_KEY3        18       /* the square build's keeper-menu shortcut */
 #define S_PANEL           480
 #define S_PANEL_X_GAP     0
 /* ---- the P4 HOME TANK (Waveshare ESP32-P4-WIFI6-Touch-LCD-10.1, 2026-10-12) ----

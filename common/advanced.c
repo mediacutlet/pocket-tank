@@ -271,6 +271,12 @@ static int step_pick(int dir) {
         }
     s_pick = ADV_CELL_STOCK; return ADV_ACT_TICK;
 }
+int adv_back(void) {
+    if (s_pg == ADV_PG_MAIN) { s_pg = ADV_PG_NONE; return ADV_ACT_BACK; }
+    if (s_pg == ADV_PG_WARN) { s_pick = s_cell; go(ADV_PG_MAIN); return ADV_ACT_TICK; }
+    if (s_pg == ADV_PG_TOUCH) { s_msg = NULL; go(ADV_PG_MAIN); return ADV_ACT_TICK; }
+    return ADV_ACT_NONE;   /* the calibration itself has no BACK button */
+}
 int adv_touch(float x, float y, bool down, int q) {
     if (s_pg == ADV_PG_NONE) return ADV_ACT_NONE;
     if (s_skip) { if (!down) s_skip = false; return ADV_ACT_NONE; }   /* the chord's finger: its lift is not a tap */
@@ -282,7 +288,7 @@ int adv_touch(float x, float y, bool down, int q) {
     case ADV_PG_MAIN: {
         if (!still) return ADV_ACT_NONE;
         int h = render_advanced_tap(s_dx, s_dy);
-        if (h == ADV_HIT_BACK) { s_pg = ADV_PG_NONE; return ADV_ACT_BACK; }
+        if (h == ADV_HIT_BACK) return adv_back();
         if (h == ADV_HIT_CALIBRATE) { touch_page(NULL); return ADV_ACT_TICK; }
         if (h == ADV_HIT_PREV) return step_pick(-1);
         if (h == ADV_HIT_NEXT) return step_pick(+1);
@@ -295,14 +301,14 @@ int adv_touch(float x, float y, bool down, int q) {
         if (!still || s_press_t < ADV_WARN_HOLD_S) return ADV_ACT_NONE;   /* (pressed inside SET's double window: spent) */
         int h = render_battery_warning_tap(s_dx, s_dy);
         if (h == ADV_HIT_BOX) { s_ticked = !s_ticked; return ADV_ACT_TICK; }
-        if (h == ADV_HIT_CANCEL) { s_pick = s_cell; go(ADV_PG_MAIN); return ADV_ACT_TICK; }
+        if (h == ADV_HIT_CANCEL) return adv_back();
         if (h == ADV_HIT_CONTINUE && s_ticked) { s_cell = s_pick; go(ADV_PG_MAIN); return ADV_ACT_CELL; }
         return ADV_ACT_NONE; }
     case ADV_PG_TOUCH: {
         if (!still) return ADV_ACT_NONE;
         bool own = s_saved.n > 0;
         int h = render_touch_intro_tap(s_dx, s_dy, own);
-        if (h == ADV_HIT_BACK) { s_msg = NULL; go(ADV_PG_MAIN); return ADV_ACT_TICK; }
+        if (h == ADV_HIT_BACK) return adv_back();
         if (h == ADV_HIT_START) { { touch_cal_t none = TOUCH_CAL_NONE; set_live(&none); } s_i = 0; s_q0 = q; s_imu1 = s_imu; s_two = false; s_msg = NULL; go(ADV_PG_CROSS); return ADV_ACT_TICK; }
         if (h == ADV_HIT_RESET && own) { s_saved = TOUCH_CAL_NONE; set_live(&s_saved); s_msg = "TOUCH BACK TO NORMAL"; return ADV_ACT_FIT; }
         return ADV_ACT_NONE; }

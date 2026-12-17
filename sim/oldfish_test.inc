@@ -54,11 +54,14 @@ static int selftest_oldfish(void) {
     /* per world, seeds 7 and 2024: WANT as recorded at fix043-glance (the look back removed), OLD the pre-creator
        code's (cd2ae68a) - which the old glance must still give */
 #if defined(TANK_TAB5)
-    static const uint32_t WANT[2] = { 0xc7c8c1c2u, 0xdf266404u }, OLD[2] = { 0u, 0u };   /* (the Tab5: as the 10.1's, below) */
+    static const uint32_t WANT[2] = { 0x4079b6d0u, 0xeab65e01u }, OLD[2] = { 0u, 0u };   /* (the Tab5: as the 10.1's, below) */
 #elif defined(TANK_P4)
     /* the big screens (home-043-rel, 11-22): their own water and pace - recorded there, at the release's code with the look back
-       removed; no pre-creator run of this file exists for them (OLD 0: not asked) */
-    static const uint32_t WANT[2] = { 0xd2afd727u, 0xf643aa71u }, OLD[2] = { 0u, 0u };
+       removed; no pre-creator run of this file exists for them (OLD 0: not asked).
+       0.4.5 (Strato 12-14, "make the calming change"): on the big screens grass cover calms against the uncut ceiling, so a
+       fish's stress falls faster under grown cover - ON PURPOSE. Re-recorded here and for the Tab5 (was d2afd727 f643aa71, Tab5
+       c7c8c1c2 df266404) after the proof: with that one line of tank.c taken back, both worlds gave the old hashes exactly */
+    static const uint32_t WANT[2] = { 0x7b0aeb1bu, 0xfed09d12u }, OLD[2] = { 0u, 0u };
 #elif defined(TANK_WATCH)
     static const uint32_t WANT[2] = { 0xe5f2d3a1u, 0x341fb3f8u }, OLD[2] = { 0x1c78b6a7u, 0x02006b5cu };
 #elif defined(TANK_ROUND)

@@ -244,11 +244,14 @@ void display_port_deep_sleep_pins(bool tp_awake_high) {
     const held_t *h = held_pins();
     if (!h) return;
     for (size_t i = 0; i < HELD_N; i++) {
-        int level = h[i].pin == pin_tp_rst() && tp_awake_high ? 1 : h[i].level;
+        const bool tp = h[i].pin == pin_tp_rst();
+        int level = tp && tp_awake_high ? 1 : h[i].level;
+        if (tp) i2c_guard_lock();                     /* (0.4.5) the touch chip's reset is also the I2C guard's last clear: never both at once */
         gpio_reset_pin(h[i].pin);                     /* off the SPI / panel routing, a GPIO again */
         gpio_set_direction(h[i].pin, GPIO_MODE_OUTPUT);
         gpio_set_level(h[i].pin, level);
         gpio_hold_en(h[i].pin);
+        if (tp) { i2c_guard_holder_parked(level == 0); i2c_guard_unlock(); }
     }
 }
 /* the round board's QSPI lines through the night (2026-10-03). The 1.8 cuts
@@ -483,6 +486,10 @@ static bool board_found(board_chips_t c) {
 }
 #define BOARD_TRIES 3
 bool display_port_init(void) {
+#ifdef TANK_WATCH
+    i2c_guard_set_holder_reset(W_PIN_TP_RST);         /* (0.4.5) the watch's FT3168 held SDA low for hours on the cable, through every clock
+                                                         and chip restart (12-13, 12-14/15): its reset pin is the guard's last clear */
+#endif
     i2c_guard_boot_clear(PIN_I2C_SDA, PIN_I2C_SCL);  /* a slave a flash's reset cut off mid-byte lets go first (i2c_guard.h) */
     i2c_master_bus_config_t bus = { .i2c_port = I2C_NUM_0, .sda_io_num = PIN_I2C_SDA, .scl_io_num = PIN_I2C_SCL,
         .clk_source = I2C_CLK_SRC_DEFAULT, .glitch_ignore_cnt = 7, .flags.enable_internal_pullup = true };
@@ -621,7 +628,7 @@ bool display_port_init(void) {
 void display_port_sleep(void) {
     display_port_flush_wait(NULL);                  /* a frame on its way out first */
     if (s_panel) esp_lcd_panel_disp_on_off(s_panel, false);
-    if (held_pins()) { dcs(0x10, NULL, 0); gpio_set_level(pin_tp_rst(), 0); return; }   /* ... and the touch chip held in reset, as the 1.8's expander holds its own (the watch: the same) */
+    if (held_pins()) { dcs(0x10, NULL, 0); i2c_guard_lock(); gpio_set_level(pin_tp_rst(), 0); i2c_guard_holder_parked(true); i2c_guard_unlock(); return; }   /* ... and the touch chip held in reset, as the 1.8's expander holds its own (the watch: the same) */
     i2c_device_config_t cfg = { .dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = I2C_ADDR_EXPANDER, .scl_speed_hz = 400000 };
     i2c_master_dev_handle_t dev;
     if (i2c_master_bus_add_device(s_i2c, &cfg, &dev) == ESP_OK) {
@@ -638,7 +645,8 @@ void display_port_wake(void) {
     display_port_flush_wait(NULL);
     if (!s_panel) return;
     if (!held_pins()) expander_power_up();
-    else gpio_set_level(pin_tp_rst(), 1);           /* the touch chip is reporting again by the time the panel is up */
+    else { i2c_guard_lock(); gpio_set_level(pin_tp_rst(), 1); i2c_guard_holder_parked(false); i2c_guard_unlock(); }   /* the touch chip is reporting again by the time
+                                                       the panel is up (0.4.5: under the I2C guard's lock - its last clear is this pin) */
     s_dark = true;                                  /* (dark again till the first frame after the wake) */
     esp_lcd_panel_reset(s_panel);
     esp_lcd_panel_init(s_panel);

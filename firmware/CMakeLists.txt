@@ -10,11 +10,14 @@ else()
 endif()
 if(EXISTS ${PT_SDKCONFIG})
     file(READ ${PT_SDKCONFIG} PT_SDK_OLD)
-    string(REGEX REPLACE "\n(# )?CONFIG_(ESP_WIFI_SOFTAP_SUPPORT|ESP_WIFI_ENTERPRISE_SUPPORT|LWIP_IPV6|MBEDTLS_TLS_SERVER_AND_CLIENT|MBEDTLS_TLS_SERVER_ONLY|MBEDTLS_TLS_CLIENT_ONLY|MBEDTLS_TLS_SERVER|MBEDTLS_TLS_CLIENT|ESP_HOSTED_HOST_LOG_LEVEL_[A-Z]+|ESP_HOSTED_HOST_FEAT_WIFI_EXT_ITWT|ESP_HOSTED_DFLT_TASK_FROM_SPIRAM|ESP_HOSTED_HOST_TRANSPORT_RESTART_ON_FAILURE)[= ][^\n]*" "" PT_SDK_NEW "${PT_SDK_OLD}")
+    string(REGEX REPLACE "\n(# )?CONFIG_(ESP_WIFI_SOFTAP_SUPPORT|ESP_WIFI_ENTERPRISE_SUPPORT|LWIP_IPV6|MBEDTLS_TLS_SERVER_AND_CLIENT|MBEDTLS_TLS_SERVER_ONLY|MBEDTLS_TLS_CLIENT_ONLY|MBEDTLS_TLS_SERVER|MBEDTLS_TLS_CLIENT|MBEDTLS_ECP_DP_[A-Z0-9]+_ENABLED|MBEDTLS_KEY_EXCHANGE_(RSA|ECDH_ECDSA|ECDH_RSA)|ESP_HOSTED_HOST_LOG_LEVEL_[A-Z]+|ESP_HOSTED_HOST_FEAT_WIFI_EXT_ITWT|ESP_HOSTED_DFLT_TASK_FROM_SPIRAM|ESP_HOSTED_HOST_TRANSPORT_RESTART_ON_FAILURE)[= ][^\n]*" "" PT_SDK_NEW "${PT_SDK_OLD}")
+    # (0.4.5, app room moves 2a, 2b) silent asserts and no error names on every image (sdkconfig.defaults): an older build folder's own choice is taken
+    # out so the default wins there too (tools/flash.sh builds in the checkout's own sdkconfig)
+    string(REGEX REPLACE "\n(# )?CONFIG_((COMPILER_)?OPTIMIZATION_ASSERTIONS_[A-Z]+|ESP_ERR_TO_NAME_LOOKUP)[= ][^\n]*" "" PT_SDK_NEW "${PT_SDK_NEW}")
     # (0.4.3, 11-24) the radio image's size cuts in sdkconfig.p4radio (silent asserts, no error names): an older RADIO build
     # folder's own values are taken out so the fragment's win. Only there - every other image's sdkconfig is left as it is.
     if("$ENV{PT_P4_RADIO}" STREQUAL "1")
-        string(REGEX REPLACE "\n(# )?CONFIG_((COMPILER_)?OPTIMIZATION_ASSERTIONS_[A-Z]+|ESP_ERR_TO_NAME_LOOKUP|LWIP_DHCPS(_[A-Z_]+)?|LWIP_DNS_SUPPORT_MDNS_QUERIES|LWIP_IP4_FRAG|LWIP_DHCP_DOES_[A-Z_]+|LWIP_DHCP_DOES_NOT_CHECK_OFFERED_IP|LWIP_ESP_GRATUITOUS_ARP|ESP_GRATUITOUS_ARP|LWIP_NETIF_LOOPBACK|LWIP_LOOPBACK_MAX_PBUFS)[= ][^\n]*" "" PT_SDK_NEW "${PT_SDK_NEW}")
+        string(REGEX REPLACE "\n(# )?CONFIG_((COMPILER_)?OPTIMIZATION_ASSERTIONS_[A-Z]+|ESP_ERR_TO_NAME_LOOKUP|LWIP_DHCPS(_[A-Z_]+)?|LWIP_DNS_SUPPORT_MDNS_QUERIES|LWIP_IP4_FRAG|LWIP_DHCP_DOES_[A-Z_]+|LWIP_DHCP_DOES_NOT_CHECK_OFFERED_IP|LWIP_ESP_GRATUITOUS_ARP|ESP_GRATUITOUS_ARP|LWIP_NETIF_LOOPBACK|LWIP_LOOPBACK_MAX_PBUFS|MBEDTLS_(ERROR_STRINGS|PEM_WRITE_C|X509_CRL_PARSE_C|X509_CSR_PARSE_C|PKCS7_C|SSL_RENEGOTIATION|CLIENT_SSL_SESSION_TICKETS|SERVER_SSL_SESSION_TICKETS|ECDSA_DETERMINISTIC|FS_IO|CCM_C|CMAC_C|GCM_SUPPORT_NON_AES_CIPHER|SSL_KEEP_PEER_CERTIFICATE)|ESP_TLS_USE_DS_PERIPHERAL)[= ][^\n]*" "" PT_SDK_NEW "${PT_SDK_NEW}")
     endif()
     if(NOT PT_SDK_NEW STREQUAL PT_SDK_OLD)
         file(WRITE ${PT_SDKCONFIG} "${PT_SDK_NEW}")
@@ -75,6 +78,22 @@ if(IDF_TARGET STREQUAL "esp32s3")
     endif()
 endif()
 project(pocket_tank)
+# THE BIG SCREENS' UPDATE OVER WI-FI (0.4.5, docs/home-wifi-0.4.4.md section 12): the TLS client, the HTTP client and the
+# download run only in update mode (no tank, no frame) - built for size on the radio images. The one other user of mbedTLS
+# there is the model's SHA-256 at boot, which the hardware's SHA does. The pocket boards are not touched.
+if("$ENV{PT_P4_RADIO}" STREQUAL "1")
+    foreach(t mbedtls mbedcrypto mbedx509)
+        if(TARGET ${t})
+            target_compile_options(${t} PRIVATE -Os)
+        endif()
+    endforeach()
+    foreach(c esp-tls esp_http_client tcp_transport esp_https_ota http_parser json)
+        idf_component_get_property(pt_lib ${c} COMPONENT_LIB)
+        if(pt_lib AND TARGET ${pt_lib})
+            target_compile_options(${pt_lib} PRIVATE -Os)
+        endif()
+    endforeach()
+endif()
 # THE RADIO'S ROOM (0.4.3, Strato 11-23: the big screens ship with the tank link): the hosted stack and the Wi-Fi it
 # rides on are compiled for size in the radio image only - the tank's own code keeps -O2 (CONFIG_COMPILER_OPTIMIZATION_PERF),
 # and every other image, the plain P4's too, is built as it was. Without this the radio image was 0x281000 B, 4 KB past
@@ -138,6 +157,54 @@ if("$ENV{PT_P4_RADIO}" STREQUAL "1")
     # tankcore and llm: our tags, `state`, `radio report`, all the help page's tank check reads - and log itself is left be.
     foreach(pt_c ${pt_comps})
         if(NOT pt_c MATCHES "^(main|tankcore|llm|log)$")
+            idf_component_get_property(pt_lib ${pt_c} COMPONENT_LIB)
+            get_target_property(pt_type ${pt_lib} TYPE)
+            if(NOT pt_type STREQUAL "INTERFACE_LIBRARY")
+                target_compile_definitions(${pt_lib} PRIVATE LOG_LOCAL_LEVEL=ESP_LOG_WARN)
+            endif()
+        endif()
+    endforeach()
+endif()
+# THE POCKET IMAGES' ROOM (0.4.5, docs app-space-0.4.5.md move 4): the ESP-IDF parts that never run while a frame is drawn,
+# compiled for size on the pocket boards (the radio images have had their own list since 0.4.3/0.4.4, above). The radio
+# image's list (the console's UART and USB, the LED dimmer, boot and update support, partitions, eFuse, the app format,
+# the VFS and its console, pthread, the PSRAM's start-up, security, power management) and what only the update check,
+# the time check and the Wi-Fi join run: wpa_supplicant, lwIP, esp_netif, mbedTLS, the HTTP client and parser, esp-tls,
+# HTTPS OTA, cJSON; and NVS and the event loop (the radio images' too). NOT esp_wifi (its OS adapter runs on core 0, the
+# frame's core, for every ESP-NOW packet while tanks are linked), the GPIO, I2C, I2S, SPI or LCD drivers, FreeRTOS, the
+# heap, the HAL, log, or anything that draws. Measure on a board: two tanks linked, `link spike on 10`, frames lost and fps.
+if(IDF_TARGET STREQUAL "esp32s3")
+    idf_build_get_property(pt_comps BUILD_COMPONENTS)
+    foreach(pt_c esp_driver_uart esp_driver_usb_serial_jtag esp_driver_ledc bootloader_support app_update esp_partition efuse
+                 esp_app_format vfs esp_vfs_console pthread esp_psram esp_security esp_pm
+                 wpa_supplicant lwip esp_netif mbedtls nvs_flash esp_event esp_http_client http_parser esp-tls esp_https_ota json)
+        if(pt_c IN_LIST pt_comps)
+            idf_component_get_property(pt_lib ${pt_c} COMPONENT_LIB)
+            get_target_property(pt_type ${pt_lib} TYPE)
+            if(NOT pt_type STREQUAL "INTERFACE_LIBRARY")
+                target_compile_options(${pt_lib} PRIVATE -Os)
+                list(APPEND pt_os ${pt_c})
+            endif()
+        endif()
+    endforeach()
+    foreach(pt_t mbedcrypto mbedx509 mbedtls)   # (mbedTLS's own libraries, built beside its component)
+        if(TARGET ${pt_t})
+            target_compile_options(${pt_t} PRIVATE -Os)
+            list(APPEND pt_os ${pt_t})
+        endif()
+    endforeach()
+    message(STATUS "pocket-tank: built for size on this pocket image: ${pt_os}")
+endif()
+# (0.4.5, app room move 5) ESP-IDF's own INFO / DEBUG lines compiled out of the pocket images too, as the radio images have
+# since 0.4.3 (~7 KB of strings: the boot's chatter); their warnings and errors still log. The tank's own components keep
+# every line - main, tankcore and llm: our tags, `state`, everything the help page's tank check and director.py read -
+# and log itself is left be. So is esp_system: its "Brownout detector was triggered" line is an INFO line (brownout.c,
+# ESP_DRAM_LOGI), and the help page's tank check reads it to say the power dipped (the ROM's reset line only says
+# "software" after a brownout, since the brownout handler restarts the chip itself).
+if(IDF_TARGET STREQUAL "esp32s3")
+    idf_build_get_property(pt_comps BUILD_COMPONENTS)
+    foreach(pt_c ${pt_comps})
+        if(NOT pt_c MATCHES "^(main|tankcore|llm|log|esp_system)$")
             idf_component_get_property(pt_lib ${pt_c} COMPONENT_LIB)
             get_target_property(pt_type ${pt_lib} TYPE)
             if(NOT pt_type STREQUAL "INTERFACE_LIBRARY")

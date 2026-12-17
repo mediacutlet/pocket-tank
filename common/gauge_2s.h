@@ -154,4 +154,29 @@ static inline bool gauge_2s_feed(gauge_2s_t *g, int pack_mv, int ma, int stat, f
     if (g->state == BAT_CHARGING && g->pct > 99) g->pct = 99;  /* full is the charger's word, not the voltage's */
     return true;
 }
+
+/* THE CARRY (0.4.5, the 0.4.4 bench): CHECK FOR UPDATES restarts the chip into update mode, and update mode reads the
+ * battery once, at its start, for the PLUG IN FIRST gate (common/update.c begin). A gauge starting from zero shows no pack
+ * for GAUGE_2S_CONFIRM seconds or more, so on the Tab5 that one read was always "no battery" and the gate never applied.
+ * The tank's gauge is carried across that one soft restart in RTC memory (battery_port_carry, update_mode_request): the
+ * gauge and a check word over it. Taken once at the next boot's start, then cleared, as update_req.h's words are; a
+ * power-on's noise, or a gauge the check word does not fit, is no carry. Pure: the host tests it (--selftest-gauge2s U) */
+typedef struct { uint32_t magic, check; gauge_2s_t g; } gauge_2s_carry_t;
+#define GAUGE_2S_CARRY_MAGIC 0x47324361u      /* "G2Ca" */
+static inline uint32_t gauge_2s_carry_sum(const gauge_2s_t *g) {   /* FNV-1a over the gauge's bytes, as they were copied */
+    const uint8_t *b = (const uint8_t *)g; uint32_t h = 2166136261u;
+    for (unsigned i = 0; i < sizeof *g; i++) { h ^= b[i]; h *= 16777619u; }
+    return h;
+}
+static inline void gauge_2s_carry_put(gauge_2s_carry_t *c, const gauge_2s_t *g) {
+    c->g = *g; c->magic = GAUGE_2S_CARRY_MAGIC; c->check = ~GAUGE_2S_CARRY_MAGIC ^ gauge_2s_carry_sum(&c->g);
+}
+/* true: *g is the carried gauge (a pack already shown, its percent and state). Either way the carry is spent */
+static inline bool gauge_2s_carry_take(gauge_2s_carry_t *c, gauge_2s_t *g) {
+    const bool yes = c->magic == GAUGE_2S_CARRY_MAGIC && c->check == (~GAUGE_2S_CARRY_MAGIC ^ gauge_2s_carry_sum(&c->g))
+                     && c->g.have && c->g.pct >= 0 && c->g.pct <= 100;
+    if (yes) *g = c->g;
+    c->magic = 0; c->check = 0;
+    return yes;
+}
 #endif

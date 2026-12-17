@@ -101,6 +101,8 @@ int battery_tick(bat_t *b, int64_t now, float dt, int pct, int state) {
     return edge;
 }
 
+bool battery_save_short(bool reading_ok, int state, bool staged) { return reading_ok && !staged && state == BAT_ON_BATTERY; }
+
 bool battery_take_save(bat_t *b) { bool d = b->dirty; b->dirty = false; if (d) b->save_s = 0; return d; }
 
 static int round5(float m) { int v = (int)(m + 2.5f) / 5 * 5; return v < 0 ? 0 : v; }

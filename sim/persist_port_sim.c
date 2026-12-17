@@ -93,6 +93,7 @@ void sim_clock_shift(int64_t s) { s_clock_shift += s; }
 static int64_t s_clock_frozen;                    /* a selftest that compares a save's bytes across a load holds the wall clock still: a
                                                      second ticking between the save and the load is lived, and moves ages and clocks */
 void sim_clock_freeze(int on) { s_clock_frozen = on ? (int64_t)time(NULL) : 0; }
+int16_t rtcj_net_year;                            /* (0.4.5) rtc_judge.h: the network's confirmed year (the firmware's own in persist_port_esp.c) */
 int64_t clock_port_now_unix(void) {               /* (0.4.4) the firmware port's year cap (rtc_judge.h): past it, 0 */
     const int64_t now = (s_clock_frozen ? s_clock_frozen : (int64_t)time(NULL)) + s_clock_shift;
     return rtcj_unix_sane(now) ? now : 0;

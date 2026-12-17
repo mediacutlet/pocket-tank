@@ -109,9 +109,13 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           # a tag with a suffix (v0.3.0-rc1) is a pre-release: invisible to "latest"
           PRE=""; case "$TAG" in *-*) PRE="--prerelease";; esac
+          # (0.4.5) a DRAFT, always: the four big screens' manifests and images are attached by hand from the checked
+          # local builds (docs/release-0.4.5.md, the checklist), then tools/check_release_assets.py checks all eight, and
+          # only then is the release published, once. A tank never sees a release with a board's manifest missing (a big
+          # screen would get a 404, ODD ANSWER). An existing release is only added to, never published from here.
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" ota/latest-*.json ota/pocket_tank-*.bin --clobber
           else
-            gh release create "$TAG" ota/latest-*.json ota/pocket_tank-*.bin $PRE --verify-tag \
+            gh release create "$TAG" ota/latest-*.json ota/pocket_tank-*.bin $PRE --draft --verify-tag \
               --title "$TAG" --notes "$(git tag -l --format='%(contents)' "$TAG")"
           fi

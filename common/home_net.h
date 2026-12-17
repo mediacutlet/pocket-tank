@@ -61,6 +61,8 @@ typedef struct {
     bool ok, never, wrote, seen, greet, esc;   /* ... its fields (c6_ho.h c6_rec_t) */
     uint8_t phase;               /* ... C6PH_IDLE = 0 */
     bool bench;                  /* the console's `radio c6 update` greet mark (NVS radio/c6chk) */
+    bool rec_bad;                /* (0.4.5, home_net_stage only) a record for this stage is there but would not read whole (an NVS error,
+                                    another size, another layout): never taken for finished */
 } home_net_c6_t;
 enum { HN_C6_MAY, HN_C6_PENDING, HN_C6_NEVER };
 /* from the flash, before any bring-up. No record (a new install, an older layout, no stage): the C6's own answer decides */
@@ -74,6 +76,41 @@ static inline int home_net_c6_flash(const home_net_c6_t *c) {
 static inline int home_net_c6_hosted(const home_net_c6_t *c, bool said, uint32_t major) {
     if (said && major >= 3) return HN_C6_MAY;
     return c->rec && c->never ? HN_C6_NEVER : HN_C6_PENDING;   /* (a stage the handover gave up on: it will not come) */
+}
+
+/* ---- (0.4.5) THE APP UPDATE OVER WI-FI (docs/home-wifi-0.4.4.md section 12) ----
+ * A RADIO IMAGE ONLY. A big screen's radio image carries HN_RADIO_TAG in its board marker, after the board's name and its
+ * 0 (net_port_esp.c pt_board_marker: every reader stops at the 0). The download reads the marker back from the slot's
+ * first sector and takes the image only if it is this board's AND says this: a build without the radio, installed over
+ * Wi-Fi, would leave the tank with no Wi-Fi and no link - no way back but the cable. */
+#define HN_RADIO_TAG "hosted"
+static inline bool home_net_radio_image(const char *board_field, size_t cap, const char *want) {
+    const size_t n = strlen(want), t = sizeof HN_RADIO_TAG;          /* (t: the tag and its 0) */
+    if (n + 1 + t > cap || strncmp(board_field, want, cap) != 0) return false;   /* (strncmp stops at the field's 0: the board, whole) */
+    return memcmp(board_field + n + 1, HN_RADIO_TAG, t) == 0;
+}
+/* THE C6'S STAGE (Strato 12-15, by name: "Yes, once finished"). The radio chip's firmware waits in ota_1 (c6_stage.h), the
+ * slot a download from ota_0 writes. The download may write over it only when nothing will need it again:
+ *  - the slot written is not the stage's (the tank runs ota_1: the download goes to ota_0), or the stage is POSITIVELY
+ *    ABSENT - the slot read, and no stage header in it (never installed, or written over by an earlier update): FREE. A
+ *    read that failed is not an absence: WAIT. A header that is there but refused (damaged, not our relay): CABLE;
+ *  - the handover's record for this stage says it is in the C6 and confirmed (ok): FREE - the stage has done its work;
+ *  - otherwise the stage is still the C6's only way to our relay. While the handover will still get to it by itself (no
+ *    record yet: the first quiet minute after an install; a write of ours on probation, a greeting owed, the escape
+ *    chain, a check left open; or checks it will still try on its own): WAIT - the radio chip's update first (the
+ *    approved NOT YET words). When it will not (it gave up, was turned back, ran out of tries, never fits, a check
+ *    crashed the tank, the console's mark): CABLE - the install page writes the app AND the stage (NEEDS THE CABLE).
+ * `auto_left` is c6_ho_gate(state, false) for that record (radio_hosted.c): the handover would check again by itself. */
+enum { HN_STAGE_FREE, HN_STAGE_WAIT, HN_STAGE_CABLE };
+enum { HN_STG_ABSENT, HN_STG_OURS, HN_STG_UNREAD, HN_STG_REFUSED };   /* the stage slot as read: no header / our relay's / the read failed / a header refused */
+static inline int home_net_stage(bool target_is_stage, int stage, const home_net_c6_t *c, bool auto_left) {
+    if (!target_is_stage || stage == HN_STG_ABSENT) return HN_STAGE_FREE;
+    if (stage == HN_STG_UNREAD) return HN_STAGE_WAIT;                   /* (not known to be absent: ask again later) */
+    if (stage != HN_STG_OURS || c->rec_bad) return HN_STAGE_CABLE;      /* (a header refused; a record that would not read whole) */
+    if (c->rec && c->ok && !c->bench) return HN_STAGE_FREE;
+    if (c->bench) return HN_STAGE_CABLE;                                /* (a bench board: the sheet's own way back) */
+    if (!c->rec || c->greet || c->esc || c->phase != 0 || c->wrote || c->seen) return HN_STAGE_WAIT;
+    return auto_left && !c->never ? HN_STAGE_WAIT : HN_STAGE_CABLE;
 }
 
 /* ---- the boot's time check ---- */

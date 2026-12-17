@@ -107,6 +107,7 @@
 #include "notice.h"
 #include "tank_events.h"
 #include "update.h"
+#include "upd_hint.h"           /* (0.4.5) the update hint: PT_UPD_HINT_SHOW and its words for --updhint-shot */
 #include "passport.h"
 #include "tank_link.h"
 #include "collection.h"
@@ -144,6 +145,7 @@ void jelly_sim_theme_frame(int theme, float seconds, int jet, uint16_t *out);   
 #include "lib_thumbs.h"   /* (the piranha and minnow pictures: --jelly3-shot) */
 void net_sim_advance(float dt);    /* net_port_sim.c: the pretend radio's clock */
 bool net_sim_radio_on(void);
+int  net_sim_settled(void);                 /* (0.4.5 audit) CANCELs the page settled (net_port_cancel_settled said true) */
 
 static tank_t tank;
 
@@ -3723,9 +3725,43 @@ static int selftest_update(void) {
     /* CANCEL mid-download: a message, nothing changed */
     update_begin(50, false); ADV(2); ADV(2); UHOLD(bl, yb, 1.1f); ADV(2);   /* (UPDATE: its 1 s hold) */
     TAP(bm, yb);                                                      /* CANCEL */
+    EXPECT(update_page() == UPD_PG_BUSY && !strcmp(update_message_title(), "ONE MOMENT"), "CANCEL: not ONE MOMENT at once (%s)", update_message_title());   /* (0.4.5) */
+    update_tick(0.03f);                                               /* (0.4.5) the port's answer decides the page: ABORTED here */
     EXPECT(update_page() == UPD_PG_MESSAGE && update_outcome() == UPD_RUNNING, "CANCEL: no message page");
     TAP(bm, yb);                                                      /* BACK TO TANK */
     EXPECT(update_outcome() == UPD_BACK, "CANCEL's BACK TO TANK");
+    EXPECT(!net_port_busy(), "a CANCEL the port answered: its worker still busy (update mode would restart for nothing)");   /* (0.4.5 audit r2) */
+    /* (0.4.5 audit, the pages fix 2) CANCEL on a dead connection (the read never returns, the abort never seen): ONE MOMENT for
+       UPD_CANCEL_WAIT_S, then settled - CANCELED / NOTHING HAS CHANGED, BACK TO TANK. CANCEL as the image is armed, slower than
+       the wait: never CANCELED, INSTALLED (af9ae0be). The quick answer above settled nothing */
+    { const int s0 = net_sim_settled();
+      EXPECT(s0 == 0, "the CANCEL the port answered at once was settled by the page (%d)", s0);
+      setenv("POCKET_TANK_FAKE_UPDATE", "hang", 1);
+      update_begin(50, false); ADV(2); ADV(2); UHOLD(bl, yb, 1.1f); ADV(2); ADV(2);
+      TAP(bm, yb);
+      for (int i = 0; i < 29; i++) ADV(0.1f);
+      EXPECT(!strcmp(update_message_title(), "ONE MOMENT"), "hung CANCEL: before the wait the page said %s", update_message_title());
+      for (int i = 0; i < 300 && !strcmp(update_message_title(), "ONE MOMENT"); i++) ADV(0.1f);
+      EXPECT(update_page() == UPD_PG_MESSAGE && !strcmp(update_message_title(), "CANCELED") && !strcmp(update_message_line1(), "NOTHING HAS CHANGED"),
+             "hung CANCEL: '%s' / '%s' after 30 s (want CANCELED / NOTHING HAS CHANGED)", update_message_title(), update_message_line1());
+      EXPECT(net_sim_settled() == s0 + 1, "hung CANCEL: not settled with the port (%d)", net_sim_settled() - s0);
+      TAP(bm, yb);
+      EXPECT(update_outcome() == UPD_BACK, "hung CANCEL: BACK TO TANK did not leave (%d)", update_outcome());
+      /* (0.4.5 audit r2) update_mode.c's way out on the pocket boards: the worker still in its read is seen (net_port_busy: the
+         restart instead of a teardown under it), and its wait page is ONE MOMENT with no CANCEL drawn or hit */
+      EXPECT(net_port_busy(), "hung CANCEL: after BACK TO TANK the port says its worker is done (update mode would tear it down)");
+      update_show_wait(); render_update(fb, TANK_W, 0.1f);
+      EXPECT(update_page() == UPD_PG_BUSY && !strcmp(update_message_title(), "ONE MOMENT") && HIT(bm, yb) == 0,
+             "the worker's wait: '%s', a hit %d where CANCEL was (want ONE MOMENT, none)", update_message_title(), HIT(bm, yb));
+      net_port_off();
+      setenv("POCKET_TANK_FAKE_UPDATE", "slowfinish", 1);
+      update_begin(50, false); ADV(2); ADV(2); UHOLD(bl, yb, 1.1f); for (int i = 0; i < 61; i++) ADV(0.1f);
+      TAP(bm, yb);
+      bool said = false;
+      for (int i = 0; i < 140 && update_outcome() != UPD_RESTART; i++) { ADV(0.1f); said |= !strcmp(update_message_title(), "CANCELED"); }
+      EXPECT(!said, "CANCEL as the image was armed (slower than the wait) said CANCELED");
+      EXPECT(update_outcome() == UPD_RESTART, "CANCEL as the image was armed: no restart into it (%s, %d)", update_message_title(), update_outcome());
+      net_port_off(); unsetenv("POCKET_TANK_FAKE_UPDATE"); }
     /* a wrong password drops the store and offers the keyboard */
     net_port_creds_set("Strato's Wi-Fi", "wrong-now"); update_begin(50, false); ADV(2);
     EXPECT(update_page() == UPD_PG_MESSAGE && net_port_creds_get(ssid, pass), "wrong password: the store must stay (routers refuse first tries)");
@@ -5273,7 +5309,8 @@ static int volcano_walkin_shot(const char *prefix) {
 }
 /* --selftest-octo-den-move (0.4.3 audit SOC-2): ITS DEN CHANGES WHILE IT IS INSIDE. The octo-den staging (the hero tank with the board's
    caches: the scene cache and the dirty mask), each of the four dens, the baby and the adult, in its den:
-     a  the piece MOVED 80 px (the placement page's MOVE): it moves with the piece, still in it, drawn on every frame, no sink
+     a  the piece MOVED 80 px (the placement page's MOVE): it moves with the piece, still in it, drawn on every frame, no sink - and its
+        PICTURE moves with it the same frame (0.4.5: at rest it stood at the old door until its next picture, up to 1/6 s)
      b  its den becomes the OTHER piece (its favorite changed, the crab's re-rank's way): it comes out of the piece it is in - drawn on
         every frame, out at that piece's door, its height never stepping more than 3 px a frame
      c  the piece SHELVED: it is out on the sand at once, drawn on every frame
@@ -5293,6 +5330,11 @@ static int odm_in(uint16_t *fb, const char *name, int g) {
     if (octopus_inn() < 0.99f) { printf("FAIL: octo-den-move %s size %d: it never got in (inn %.2f)\n", name, g, (double)octopus_inn()); return 0; }
     return 1;
 }
+static int odm_ghost_run(int k, int g, int drag);   /* (below, by the board's own frame loop: the pocket boards' restore, the big screens' tiles) */
+static float odm_pic_off(void) {                   /* the drawn picture's middle less the body's x (1e9: nothing drawn) */
+    extern bool render_debug_octo_drawn(int *x0, int *y0, int *x1, int *y1);
+    int a, b, c, d; return render_debug_octo_drawn(&a, &b, &c, &d) ? 0.5f * (a + c) - octopus_x() : 1e9f;
+}
 static int selftest_octo_den_move(void) {
     int fails = 0;
     static const int GROW[2] = { 0, 255 };
@@ -5301,21 +5343,36 @@ static int selftest_octo_den_move(void) {
         /* a: moved */
         uint16_t *fb = od_stage(k, g);
         if (!odm_in(fb, name, g)) { fails++; continue; }
-        const int px0 = odm_drawn(fb); const float y0 = octopus_y();
+        {   /* settled AT REST first (0.4.5): its picture laid out 6 a second, not every frame - the case the keeper's MOVE meets */
+            const int b0 = octopus_builds();
+            for (int i = 0; i < 400; i++) { tank_tick(&tank, 0.04f, advisor_rules); render_tank(&tank, fb, TANK_W); }
+            const int b1 = octopus_builds();
+            for (int i = 0; i < 100; i++) { tank_tick(&tank, 0.04f, advisor_rules); render_tank(&tank, fb, TANK_W); }
+            const int rest = octopus_builds() - b1;
+            if (rest > 50) { printf("FAIL: octo-den-move a %s size %d: not at rest before the move (%d pictures in 100 frames, %d in the 400 before) - the test sees nothing\n", name, g, rest, b1 - b0); fails++; }
+        }
+        const int px0 = odm_drawn(fb); const float y0 = octopus_y(), off0 = odm_pic_off();
         const float x0 = tank_decor_x(&tank, item), nx = x0 + (x0 + 80.0f < OCTO_XHI - 40.0f ? 80.0f : -80.0f);
         tank_decor_set(&tank, item, nx, z);
-        int least = 1 << 30, none = 0; float worst_dx = 0, worst_dy = 0, least_inn = 1;
+        int least = 1 << 30, none = 0, behind = 0; float worst_dx = 0, worst_dy = 0, least_inn = 1, worst_pic = 0;
         for (int f = 0; f < 30; f++) {
             tank_tick(&tank, 0.04f, advisor_rules);
             const int px = odm_drawn(fb); if (px < least) least = px; none += px == 0;
+            { const float d = fabsf(odm_pic_off() - off0); if (d > worst_pic) worst_pic = d; behind += d > 2.0f; }   /* (its picture with its body: the same offset as before the move) */
             const float dx = fabsf(octopus_x() - tank_decor_x(&tank, item)), dy = fabsf(octopus_y() - y0);
             if (dx > worst_dx) worst_dx = dx; if (dy > worst_dy) worst_dy = dy; if (octopus_inn() < least_inn) least_inn = octopus_inn();
         }
-        printf("octo-den-move a %s size %d: in its den %d px; the piece moved %+.0f px: least %d px, %d frames with none, %.1f px off the opening, %.1f px up or down, inn least %.2f\n",
-               name, g, px0, (double)(nx - x0), least, none, (double)worst_dx, (double)worst_dy, (double)least_inn);
+        printf("octo-den-move a %s size %d: in its den %d px; the piece moved %+.0f px: least %d px, %d frames with none, %.1f px off the opening, %.1f px up or down, inn least %.2f;"
+               " its picture off its body by %.1f px at worst (%d frames over 2 px)\n",
+               name, g, px0, (double)(nx - x0), least, none, (double)worst_dx, (double)worst_dy, (double)least_inn, (double)worst_pic, behind);
+        if (px0 > 0 && (off0 > 1e8f || behind)) { printf("FAIL: octo-den-move a %s size %d: its den moved with it inside and its picture stayed behind on %d frames (%.0f px at worst; it moves with the body)\n",
+                                            name, g, behind, (double)worst_pic); fails++; }
         if ((px0 > 0 && none > 0) || worst_dx > 3.0f || worst_dy > 1.5f || least_inn < 0.9f) {
             printf("FAIL: octo-den-move a %s size %d: its den moved with it inside - %d frames not drawn, %.1f px from the opening, %.1f px up/down, inn down to %.2f (it moves with the piece, still in it)\n",
                    name, g, none, (double)worst_dx, (double)worst_dy, (double)least_inn); fails++; }
+        /* a2 (0.4.5, the review of smallfix-045): no pixel left behind at the old door - the frames after the move held against the same
+           frame drawn fresh, through the board's own frame loop; the piece moved in one jump, then dragged on the placement page */
+        if (!getenv("ODM_NO_GHOST")) for (int drag = 0; drag < 2; drag++) fails += odm_ghost_run(k, g, drag);
         /* b: its den becomes the other piece */
         fb = od_stage(k, g);
         if (!odm_in(fb, name, g)) { fails++; continue; }
@@ -6305,12 +6362,22 @@ static int notice_shot(const char *prefix) {
     static const struct { int kind, fish; uint32_t bit; const char *name; } K[] = {
         { 0, 0, MS_FIRST_BUBBLES, "0_fish_badge" }, { 1, -1, TMS_FIRST_REEF, "1_tank_badge" }, { 2, 1, 0, "2_stage" }, { 3, -1, 0, "3_low_battery" },
         { 4, -1, 0, "4_updated" }, { 5, -1, 0, "5_lights_out" }, { 6, -1, 0, "6_model_damaged" }, { 7, -1, 0, "7_wrong_board" },
-        { NOTICE_EVOLVE, 0, 0, "8_evolve" }, { NOTICE_PARAGON, 0, 0, "9_paragon" } };
+        { NOTICE_EVOLVE, 0, 0, "8_evolve" }, { NOTICE_PARAGON, 0, 0, "9_paragon" },
+#ifdef TANK_P4
+        { NOTICE_RADIO_NOT_YET, -1, 0, "10_radio_not_yet" },   /* (0.4.5) CHECK FOR UPDATES while the radio chip's update runs */
+#endif
+    };
     tank.fish[0].evo = EVO_BANNER;
     for (unsigned k = 0; k < sizeof K / sizeof *K; k++) {
         render_tank(&tank, fb, TANK_W); render_notice(&tank, fb, TANK_W, K[k].kind, K[k].fish, K[k].bit, 0.6f);
         snprintf(path, sizeof path, "%s_%s.ppm", prefix, K[k].name); write_ppm(path, fb);
     }
+#ifdef TANK_P4
+    render_big_pocket_pages(false);                            /* (0.4.5) as the big screens' firmware draws it: every notice at 2x */
+    render_tank(&tank, fb, TANK_W); render_notice(&tank, fb, TANK_W, NOTICE_RADIO_NOT_YET, -1, 0, 0.6f);
+    snprintf(path, sizeof path, "%s_10_radio_not_yet_2x.ppm", prefix); write_ppm(path, fb);
+    render_big_pocket_pages(true);
+#endif
     printf("notice-shot: %s_*.ppm\n", prefix);
     return 0;
 }
@@ -6513,6 +6580,102 @@ static int switch_off_shot(const char *prefix) {
     for (int f = 0; f < 3; f++) { render_frame_begin(); render_tank(&tank, fb, TANK_W); }
     render_touch_lock_hint(fb, TANK_W); snprintf(path, sizeof path, "%s_lock_hint.ppm", prefix); write_ppm(path, fb);
     printf("switch-off-shot: %s_{settings,ask,cable,lock_hint}.ppm (%dx%d)\n", prefix, TANK_W, TANK_H);
+    return 0;
+}
+/* --selftest-start-hold (0.4.5, the Tab5): START OVER's way in without a BOOT key - the settings page's SETTINGS title held
+   ADV_BOOT_HOLD_S answers SET_TAP_START_OVER once; not a moment sooner, not a tap, not a press that moved off it, not a press
+   begun elsewhere (a slider dragged onto it), not under the SWITCH OFF page; a second one needs a new press; the press's lift
+   after it is nothing. The frame loop's clock stands in for the board's (t->clock, as the shop's SELL wait) */
+static int selftest_start_hold(void) {
+    #define SH(...) do { printf("FAIL: selftest-start-hold: " __VA_ARGS__); printf("\n"); return 1; } while (0)
+    static uint16_t fb[TANK_W * TANK_H];
+    int v = 0, r, x, y, tx, ty, n;
+    tank_init(&tank, 2024); tank_new_population(&tank);
+    render_settings_home(); render_settings_cancel(); render_switch_off_open(false); render_switch_off_power(0);
+    render_frame_begin(); render_settings(&tank, fb, TANK_W, 60, 40);
+    render_big_settings_where(BIGSET_TITLE, 0, &tx, &ty);
+    /* held: 0.1 s steps - nothing before 5 s, START OVER at 5 s, once, and nothing at the lift */
+    #define HOLD_AT(X_, Y_, SECS_, COUNT_) do { (COUNT_) = 0; render_settings_touch(&tank, (float)(X_), (float)(Y_), true, &v); \
+        for (int k_ = 0; k_ < (int)((SECS_) * 10 + 0.5f); k_++) { tank.clock += 0.1f; if (render_settings_touch(&tank, (float)(X_), (float)(Y_), true, &v) == SET_TAP_START_OVER) (COUNT_)++; } } while (0)
+    #define LIFT(X_, Y_) render_settings_touch(&tank, (float)(X_), (float)(Y_), false, &v)
+    HOLD_AT(tx, ty, 4.8f, n); if (n) SH("the title held 4.8 s answered START OVER"); r = LIFT(tx, ty); if (r) SH("the lift after 4.8 s answered %d", r);
+    HOLD_AT(tx, ty, 5.1f, n); if (n != 1) SH("the title held 5.1 s answered START OVER %d times (want once)", n);
+    { int m = 0; for (int k = 0; k < 50; k++) { tank.clock += 0.1f; m += render_settings_touch(&tank, (float)tx, (float)ty, true, &v) == SET_TAP_START_OVER; } if (m) SH("held on past 5 s: %d more", m); }
+    r = LIFT(tx, ty); if (r) SH("the lift after START OVER answered %d (want nothing)", r);
+    HOLD_AT(tx, ty, 5.1f, n); LIFT(tx, ty); if (n != 1) SH("a new press after the first: %d (want once again)", n);
+    /* a tap on the title: nothing */
+    for (int k = 0; k < 20; k++) { render_settings_touch(&tank, (float)tx, (float)ty, true, &v); tank.clock += 0.1f; if (LIFT(tx, ty) == SET_TAP_START_OVER) SH("a tap on the title answered START OVER"); }
+    /* the edges of the title band, held: the word's ends count, a finger well off it does not */
+    HOLD_AT(tx - 80, ty + 6, 5.1f, n); LIFT(tx - 80, ty + 6); if (n != 1) SH("the title's left end held: %d", n);
+    HOLD_AT(tx, ty + 70, 6.0f, n); LIFT(tx, ty + 70); if (n) SH("held 70 px under the title (the column headings): START OVER");
+    HOLD_AT(tx + 300, ty, 6.0f, n); LIFT(tx + 300, ty); if (n) SH("held 300 px right of the title: START OVER");
+    /* moved off while held: no hold (a drag across the title) */
+    render_settings_touch(&tank, (float)tx, (float)ty, true, &v); n = 0;
+    for (int k = 0; k < 60; k++) { tank.clock += 0.1f; n += render_settings_touch(&tank, (float)(tx + (k < 10 ? 3 * k : 30)), (float)ty, true, &v) == SET_TAP_START_OVER; }
+    LIFT(tx + 30, ty); if (n) SH("a finger that slid 30 px along the title answered START OVER");
+    /* a press begun on the brightness slider, dragged onto the title and held: the slider's, never START OVER */
+    render_big_settings_where(BIGSET_BRIGHT, 50, &x, &y);
+    render_settings_touch(&tank, (float)x, (float)y, true, &v); n = 0;
+    for (int k = 0; k < 70; k++) { tank.clock += 0.1f; n += render_settings_touch(&tank, (float)tx, (float)ty, true, &v) == SET_TAP_START_OVER; }
+    LIFT(tx, ty); if (n) SH("a slider dragged onto the title and held answered START OVER");
+    /* under the SWITCH OFF page: nothing */
+    render_switch_off_power(1); render_switch_off_open(true);
+    HOLD_AT(tx, ty, 6.0f, n); LIFT(tx, ty); if (n) SH("the title held under the SWITCH OFF page answered START OVER");
+    render_switch_off_open(false); render_switch_off_power(0);
+    /* the page's own controls are as before */
+    render_big_settings_where(BIGSET_UPDATES, 0, &x, &y); tank.clock += 2; render_settings_touch(&tank, (float)x, (float)y, true, &v); r = LIFT(x, y);
+    if (r != SET_TAP_UPDATES) SH("UPDATES after the holds: %d", r);
+    /* a held finger elsewhere on the page (on UPDATES) 6 s: UPDATES at the lift, as before - never START OVER */
+    HOLD_AT(x, y, 6.0f, n); r = LIFT(x, y); if (n || r != SET_TAP_UPDATES) SH("UPDATES held 6 s: START OVER %d, the lift %d", n, r);
+    /* A TANK LONG AWAKE (the review of tab5-045): t->clock is a double and never restarts while the tank runs (a Tab5 on its
+       cable); the hold's stamp must keep its precision - at 25 fps it opens 5 s in, within two frames, and never sooner, from
+       12 days to 5 years awake, at several phases of the clock */
+    {   static const double UP[] = { 12 * 86400.0, 97 * 86400.0, 365 * 86400.0, 1389 * 86400.0, 5 * 365 * 86400.0 };
+        double lo = 1e9, hi = -1;
+        for (unsigned u = 0; u < sizeof UP / sizeof UP[0]; u++) for (int ph = 0; ph < 16; ph++) {
+            const double t0 = UP[u] + ph * 0.0371;
+            render_settings_cancel(); tank.clock = t0 - 1.0;
+            render_settings_touch(&tank, (float)tx, (float)ty, false, &v);
+            tank.clock = t0; render_settings_touch(&tank, (float)tx, (float)ty, true, &v);
+            double at = -1;
+            for (int k = 1; k <= 300 && at < 0; k++) { tank.clock = t0 + k * 0.04; if (render_settings_touch(&tank, (float)tx, (float)ty, true, &v) == SET_TAP_START_OVER) at = tank.clock - t0; }
+            LIFT(tx, ty);
+            if (at < 0) at = 99;
+            if (at < lo) lo = at;
+            if (at > hi) hi = at;
+            if (at < ADV_BOOT_HOLD_S - 1e-6 || at > ADV_BOOT_HOLD_S + 2 * 0.04 + 1e-6)
+                SH("the title held after %.0f days awake (phase %d) opened at %.3f s (want %.1f s, within two frames)", UP[u] / 86400, ph, at, ADV_BOOT_HOLD_S);
+        }
+        printf("selftest-start-hold: long awake (12 days to 5 years, 16 phases each): the hold opened at %.2f to %.2f s\n", lo, hi);
+    }
+    printf("selftest-start-hold: OK - the SETTINGS title held 5 s answers START OVER once (not at 4.8 s, not a tap, not slid off, not a slider dragged onto it, not under SWITCH OFF); the lift is nothing; the page's buttons as before\n");
+    #undef HOLD_AT
+    #undef LIFT
+    #undef SH
+    return 0;
+}
+/* --start-hold-shot <prefix> (0.4.5, the Tab5): the settings page where the hold is, the reset prompt the hold opens over the
+   tank (as the board shows it), and its two next pages */
+static int start_hold_shot(const char *prefix) {
+    static uint16_t fb[TANK_W * TANK_H];
+    char path[512]; int v = 0, tx, ty, got = 0;
+    tank_init(&tank, 2024); tank_new_population(&tank);
+    for (int i = 0; i < 300; i++) tank_tick(&tank, 1.0f / 30.0f, advisor_rules);
+    render_settings_home(); render_switch_off_open(false);
+    render_frame_begin(); render_settings(&tank, fb, TANK_W, 60, 40); snprintf(path, sizeof path, "%s_1_settings.ppm", prefix); write_ppm(path, fb);
+    render_big_settings_where(BIGSET_TITLE, 0, &tx, &ty);
+    render_settings_touch(&tank, (float)tx, (float)ty, true, &v);
+    for (int k = 0; k < 60 && !got; k++) { tank.clock += 0.1f; got = render_settings_touch(&tank, (float)tx, (float)ty, true, &v) == SET_TAP_START_OVER; }
+    render_settings_cancel();
+    if (!got) { printf("start-hold-shot: the hold did not answer\n"); return 1; }
+    static const struct { int pg; const char *name; } P[3] = { { RESET_PG_CHOOSE, "2_start_over" }, { RESET_PG_TANK, "3_reset_this_tank" }, { RESET_PG_ERASE, "4_erase_everything" } };
+    for (int k = 0; k < 3; k++) {                    /* (main.c at SET_TAP_START_OVER: touch_port_confirm_open - the settings page goes, the prompt over the tank) */
+        render_reset_open(P[k].pg);
+        render_frame_begin(); render_tank(&tank, fb, TANK_W); render_reset_prompt(fb, TANK_W, 0.8f);
+        snprintf(path, sizeof path, "%s_%s.ppm", prefix, P[k].name); write_ppm(path, fb);
+    }
+    render_reset_close();
+    printf("start-hold-shot: %s_{1_settings,2_start_over,3_reset_this_tank,4_erase_everything}.ppm (%dx%d)\n", prefix, TANK_W, TANK_H);
     return 0;
 }
 /* --selftest-switch-off (0.4.4, the Tab5): the settings page's SWITCH OFF row opens its page at once; on battery the page
@@ -8008,6 +8171,33 @@ static int gfx_page_shot(const char *prefix) {
     #undef GS_TAP
     return 0;
 }
+#if PT_UPD_HINT_SHOW
+/* --updhint-shot <prefix> (0.4.5, prepared for Strato, NOT approved; sim built with EXTRA_CFLAGS=-DPT_UPD_HINT_SHOW=1): THE UPDATE
+ * HINT's three placements on this board, with a hint for 0.4.6 kept - <prefix>_1boot.ppm (the time check's page, its one line),
+ * _2updates.ppm (the UPDATES page's row, NOT NOW on it), _3settings.ppm (the mark on the settings page's UPDATES), then NOT NOW
+ * pressed: _4updates_declined.ppm and _5settings_declined.ppm (all gone, and asked: the offer is 0) */
+static int updhint_shot(const char *prefix) {
+    static uint16_t fb[TANK_W * TANK_H], scene[TANK_W * TANK_H];
+    char path[512];
+    #define HSHOT(name_) do { snprintf(path, sizeof path, "%s_%s.ppm", prefix, name_); write_ppm(path, fb); } while (0)
+    setenv("POCKET_TANK_HINT", "0.4.6", 1); setenv("POCKET_TANK_BOARD_CODE", "KM4T-7RXA", 1);
+    if (!net_port_hint_offer()) { printf("FAIL: updhint-shot: no offer with a 0.4.6 hint\n"); return 1; }
+    render_clock_sync_line(fb, TANK_W, 2.0, UH_W_BOOT); HSHOT("1boot");
+    tank_init(&tank, 2026); tank_new_population(&tank); tank_ensure_ids(&tank);
+    for (int i = 0; i < 2 * 60; i++) tank_tick(&tank, 1.0f / 60.0f, advisor_rules);
+    render_set_scene_cache(scene); render_set_vignette_cache(vig_buf); render_set_card_cache(card_buf); render_set_modal_cache(give_buf, gift_buf); render_set_dirty_mask(dirty_buf);
+    net_port_creds_forget(); net_port_creds_set("Kelp Forest 5G", "password1"); updates_page_open(); render_frame_begin(); render_updates_page(fb, TANK_W); HSHOT("2updates");
+    render_settings_home(); render_frame_begin(); render_tank(&tank, fb, TANK_W); render_settings(&tank, fb, TANK_W, 60, 100); HSHOT("3settings");
+    { int x, y; extern void updates_hint_no_where(int *x, int *y); updates_hint_no_where(&x, &y);
+      updates_page_touch((float)x, (float)y, true, 9000000); updates_page_touch((float)x, (float)y, false, 9100000); }
+    if (net_port_hint_offer()) { printf("FAIL: updhint-shot: NOT NOW left the offer up\n"); return 1; }
+    render_frame_begin(); render_updates_page(fb, TANK_W); HSHOT("4updates_declined");
+    render_frame_begin(); render_tank(&tank, fb, TANK_W); render_settings(&tank, fb, TANK_W, 60, 100); HSHOT("5settings_declined");
+    printf("updhint-shot: %dx%d, five screens -> %s_*.ppm (NOT NOW took the offer away)\n", TANK_W, TANK_H, prefix);
+    #undef HSHOT
+    return 0;
+}
+#endif
 static int page_shot(const char *prefix) {
     static uint16_t fb[TANK_W * TANK_H], scene[TANK_W * TANK_H];
     char path[512];
@@ -9415,6 +9605,253 @@ static int selftest_den(const char *prefix) {
         if (fails == f0) printf("den: F: 100 / 150 / 300, each refused a sand dollar short; SELL pays 20 / 50 / 110 and takes the whole castle; the lock, the shelf and the margin ride an upgrade; the row's UPGRADE and its own pop-up\n"
                                 "den: G: the stage in the save (2320 B, byte 2280) and back; a 2200-byte castle, no stage said, a damaged stage: the starter\nden: H: a paragon build's save (2216 B) and a creator build's (2280 B) load; bytes 2200..2279 saved back as they were, the stage past them\n");
     }
+    /* ---- I: THE AIRSTONE BEHIND EVERY PIECE (0.4.5, #help "Bubble rock sitting inside castle", two keepers on 0.4.4; Strato 12-14:
+       "stone behind every piece"): the bubble column's stone set where a piece stands, IN FRONT or BEHIND. Each frame is rendered
+       three ways, and the cut is graded against references that do not come from the mask it draws by (the blind review of 91512a5b):
+         N  the frame as drawn;   O  the same frame with the stone drawn whole (render_debug_airstone_old, before 0.4.5);
+         F  the same frame with no stone (set off the glass);
+         the piece's drawn FOOTPRINT: a frame with the piece against one without it (no crab, no stone, no grass) - its body, a castle's den
+         and mound, the contact shadow - widened by two pixels (a pixel drawn the very color of the sand under it is no difference:
+         the P4 world has three at the castle's foot, and a castle BEHIND a sand-toned band two pixels in from its foot).
+       Asserted for every cell:
+         (a) no pixel outside the footprint differs from O: the cut hides nothing the piece does not stand on;
+         (b) the stone still draws where the piece does not cover it: inside the footprint but off the piece's mask N = O (the
+             mound and the shadow), and outside it N and O show the stone on the same pixels; at the edge and on the mound at
+             least 30 px of stone must show, so a cut that drops the whole stone fails;
+         (c) a castle's den: inside its middle, a box from the castle's geometry (26 px arch: |x - cx| <= 16, 36 px up from its
+             floor), N = F - checked without the mask, so a wrong or stale mask fails it;
+         (d) on the piece's mask N = F (the cut itself);
+         (e) after a change (the piece moved off the stone, shelved, the castle upgraded over it, a MY TANKS swap bringing another
+             tank into the same tank_t): N drawn straight after it equals the same frame from a fresh bake (the mask the stone
+             reads for a piece BEHIND is the scene's, baked), and a piece gone from the stone cuts nothing.
+       The cells: the castle at every stage, IN FRONT and BEHIND, with the crab roosting in the den or the den empty, the stone
+       under the den; at every stage, IN FRONT and BEHIND, the stone half under the castle's outer wall and on its mound just past
+       it (found from its mask); the castle IN FRONT dragged on its page (live); the light off with the pumpkin lit beside it; a
+       coral IN FRONT and BEHIND with the stone half under its right edge; the four changes. Controls (make check): PT_AIRSTONE_OLD=1
+       (the stone drawn whole) fails (c/d) in every cell where it meets a piece's mask; PT_AIRSTONE_FRONT_ONLY=1 (91512a5b: behind
+       the pieces IN FRONT only) fails every such cell with a piece BEHIND; PT_AIRSTONE_FREEZE=1 (the cut kept as it was before the
+       change: a stale mask) fails (e) in all four change cells. */
+    {   static uint16_t Nb[TANK_W * TANK_H], Ob[TANK_W * TANK_H], Fb[TANK_W * TANK_H], S1[TANK_W * TANK_H], S0[TANK_W * TANK_H], Rb[TANK_W * TANK_H]; static uint8_t FT[TANK_W * TANK_H];
+        static tank_t h, sw;
+        static uint8_t BM[TANK_W * TANK_H];                           /* the coral's BODY: its mask without its mound (THE MOUND IS NOT THE BODY) */
+        const int f0 = fails;
+        const bool ctl = getenv("PT_AIRSTONE_OLD") != NULL;      /* (the control: N drawn as before 0.4.5) */
+        const bool ctl2 = getenv("PT_AIRSTONE_FRONT_ONLY") != NULL;   /* (the second control: the stone behind the pieces IN FRONT only, 91512a5b) */
+        const bool ctl3 = getenv("PT_AIRSTONE_FREEZE") != NULL;   /* (the third control: the cut frozen as before the change - a stale mask; (e) must fail) */
+        render_debug_airstone_front_only(ctl2);
+        enum { C_DEN, C_EDGE, C_MOUND, C_DRAG, C_NIGHT, C_CORAL, C_MOVE, C_SHELVE, C_UPGRADE, C_SWAP };
+        static const char *const CN[] = { "under the den", "at the wall's edge", "on the mound", "the castle dragged", "light off, the pumpkin lit", "the stone at its edge",
+                                          "moved off the stone", "shelved off the stone", "upgraded over the stone", "a MY TANKS swap" };
+        int ncell = 0, nctl = 0, nctl2 = 0;
+        for (int cell = 0; cell < 12 + 12 + 4 + 4; cell++) {
+            int stage = 2, kind, front = 1, crab = 0, item = 2;
+            if (cell < 12) { stage = 1 + cell / 4; front = !(cell / 2 % 2); crab = !(cell % 2); kind = C_DEN; }
+            else if (cell < 24) { const int k = cell - 12; stage = 1 + k % 6 / 2; front = k < 6; kind = k % 2 ? C_MOUND : C_EDGE; }
+            else if (cell < 28) { const int k = cell - 24; kind = k < 2 ? (k ? C_NIGHT : C_DRAG) : C_CORAL; if (kind == C_CORAL) { item = 3; front = k == 2; } }
+            else { kind = C_MOVE + (cell - 28); front = 0; item = kind == C_UPGRADE ? 2 : 3; stage = kind == C_UPGRADE ? 1 : 2; }
+            float sx = X;
+            DEN_STAGE(stage, front ? DECOR_Z_FRONT : DECOR_Z_BACK, kind == C_NIGHT); if (crab) DEN_CRAB();
+            if (kind == C_NIGHT) { tank.sd_unlocks |= SD_ITEM_PUMPKIN; tank_pumpkin_place(&tank); tank_decor_set(&tank, 8, X - 120, DECOR_Z_BACK); }
+            if (item == 3) { tank.sd_unlocks &= ~(uint32_t)SD_ITEM_CASTLE; tank.sd_unlocks |= SD_ITEM_CORAL; tank_coral_place(&tank); tank_decor_set(&tank, 3, X, front ? DECOR_Z_FRONT : DECOR_Z_BACK); }
+            #define AS_R(tk, buf, old) do { render_debug_airstone_old(old); render_tank((tk), (buf), TANK_W); render_tank((tk), (buf), TANK_W); render_debug_airstone_old(false); } while (0)
+            /* THE BAKED MASK AFTER A CHANGE (Strato's yes, 12-14: the orchestrator's check): the piece's frame first drawn with the stone
+               under it, then the change, then N drawn at once on the same renderer (no fresh bake between) - it must be the frame a
+               freshly baked renderer draws (R), and the stone graded against where the piece is now */
+            bool op = kind >= C_MOVE;
+            if (op) {
+                if (kind == C_UPGRADE) sx = X + 80;                    /* under stage 3's outer tower (half-width 92), clear of stage 1's (74) */
+                tank.bubble_x = sx;
+                if (ctl3) render_debug_airstone_freeze(true);
+                AS_R(&tank, Nb, ctl);
+                if (kind == C_MOVE) tank_decor_set(&tank, 3, X + 70, DECOR_Z_BACK);
+                else if (kind == C_SHELVE) { tank.sd_balance = 0; if (!progression_shelve(&tank, 3)) DEN_FAIL("I: the staging: the coral did not go to the shelf"); }
+                else if (kind == C_UPGRADE) tank.castle_stage = 3;
+                else {                                                  /* MY TANKS: another tank comes into the same tank_t - a castle BEHIND where the coral stood */
+                    sw = tank; sw.sd_unlocks &= ~(uint32_t)SD_ITEM_CORAL; sw.sd_unlocks |= SD_ITEM_CASTLE; sw.castle_stage = 2; tank_castle_place(&sw);
+                    tank_decor_set(&sw, 2, X, DECOR_Z_BACK); sw.bubble_x = sx; tank = sw;   /* (over the stone: its own mask must cut it) */
+                }
+                AS_R(&tank, Nb, ctl);                                  /* N: drawn straight after the change */
+                render_debug_airstone_freeze(false);
+                render_set_scene_cache(scene);                         /* R: the same frame from a fresh bake */
+                AS_R(&tank, Rb, ctl);
+                if (kind == C_SWAP) item = 2;
+            }
+            const bool has = item == 2 ? (tank.sd_unlocks & SD_ITEM_CASTLE) && !(tank.sd_shelved & SD_ITEM_CASTLE)
+                                       : (tank.sd_unlocks & SD_ITEM_CORAL) && !(tank.sd_shelved & SD_ITEM_CORAL);
+            /* the footprint, on tanks of their own (no crab, no stone) */
+            h = tank; h.sd_unlocks &= ~SD_ITEM_CRAB; h.cr_x = -1; h.bubble_x = -100;
+            for (int b_ = 0; b_ < VEG_BEDS; b_++) tank_veg_set(&h, b_, 0);   /* (no grass: a piece BEHIND has the back grass painted over it, and
+                                                                   the stone behind the piece is behind that grass too - the piece's whole shape) */
+            AS_R(&h, S1, false);
+            if (has && item == 3) { render_debug_mound_norec(true); render_set_scene_cache(scene); AS_R(&h, S0, false);
+                                    for (int i_ = 0; i_ < TANK_W * TANK_H; i_++) BM[i_] = render_decor_covers(3, i_ % TANK_W, i_ / TANK_W);
+                                    render_debug_mound_norec(false); render_set_scene_cache(scene); AS_R(&h, S1, false); }
+            if (kind == C_EDGE || kind == C_MOUND || kind == C_CORAL) {   /* the piece's outer edge on the right, from the mask the render just made
+                                                                   (the coral BEHIND's body: BM) */
+                const int fy = (int)tank_decor_fy(&tank, item); int xr = (int)X;
+                for (int x = (int)X; x < TANK_W; x++) if (item == 3 && !front ? BM[(fy - 6) * TANK_W + x] : render_decor_covers(item, x, fy - 6)) xr = x;
+                sx = kind == C_MOUND ? xr + 13 : xr - 1;
+            }
+            if (has) h.sd_unlocks &= ~(item == 2 ? (uint32_t)SD_ITEM_CASTLE : (uint32_t)SD_ITEM_CORAL);
+            AS_R(&h, S0, false);
+            for (int y = 0; y < TANK_H; y++) for (int x = 0; x < TANK_W; x++) {   /* the drawn footprint, widened by two pixels */
+                bool f_ = false;
+                for (int dy = -2; dy <= 2 && !f_; dy++) for (int dx = -2; dx <= 2 && !f_; dx++) {
+                    const int xx = x + dx, yy = y + dy;
+                    f_ = xx >= 0 && yy >= 0 && xx < TANK_W && yy < TANK_H && S1[yy * TANK_W + xx] != S0[yy * TANK_W + xx];
+                }
+                FT[y * TANK_W + x] = f_;
+            }
+            if (kind == C_DRAG) {                                       /* the castle's page, the castle nudged and back: live, out of the scene */
+                setup_begin_place(&tank, 2);
+                setup_touch(&tank, X + 1, TANK_H - 40, true); setup_touch(&tank, X, TANK_H - 40, true);
+                if (!setup_place_live()) DEN_FAIL("I: the staging: the castle on its page is not live");
+                tank_decor_set(&tank, 2, X, DECOR_Z_FRONT);
+            }
+            tank.bubble_x = sx;
+            g = tank; g.bubble_x = -100;                               /* (no stone at all: off the glass) */
+            if (!op) AS_R(&tank, Nb, ctl);
+            AS_R(&tank, Ob, true); AS_R(&g, Fb, ctl);
+            if (kind == C_DRAG) setup_cancel(&tank);
+            #undef AS_R
+            const int cx = (int)X, FY = (int)tank_decor_fy(&tank, item);
+            long a = 0, b_in = 0, b_out = 0, b_old = 0, c = 0, d = 0, anyd = 0, stone_old = 0, kept = 0, on_foot = 0, under = 0, stale = 0;
+            for (int y = 0; y < TANK_H; y++) for (int x = 0; x < TANK_W; x++) {
+                const int i = y * TANK_W + x;
+                const bool foot = FT[i], mask = has && (item == 3 ? BM[i] : render_decor_covers(item, x, y));   /* (the body) */
+                anyd += Nb[i] != Ob[i];
+                stone_old += Ob[i] != Fb[i];
+                if (op) stale += Nb[i] != Rb[i];
+                if (!foot && Nb[i] != Ob[i]) a++;
+                if (foot && !mask && Nb[i] != Ob[i]) b_in++;
+                if (!foot && Nb[i] != Fb[i]) b_out++;
+                if (!foot && Ob[i] != Fb[i]) b_old++;
+                if (has && item == 2 && kind == C_DEN && abs(x - cx) <= 16 && y >= FY - 36 && y <= FY - 2 && Nb[i] != Fb[i]) c++;
+                if (mask && Nb[i] != Fb[i]) d++;
+                if (!mask && Nb[i] != Fb[i]) kept++;
+                if (mask && x >= (int)sx - 14 && x <= (int)sx + 12 && y >= TANK_BOT - 24 && y <= TANK_BOT - 10) under++;
+                if (foot && !mask && Nb[i] != Fb[i]) on_foot++;
+            }
+            if (prefix) { char path[300]; snprintf(path, sizeof path, "%s_den_airstone%d_%s%s%s%s.ppm", prefix, stage, item == 3 ? "coral_" : "", front ? "front" : "behind",
+                                                    kind == C_DEN ? (crab ? "" : "_empty") : "_", kind == C_DEN ? "" : CN[kind]); for (char *q = path + strlen(prefix); *q; q++) if (*q == ' ' || *q == ',' || *q == '\'') *q = '_';
+                          write_ppm(path, Nb); }
+            const char *what = CN[kind];
+            char who[64]; snprintf(who, sizeof who, "a %s %s", item == 2 ? "castle" : "coral", front ? "IN FRONT" : "BEHIND");
+            ncell++;
+            const bool bad_cd = c || d;
+            if (bad_cd) { nctl++; if (!front) nctl2++; }
+            if (stone_old < (crab ? 10 : 60)) DEN_FAIL("I: the staging, stage %d %s, %s: the stone draws only %ld px", stage, who, what, stone_old);
+            if (a) DEN_FAIL("I: (a) stage %d, %s, %s: %ld px outside its drawn footprint changed - the cut hid what it does not stand on", stage, who, what, a);
+            if (b_in > (item == 3 ? 34 : 0)) DEN_FAIL("I: (b) stage %d, %s, %s: %ld px of its mound or shadow lost the stone (the coral: up to 34 where its branches reach into its hump - THE MOUND IS NOT THE BODY's rule, measured 32)", stage, who, what, b_in);
+            if ((kind == C_EDGE || kind == C_MOUND || kind == C_CORAL) && kept < 30) DEN_FAIL("I: (b) stage %d, %s, %s: the stone shows on only %ld px off the piece", stage, who, what, kept);
+            if ((kind == C_EDGE || kind == C_CORAL || kind == C_UPGRADE) && under < 20) DEN_FAIL("I: the staging, stage %d, %s, %s: the stone is not under the piece (%ld px of its box)", stage, who, what, under);
+            if (kind == C_MOUND && on_foot < 20) DEN_FAIL("I: the staging, stage %d, %s: the stone on the mound shows on only %ld px of the castle's footprint", stage, who, on_foot);
+            if (b_out != b_old) DEN_FAIL("I: (b) stage %d, %s, %s: the stone outside the footprint on %ld px, before %ld", stage, who, what, b_out, b_old);
+            if (bad_cd) DEN_FAIL("I: (c/d) stage %d, %s, %s%s: the airstone shows on %ld px of the den's middle, %ld px of the piece's mask - it stands behind it", stage, who, what,
+                                 kind == C_DEN ? (crab ? ", the crab in the den" : ", the den empty") : "", c, d);
+            if (stale) DEN_FAIL("I: (e) %s, %s: %ld px differ from the same frame freshly baked - the mask the stone reads is stale", who, what, stale);
+            if ((kind == C_MOVE || kind == C_SHELVE) && kept != stone_old) DEN_FAIL("I: (e) %s, %s: the stone shows on %ld px, whole %ld - the piece's old place still cuts it", who, what, kept, stone_old);
+            if (!a && b_in <= (item == 3 ? 34 : 0) && b_out == b_old && !bad_cd && !stale)
+                printf("den: I: stage %d, %s, %s%s: the cut took %ld px, the stone drawn as before on %ld px off the piece (%ld on its mound and shadow)%s\n", stage, who, what,
+                       kind == C_DEN ? (crab ? ", the crab in the den" : ", the den empty") : "", anyd, kept, on_foot, op ? ", the frame as a fresh bake draws it" : "");
+        }
+        render_debug_airstone_front_only(false);
+        if (fails == f0) printf("den: I: the airstone stays behind every piece, IN FRONT and BEHIND, and draws as before everywhere else (%d cells)\n", ncell);
+        if (ctl) printf("den: I: the control - %d cells showed the stone on a piece\n", nctl);
+        if (ctl2) printf("den: I: the second control - %d cells with a piece BEHIND showed the stone on it\n", nctl2);
+    }
+    /* ---- K: THE MOUND IS NOT THE BODY (0.4.5, the review of 9b014919): the stone is cut by a piece's body, never by its floor
+       mound (the coral's, the cluster's, the pumpkin's, the tree's - recorded into their masks for the mask's other readers).
+       The cluster, the coral, the pumpkin, the tree and the volcano (no mound), BEHIND and IN FRONT, the stone under the body's
+       middle, on the mound clear of the body (found from the masks: the box meets the mound and no body pixel), and clear of
+       both; and the coral BEHIND dragged on its page (live: its mask is pm_live). Per pixel of the stone's box: shown = the frame
+       differs from the same frame with no stone. Graded against the TRUTH: the same frames with the mounds left out of the masks
+       (render_debug_mound_norec: the body alone) and the stone cut by them.
+         (m) BEHIND, on the mound: the stone is whole - every pixel the old draw shows (render_debug_airstone_old)
+         (b) BEHIND, under the body: the stone shown as the truth shows it, to a few pixels at the body's foot (THE MOUND IS NOT
+             THE BODY's rule, render.c), and some of it hidden
+         (f) IN FRONT, anywhere: the frame is the old draw's (rank 8 puts a piece IN FRONT back whole, mound and all, over the
+             stone, as before 0.4.5 - it stands on the front floor line, before the stone's)
+         (c) clear: the frame is the old draw's
+       Control (make check): PT_AIRSTONE_MOUND_IN=1 (the stone cut by the whole mask, as 9b014919) fails (m) in all 5 mound cells
+       (the four pieces with a mound BEHIND, and the coral dragged). IN FRONT the pumpkin and the tree have no place where only
+       the mound meets the stone (said). */
+    {   static uint16_t Nk[TANK_W * TANK_H], Ok[TANK_W * TANK_H], Fk[TANK_W * TANK_H], Tk[TANK_W * TANK_H], FTk[TANK_W * TANK_H];
+        static uint8_t M1[TANK_W * TANK_H], M0[TANK_W * TANK_H];
+        const int f0 = fails;
+        const bool mctl = getenv("PT_AIRSTONE_MOUND_IN") != NULL;
+        render_debug_airstone_mound_in(mctl);
+        static const int IT[5] = { 4, 3, 8, 12, 9 };
+        static const uint32_t BIT[5] = { SD_ITEM_CLUSTER, SD_ITEM_CORAL, SD_ITEM_PUMPKIN, SD_ITEM_TREE, SD_ITEM_VOLCANO };
+        static const char *const NMK[5] = { "cluster", "coral", "pumpkin", "tree", "volcano" };
+        static const char *const PN[3] = { "under the body", "on the mound", "clear" };
+        const int SY0 = TANK_BOT - 24, SY1 = TANK_BOT - 10;     /* (the stone's box rows) */
+        int ncell = 0;
+        for (int cell = 0; cell < 5 * 2 * 3 + 2; cell++) {
+            const bool drag = cell >= 30;
+            const int q = drag ? 1 : cell / 6, front = drag ? 0 : cell / 3 % 2 == 0, pos = drag ? (cell == 30 ? 0 : 1) : cell % 3;
+            const int item = IT[q];
+            #define K_STAGE() do { DEN_STAGE(1, DECOR_Z_BACK, false); tank.sd_unlocks &= ~(uint32_t)SD_ITEM_CASTLE; tank.sd_unlocks |= BIT[q]; \
+                if (item == 3) tank_coral_place(&tank); else if (item == 4) tank_cluster_place(&tank); else if (item == 8) tank_pumpkin_place(&tank); \
+                else if (item == 12) tank_tree_place(&tank); else tank_volcano_place(&tank); \
+                tank_decor_set(&tank, item, X, front ? DECOR_Z_FRONT : DECOR_Z_BACK); tank.bubble_x = -100; } while (0)
+            #define K_R(buf) do { render_tank(&tank, (buf), TANK_W); render_tank(&tank, (buf), TANK_W); } while (0)
+            /* the masks: with the mound (as drawn) and without (the truth) */
+            K_STAGE();
+            render_set_scene_cache(scene); K_R(Nk);
+            for (int i = 0; i < TANK_W * TANK_H; i++) M1[i] = render_decor_covers(item, i % TANK_W, i / TANK_W);
+            render_debug_mound_norec(true); render_set_scene_cache(scene); K_R(Nk);
+            for (int i = 0; i < TANK_W * TANK_H; i++) M0[i] = render_decor_covers(item, i % TANK_W, i / TANK_W);
+            render_debug_mound_norec(false); render_set_scene_cache(scene);
+            /* where the stone goes */
+            float sx = X; bool found = pos == 0;
+            for (int d = 0; d < TANK_W && !found; d++) for (int sgn = 1; sgn >= -1 && !found; sgn -= 2) {
+                const int x = (int)X + sgn * d; if (x - 14 < TANK_FX0 || x + 12 > TANK_FX1) continue;
+                long m1 = 0, m0 = 0;
+                for (int y = SY0; y <= SY1; y++) for (int xx = x - 14; xx <= x + 12; xx++) { m1 += M1[y * TANK_W + xx]; m0 += M0[y * TANK_W + xx]; }
+                if (pos == 1 ? (m1 >= 20 && m0 == 0) : (m1 == 0)) { sx = (float)x; found = true; }
+            }
+            if (!found) { if (pos == 1 && (item == 9 || front)) { printf("den: K: the %s %s: %s\n", NMK[q], front ? "IN FRONT" : "BEHIND", item == 9 ? "it has no mound" : "no place where only its mound meets the stone (its body is as wide as its mound there)"); continue; }
+                          DEN_FAIL("K: the staging: no place %s for the stone by the %s %s", PN[pos], NMK[q], front ? "IN FRONT" : "BEHIND"); continue; }
+            /* the frames */
+            #define K_DRAG() do { if (drag) { setup_begin_place(&tank, item); setup_touch(&tank, X + 1, TANK_H - 40, true); setup_touch(&tank, X, TANK_H - 40, true); \
+                                              if (!setup_place_live()) DEN_FAIL("K: the staging: the %s on its page is not live", NMK[q]); tank_decor_set(&tank, item, X, DECOR_Z_BACK); } } while (0)
+            #define K_UNDRAG() do { if (drag) setup_cancel(&tank); } while (0)
+            K_DRAG(); tank.bubble_x = sx; K_R(Nk);
+            render_debug_airstone_old(true); K_R(Ok); render_debug_airstone_old(false);
+            tank.bubble_x = -100; K_R(Fk); K_UNDRAG();
+            render_debug_mound_norec(true); render_set_scene_cache(scene); render_debug_airstone_mound_in(false);
+            K_DRAG(); tank.bubble_x = sx; K_R(Tk); tank.bubble_x = -100; K_R(FTk); K_UNDRAG();
+            render_debug_mound_norec(false); render_set_scene_cache(scene); render_debug_airstone_mound_in(mctl);
+            #undef K_DRAG
+            #undef K_UNDRAG
+            long shN = 0, shO = 0, shT = 0, diffT = 0, diffO = 0, hid = 0;
+            for (int y = SY0 - 2; y <= SY1 + 2; y++) for (int x = (int)sx - 16; x <= (int)sx + 14; x++) {
+                if (x < 0 || x >= TANK_W || y < 0 || y >= TANK_H) continue;
+                const int i = y * TANK_W + x;
+                const bool n = Nk[i] != Fk[i], o = Ok[i] != Fk[i], tt = Tk[i] != FTk[i];
+                shN += n; shO += o; shT += tt; diffT += n != tt; diffO += Nk[i] != Ok[i]; hid += o && !n;
+            }
+            if (prefix) { static const char *const PF[3] = { "body", "mound", "clear" }; char path[300];
+                          snprintf(path, sizeof path, "%s_den_stone_%s_%s_%s%s.ppm", prefix, NMK[q], front ? "front" : "behind", PF[pos], drag ? "_dragged" : ""); write_ppm(path, Nk); }
+            ncell++;
+            char who[96]; snprintf(who, sizeof who, "the %s %s%s, the stone %s", NMK[q], front ? "IN FRONT" : "BEHIND", drag ? " (dragged, live)" : "", PN[pos]);
+            if (shO < 60 && !front) DEN_FAIL("K: the staging, %s: the stone draws only %ld px", who, shO);
+            else if (front) { if (diffO) DEN_FAIL("K: (f) %s: %ld px differ from the old draw (want none: rank 8 as before)", who, diffO);
+                              else printf("den: K: %s: as before 0.4.5 (the stone shows %ld px; the truth would show %ld)\n", who, shN, shT); }
+            else if (pos == 1) { if (hid > 2) DEN_FAIL("K: (m) %s: the stone shows %ld of its %ld px - the mound hid %ld (want it whole; 2 allowed: a coral branch over the hump)", who, shN, shO, hid);
+                                 else printf("den: K: %s: whole (%ld of %ld px)\n", who, shN, shO); }
+            else if (pos == 2) { if (diffO) DEN_FAIL("K: (c) %s: %ld px differ from the old draw", who, diffO); else printf("den: K: %s: as before (%ld px)\n", who, shN); }
+            else { const long tol = item == 3 || item == 8 ? 26 : item == 4 ? 10 : 2;   /* (THE MOUND IS NOT THE BODY's rule, measured: mound right under the
+                                                                      body's lower edge counts as body - coral 22, pumpkin 23, cluster 8, tree and volcano 0) */
+                   if (diffT > tol || !hid) DEN_FAIL("K: (b) %s: shown %ld px, the truth %ld, %ld px differ (allowed %ld), %ld hidden", who, shN, shT, diffT, tol, hid);
+                   else printf("den: K: %s: shown %ld px, the truth %ld (%ld px differ, at the body's foot), %ld hidden by the body\n", who, shN, shT, diffT, hid); }
+            #undef K_STAGE
+            #undef K_R
+        }
+        render_debug_airstone_mound_in(false); render_debug_mound_norec(false); render_set_scene_cache(scene);
+        if (fails == f0) printf("den: K: the stone is cut by a piece's body, never by its mound (%d cells)\n", ncell);
+    }
     render_debug_den_open(false);
     #undef DEN_FAIL
     #undef DEN_LOOP
@@ -9424,7 +9861,33 @@ static int selftest_den(const char *prefix) {
     printf("selftest-den: %s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }
+/* --airstone-shot <prefix> (0.4.5, for Strato: the review of the airstone fix): the castle at stage 2 with the bubble column set
+   under its den, the column running (the tank ticked 4 s, no fish), by day: <prefix>_front.ppm (the castle IN FRONT: the stone
+   behind it, its bubbles drawn after, unclipped) and <prefix>_behind.ppm (the castle BEHIND: the stone before it, as the depth
+   scheme has it). PT_AIRSTONE_OLD=1: the stone drawn whole, as before 0.4.5. Option (b) is the same shot from a build with
+   the stone behind every piece. */
+static int airstone_shot(const char *prefix) {
+    static uint16_t fb[TANK_W * TANK_H], scene[TANK_W * TANK_H];
+    render_set_scene_cache(scene); render_set_vignette_cache(vig_buf); render_set_card_cache(card_buf); render_set_modal_cache(give_buf, gift_buf); render_set_dirty_mask(dirty_buf);
+    const float X = (TANK_FX0 + TANK_FX1) / 2.0f;
+    render_debug_airstone_old(getenv("PT_AIRSTONE_OLD") != NULL);
+    for (int front = 1; front >= 0; front--) {
+        tank_init(&tank, 77); tank_new_population(&tank); tank.n_fish = 0;
+        for (int i = 0; i < MAX_FOOD; i++) tank.food[i].alive = false;
+        tank.night = false; tank.light_override = true; tank.light_on = true; memset(tank.algae, 0, sizeof tank.algae);
+        tank.sd_unlocks |= SD_ITEM_CASTLE; tank.castle_stage = 2; tank_castle_place(&tank);
+        tank_decor_set(&tank, 2, X, front ? DECOR_Z_FRONT : DECOR_Z_BACK);
+        tank.bubble_x = X;
+        for (int i = 0; i < 4 * 60; i++) { tank_tick(&tank, 1.0f / 60.0f, advisor_rules); tank.bubble_x = X; tank.n_fish = 0; }
+        render_tank(&tank, fb, TANK_W); render_tank(&tank, fb, TANK_W);
+        char path[512]; snprintf(path, sizeof path, "%s_%s.ppm", prefix, front ? "front" : "behind"); write_ppm(path, fb);
+        int nb = 0; for (int i = 0; i < MAX_BUBBLE; i++) nb += tank.bubble[i].y > 0 && tank.bubble[i].y < TANK_H;
+        printf("airstone-shot: %s, %d bubbles on the glass -> %s\n", front ? "castle IN FRONT" : "castle BEHIND", nb, path);
+    }
+    return 0;
+}
 
+#include "sh_seen.inc"   /* (0.4.5 audit E: THE SEAHORSE IN SIGHT - --sh-tops, --selftest-sh-seen) */
 /* --selftest-roost [prefix] (Strato 2026-11-02, the watch: the crab "roosting in the volcano" with the castle standing in front of
  * it - "the crab should always choose the uppermost roosting spot"): with a castle and a volcano in the water, in every depth order
  * (BEHIND / IN FRONT each, and at one depth either rank above), either side, the crab starting left, between and right, it roosts in
@@ -12144,7 +12607,13 @@ static int bgs_boot_show_drift(void) {
    pictures (not from this build). The 0.4.2 work shares their row_water, their scratch and their water pass.
    0.4.3 (castle-glow): the hero tank's castle changed - its den, its lights, its torches - so the table was taken again from this
    build (PT_GOLD_PRINT=1 prints it), after --bg-sheet's 44 pictures a world were compared with 08546de's pixel by pixel: every
-   differing pixel inside the castle (with PT_CASTLE_042=1, the castle drawn as before, only the fronds in its open arch) */
+   differing pixel inside the castle (with PT_CASTLE_042=1, the castle drawn as before, only the fronds in its open arch).
+   0.4.5 (helpforum-045, 91512a5b): the hero tank's castle IN FRONT stands over the bubble column's stone, which now stays
+   behind it - taken again on rect, round and watch (square unchanged; the big screens do not run this test), after
+   their 32 frames each were compared pixel by pixel with the stone drawn as before (render_debug_airstone_old: that
+   build matched the old table, all 32 on each): the same patch in every frame and nothing else, inside the stone's
+   27 x 15 box on the sand line - rect 51 px in (345,348)-(352,355), round 89 in (327,374)-(338,383), watch 29 in
+   (288,483)-(292,489) */
 static int selftest_bg_golden(void) {
     tank_debug_nod_old(true);                      /* (THE NOD: likewise, the body's pitch as it was drawn when they were recorded) */
     tank_debug_look_old(true);                     /* (THE LOOK BACK, SIDE-ON: its frames were recorded with the fish swimming as before it - what is
@@ -12153,23 +12622,23 @@ static int selftest_bg_golden(void) {
     static const char *const NM[4] = { "by day, grown", "by day, young", "by night, grown", "by night, young" };
     static const uint32_t GOLD[8][4] = {
 #if defined(TANK_ROUND)
-        { 0x4b39264du, 0xfa09f71eu, 0xc42c92c1u, 0xe6b45f1eu },
-        { 0x7f9df082u, 0x145bc281u, 0xfa139127u, 0xc14da58cu },
-        { 0xb74f8e2du, 0xe4fab9bdu, 0x3e1a1ad2u, 0x04ec73e7u },
-        { 0x0024ca78u, 0x379e3d26u, 0x338a63a8u, 0x3a6a5b7du },
-        { 0x98e8b61cu, 0xe53cb4efu, 0x55b11d22u, 0xc00f8e88u },
-        { 0xf5b3883bu, 0x6e4dbf31u, 0x07d00b89u, 0x0dcb154cu },
-        { 0x8ad6a5a6u, 0x320a33e2u, 0xe3bf7adcu, 0x65142018u },
-        { 0x2089f9f0u, 0x021524c9u, 0xdf63c0a6u, 0x1f08793fu },
+        { 0x823db4c1u, 0x88e114a6u, 0x76d0a527u, 0xb625e8f0u },
+        { 0x4de7d162u, 0x9e87beedu, 0xe9147905u, 0x9b585296u },
+        { 0xaae4c13du, 0xdc23fe6du, 0xdcf38227u, 0xdef5e496u },
+        { 0xab3f919cu, 0x495143e2u, 0x71298936u, 0xdf37cbb7u },
+        { 0x7b9b47a5u, 0x0bbce172u, 0x2e26878fu, 0x52bcaed5u },
+        { 0x00bc28ebu, 0x6891e37du, 0x95568670u, 0x47eff099u },
+        { 0x94916e72u, 0x9708b9c6u, 0x65e52001u, 0xb404d765u },
+        { 0x3538a154u, 0x90348269u, 0x740f5984u, 0x39428409u },
 #elif defined(TANK_WATCH)
-        { 0x57188e16u, 0x847364c6u, 0xbb5eb910u, 0x0c2f1d19u },
-        { 0x77a9c9dcu, 0x46754ebbu, 0x4ac62b68u, 0xa6ebc196u },
-        { 0x77695269u, 0xd2222fdfu, 0xcfa660bfu, 0x256ea54au },
-        { 0xb1d94ecau, 0xb308908bu, 0xe80a5d09u, 0x52690111u },
-        { 0x0ed25a33u, 0x075c6e13u, 0x4c754645u, 0xcf247f0au },
-        { 0x8c015bb1u, 0x07a612a6u, 0xc07117ceu, 0x29fad18cu },
-        { 0xc2540924u, 0x3ac4103cu, 0x3bde16c6u, 0x435b3c19u },
-        { 0x8d3caa56u, 0x6e70d733u, 0xa426d946u, 0x1cc8bf62u },
+        { 0x3ffc1a77u, 0x73faa1e7u, 0x9d657173u, 0xb6a1abfau },
+        { 0xdcea4ff9u, 0x572d9876u, 0x5e35bba3u, 0xfe459d05u },
+        { 0x63993572u, 0x6641095cu, 0x6a24367cu, 0x4d31a7c1u },
+        { 0x517c5edfu, 0xdf5098eeu, 0x0aa8c559u, 0x3a4a5001u },
+        { 0xad3b76cfu, 0xd78fe2afu, 0xc9beedf2u, 0x3f73fdfdu },
+        { 0x34898321u, 0xbc98dbceu, 0x8e470029u, 0xb75ea213u },
+        { 0xb9459594u, 0xb060cffcu, 0x987939d6u, 0x196dd889u },
+        { 0xb8bec573u, 0x6bafd476u, 0x4817b171u, 0xc07df25du },
 #elif defined(TANK_SQUARE)
         { 0x1aa244a8u, 0x7041a088u, 0x4bb38588u, 0xcf7c95e5u },
         { 0x6a991d9bu, 0x2a69e2b4u, 0xa9effc45u, 0x22188eb7u },
@@ -12180,14 +12649,14 @@ static int selftest_bg_golden(void) {
         { 0xdda8980au, 0x8c0d68a1u, 0x0abf109cu, 0x5085a05du },
         { 0x2b822bcbu, 0xf7d46a50u, 0x29db6605u, 0x2c53de32u },
 #else
-        { 0xe6a5ee2du, 0x792e3b3cu, 0x7d8e147cu, 0x3a1dd1b7u },
-        { 0x92ad5539u, 0xfed10b73u, 0xbe29331du, 0x8d0139a9u },
-        { 0x2b41c19fu, 0x8f417ea8u, 0x70d06a5cu, 0xfe42a7a8u },
-        { 0xb34a8f15u, 0x3e931648u, 0x240df4ffu, 0x74c05d48u },
-        { 0x5b124951u, 0xbecca13fu, 0x20229357u, 0x8148887bu },
-        { 0x98f6242du, 0x537e67efu, 0xe2b6bb5au, 0xf879c1a9u },
-        { 0x15a7a863u, 0x3d5967f9u, 0x3ce295d6u, 0x4ea9cc20u },
-        { 0xe71b27ccu, 0xce17ea68u, 0xf4a2e599u, 0x154144e5u },
+        { 0x40a2029eu, 0x43d68d27u, 0xa152ed90u, 0x6945ded3u },
+        { 0x10b8e802u, 0x5ae3468cu, 0x6a473c71u, 0xbecf816du },
+        { 0xecbfd4bbu, 0xadfdfc10u, 0xdd2c8757u, 0xacf18603u },
+        { 0xa8e3b94eu, 0xe0de0a5bu, 0xe7ffeba3u, 0x044dbdd4u },
+        { 0x34171b32u, 0x15979918u, 0x38e6a491u, 0x106edce5u },
+        { 0x0ed53bf2u, 0xe9e989ecu, 0xf2dd1562u, 0x56dd2871u },
+        { 0x57b5eb70u, 0x830caab6u, 0x08e1ff32u, 0x088566d8u },
+        { 0x3497a5e7u, 0x70968b2bu, 0x85ed1e41u, 0x8606fb4du },
 #endif
     };
     int fails = 0; const int keep = g_sim_bg;
@@ -12704,6 +13173,118 @@ static int jelly_crew_shot(const char *prefix) {
     printf("jelly-crew-shot: %s_* (%dx%d)\n", prefix, TANK_W, TANK_H);
     return 0;
 }
+/* --selftest-back-press (0.4.5, the Help forum's report; Strato 12-15 "Yes, those three"): BACK TO TANK shows the press AT ONCE
+   on every board's update pages - the NO RADIO page and an error page (NO ANSWER) - lit while the finger is on it, and still
+   lit once let go: the last frame stays on the glass for the few seconds the tank takes to come back (update_mode.c). Found by
+   asking the page where BACK TO TANK answers (any layout: the pocket page or the big screens' wide one) */
+static int back_press_where(int *bx, int *by) {
+    for (int y = 4; y < TANK_H; y += 6) for (int x = 4; x < TANK_W; x += 6)
+        if (!strcmp(update_hit_name(update_hit((float)x, (float)y)), "BACK TO TANK")) {   /* the button's middle: scan its row */
+            int x1 = x; while (x1 + 6 < TANK_W && !strcmp(update_hit_name(update_hit((float)(x1 + 6), (float)y)), "BACK TO TANK")) x1 += 6;
+            int y1 = y; while (y1 + 6 < TANK_H && !strcmp(update_hit_name(update_hit((float)x, (float)(y1 + 6))), "BACK TO TANK")) y1 += 6;
+            *bx = (x + x1) / 2; *by = (y + y1) / 2; return 1;
+        }
+    return 0;
+}
+static int back_press_shot(const char *prefix) {   /* --back-press-shot <prefix>: NO RADIO, then BACK TO TANK pressed (any world) */
+    static uint16_t fb[TANK_W * TANK_H]; char path[512]; extern void net_sim_see(const char *const *names, int n);
+    net_sim_see(NULL, -1); net_port_creds_forget(); net_port_creds_set("Fishbowl", "abcdefgh"); setenv("POCKET_TANK_FAKE_UPDATE", "radio", 1);
+    update_begin(50, false); for (int i = 0; i < 4; i++) { net_sim_advance(1); update_tick(1); }
+    render_update(fb, TANK_W, 0.3f); snprintf(path, sizeof path, "%s_no_radio.ppm", prefix); write_ppm(path, fb);
+    int x, y; back_press_where(&x, &y); update_touch((float)x, (float)y, true);
+    render_update(fb, TANK_W, 0.3f); snprintf(path, sizeof path, "%s_no_radio_back_pressed.ppm", prefix); write_ppm(path, fb);
+    update_touch((float)x, (float)y, false); unsetenv("POCKET_TANK_FAKE_UPDATE"); net_port_creds_forget();
+    printf("back-press-shot: %s_*.ppm\n", prefix); return 0;
+}
+/* --cancel-shot <prefix> (0.4.5, the blind review's 2): DOWNLOADING, the CANCEL tap's ONE MOMENT, then CANCELED - any world, the
+   buttons found by what they answer */
+static bool find_hit(const char *name, int *bx, int *by) {
+    for (int y = 4; y < TANK_H; y += 6) for (int x = 4; x < TANK_W; x += 6)
+        if (!strcmp(update_hit_name(update_hit((float)x, (float)y)), name)) { *bx = x + 12; *by = y + 12; return true; }
+    return false;
+}
+static int cancel_shot(const char *prefix) {
+    static uint16_t fb[TANK_W * TANK_H]; char path[512]; extern void net_sim_see(const char *const *names, int n);
+    net_sim_see(NULL, -1); net_port_creds_forget(); net_port_creds_set("Fishbowl", "abcdefgh"); unsetenv("POCKET_TANK_FAKE_UPDATE");
+    update_begin(50, false); for (int i = 0; i < 4; i++) { net_sim_advance(1); update_tick(1); }
+    int x, y; if (!find_hit("UPDATE", &x, &y)) { printf("cancel-shot: no UPDATE\n"); return 1; }
+    update_touch((float)x, (float)y, true); for (int k = 0; k < 12; k++) { update_tick(0.1f); update_touch((float)x, (float)y, true); } update_touch((float)x, (float)y, false);
+    for (int i = 0; i < 5; i++) { net_sim_advance(0.5f); update_tick(0.5f); }
+    render_update(fb, TANK_W, 0.3f); snprintf(path, sizeof path, "%s_downloading.ppm", prefix); write_ppm(path, fb);
+    if (!find_hit("CANCEL", &x, &y)) { printf("cancel-shot: no CANCEL\n"); return 1; }
+    update_touch((float)x, (float)y, true); update_touch((float)x, (float)y, false);
+    render_update(fb, TANK_W, 0.3f); snprintf(path, sizeof path, "%s_cancel_one_moment.ppm", prefix); write_ppm(path, fb);
+    update_tick(0.03f);
+    render_update(fb, TANK_W, 0.3f); snprintf(path, sizeof path, "%s_canceled.ppm", prefix); write_ppm(path, fb);
+    net_port_creds_forget(); printf("cancel-shot: %s_*.ppm\n", prefix); return 0;
+}
+static int selftest_back_press(void) {
+    #define BPF(...) do { printf("FAIL: selftest-back-press: " __VA_ARGS__); printf("\n"); return 1; } while (0)
+    static uint16_t f0[TANK_W * TANK_H], f1[TANK_W * TANK_H], f2[TANK_W * TANK_H];
+    extern void net_sim_see(const char *const *names, int n);
+    net_sim_see(NULL, -1); net_port_creds_forget(); net_port_creds_set("Fishbowl", "abcdefgh");
+    const char *const CASES[][2] = { { "radio", "NO RADIO" }, { "fail", "NO ANSWER" } };
+    for (int k = 0; k < 2; k++) {
+        setenv("POCKET_TANK_FAKE_UPDATE", CASES[k][0], 1);
+        update_begin(50, false); for (int i = 0; i < 4; i++) { net_sim_advance(1); update_tick(1); }
+        if (strcmp(update_message_title(), CASES[k][1])) BPF("%s: the page is %s", CASES[k][1], update_message_title());
+        int x, y; if (!back_press_where(&x, &y)) BPF("%s: no BACK TO TANK found", CASES[k][1]);
+        render_update(f0, TANK_W, 0.3f);
+        update_touch((float)x, (float)y, true); update_tick(0.03f);
+        render_update(f1, TANK_W, 0.3f);
+        int d = 0; for (int i = 0; i < TANK_W * TANK_H; i++) d += f0[i] != f1[i];
+        if (d < 200) BPF("%s: the finger on BACK TO TANK changes %d px (no sign of the press)", CASES[k][1], d);
+        update_touch((float)x, (float)y, false);
+        if (update_outcome() != UPD_BACK) BPF("%s: BACK TO TANK did not leave", CASES[k][1]);
+        render_update(f2, TANK_W, 0.3f);
+        int e = 0; for (int i = 0; i < TANK_W * TANK_H; i++) e += f1[i] != f2[i];
+        if (e) BPF("%s: let go, the button went back to unpressed (%d px) while the tank comes back", CASES[k][1], e);
+    }
+    /* (the review of 5d4c5ea6) A DRIFT INSIDE THE BUTTON: pressed at its left end, let go at its right end - lit all the way and it
+       leaves (the look and the action agree; kids' fingers drift) */
+    setenv("POCKET_TANK_FAKE_UPDATE", "radio", 1);
+    update_begin(50, false); for (int i = 0; i < 4; i++) { net_sim_advance(1); update_tick(1); }
+    { int x, y; back_press_where(&x, &y);
+      int xl = x, xr = x; while (!strcmp(update_hit_name(update_hit((float)(xl - 2), (float)y)), "BACK TO TANK")) xl -= 2;
+      while (!strcmp(update_hit_name(update_hit((float)(xr + 2), (float)y)), "BACK TO TANK")) xr += 2;
+      if (xr - xl < 40) BPF("BACK TO TANK is only %d px wide here", xr - xl);
+      render_update(f0, TANK_W, 0.3f);
+      update_touch((float)(xl + 2), (float)y, true); update_touch((float)(xr - 2), (float)y, true);
+      render_update(f1, TANK_W, 0.3f);
+      int d = 0; for (int i = 0; i < TANK_W * TANK_H; i++) d += f0[i] != f1[i];
+      if (d < 200) BPF("drifted %d px inside BACK TO TANK, it no longer looks pressed", xr - xl - 4);
+      update_touch((float)(xr - 2), (float)y, false);
+      if (update_outcome() != UPD_BACK) BPF("pressed and let go on BACK TO TANK %d px apart: it looked pressed and did nothing", xr - xl - 4); }
+    /* a press that begins OUTSIDE the button and ends on it is no press (no accidental presses gained) */
+    update_begin(50, false); for (int i = 0; i < 4; i++) { net_sim_advance(1); update_tick(1); }
+    { int x, y; back_press_where(&x, &y);
+      update_touch(4.0f, (float)y, true); update_touch((float)x, (float)y, true); update_touch((float)x, (float)y, false);
+      if (update_outcome() == UPD_BACK) BPF("a press begun outside BACK TO TANK and let go on it left the page"); }
+    /* UP TO DATE CLOSING BY ITSELF: no finger, so BACK TO TANK is not lit */
+    setenv("POCKET_TANK_FAKE_UPDATE", "none", 1);
+    update_begin(50, false); for (int i = 0; i < 4; i++) { net_sim_advance(1); update_tick(1); }
+    if (strcmp(update_message_title(), "UP TO DATE")) BPF("no UP TO DATE (%s)", update_message_title());
+    render_update(f0, TANK_W, 0.3f);
+    for (int i = 0; i < 12 && update_outcome() != UPD_BACK; i++) update_tick(1);
+    if (update_outcome() != UPD_BACK) BPF("UP TO DATE did not close by itself");
+    render_update(f1, TANK_W, 0.3f);
+    { int x, y; back_press_where(&x, &y); int d = 0;
+      for (int yy = y - 10; yy <= y + 10; yy++) for (int xx = x - 40; xx <= x + 40; xx++) d += f0[yy * TANK_W + xx] != f1[yy * TANK_W + xx];
+      if (d) BPF("UP TO DATE closed by itself and BACK TO TANK lit up (%d px) with no finger on it", d); }
+    /* a finger that slides off is no press: back to the plain look */
+    setenv("POCKET_TANK_FAKE_UPDATE", "radio", 1);
+    update_begin(50, false); for (int i = 0; i < 4; i++) { net_sim_advance(1); update_tick(1); }
+    { int x, y; back_press_where(&x, &y); render_update(f0, TANK_W, 0.3f);
+      update_touch((float)x, (float)y, true); update_touch(4.0f, 4.0f, true); render_update(f1, TANK_W, 0.3f);
+      int d = 0; for (int i = 0; i < TANK_W * TANK_H; i++) d += f0[i] != f1[i];
+      if (d) BPF("a finger slid off BACK TO TANK still shows it pressed (%d px)", d);
+      update_touch(4.0f, 4.0f, false);
+      if (update_outcome() == UPD_BACK) BPF("a finger slid off BACK TO TANK left the page"); }
+    unsetenv("POCKET_TANK_FAKE_UPDATE"); net_port_creds_forget();
+    printf("selftest-back-press: PASS (NO RADIO and NO ANSWER: BACK TO TANK lit at the press and kept lit once let go; a drift across it lit and leaving; begun outside, no press; UP TO DATE closing by itself, not lit; slid off, not lit)\n");
+    return 0;
+}
+
 #ifdef TANK_P4
 /* --bigshelf-shot <prefix> (0.4.3): THE BIG SCREENS' MY TANKS in its states - <prefix>_<name>.ppm */
 static void bigshelf_slots(shelf_slot_t s[8], const uint16_t *fish, uint16_t jth[3][200 * 200]) {
@@ -12956,6 +13537,7 @@ static int bigupd_shot(const char *prefix) {
     static uint16_t fb[TANK_W * TANK_H];
     char path[512];
     #define USHOT(name_) do { snprintf(path, sizeof path, "%s_%s.ppm", prefix, name_); write_ppm(path, fb); } while (0)
+    setenv("POCKET_TANK_NO_BOARD_CODE", "1", 1);         /* (0.4.5) as the big screens' firmware draws it: no BOARD CODE row (NET_CREW 0) */
     bigupd_nets(0); updates_page_open(); render_updates_page(fb, TANK_W); USHOT("updates_none");
     bigupd_nets(3); updates_page_open(); render_updates_page(fb, TANK_W); USHOT("updates_three");
     { int x, y; updates_big_where(BIGUPD_FORGET0 + 1, &x, &y); updates_page_touch((float)x, (float)y, true, 5000000); updates_page_touch((float)x, (float)y, false, 5100000); }
@@ -13259,20 +13841,38 @@ static int pace_report(bool judge) {
 /* --bigum-shot <prefix> (0.4.3): THE BIG SCREENS' UPDATE MODE - its pages as a keeper meets them, <prefix>_<name>.ppm */
 #define BM_ADV(secs_) do { net_sim_advance(secs_); update_tick(secs_); } while (0)
 static void bigum_tap(int what) { int x, y; update_big_where(what, &x, &y); update_touch((float)x, (float)y, true); update_touch((float)x, (float)y, false); }
-static void bigum_type(const char *cells) { for (; *cells; cells++) bigum_tap(BIGUM_KEY0 + (*cells - 'a')); }   /* 'a' = key 0 .. 'u' = key 20 */
+/* (0.4.5) THE BIG SCREENS' KEYBOARD: a key by what it is (update_big_kb_key: 0 a character, 1 CAPS, 2 DEL, 3 !?#/ABC, 4 SPACE,
+   5 BACK, 6 JOIN), and text typed through it - the page and CAPS switched as a keeper would. false: a character not on it */
+static bool bigum_fn(int kind) { int x, y; if (!update_big_kb_key(kind, 0, &x, &y)) return false;
+    update_touch((float)x, (float)y, true); update_touch((float)x, (float)y, false); return true; }
+static bool bigum_text(const char *t) {
+    for (; *t; t++) {
+        const char c = *t; int x, y;
+        if (c == ' ') { if (!bigum_fn(4)) return false; continue; }
+        const bool letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        for (int k = 0; k < 3 && !update_big_kb_key(0, c, &x, &y); k++) {
+            int cx, cy; const bool letters_page = update_big_kb_key(1, 0, &cx, &cy);
+            if (letter && letters_page) bigum_fn(1); else bigum_fn(3);   /* the other case, or the other page */
+        }
+        if (!update_big_kb_key(0, c, &x, &y)) return false;
+        update_touch((float)x, (float)y, true); update_touch((float)x, (float)y, false);
+    }
+    return true;
+}
 static int bigum_shot(const char *prefix) {
     static uint16_t fb[TANK_W * TANK_H];
     char path[512]; extern void net_sim_see(const char *const *names, int n);
     #define MSHOT(name_) do { render_update(fb, TANK_W, 0.3f); snprintf(path, sizeof path, "%s_%s.ppm", prefix, name_); write_ppm(path, fb); } while (0)
     net_port_creds_forget(); unsetenv("POCKET_TANK_FAKE_UPDATE");
     update_begin(10, false); MSHOT("plug_in");
+    update_begin_add(10, false); MSHOT("plug_in_first");                 /* (ADD A NETWORK's: the Tab5 on battery) */
     update_begin(50, false); MSHOT("looking");
     BM_ADV(2); MSHOT("list");
     if (update_big_rows() < 9) { bigum_tap(BIGUM_PG_DOWN); MSHOT("list_page2"); bigum_tap(BIGUM_PG_UP); }
     bigum_tap(BIGUM_ROW0 + 1); MSHOT("password_empty");                 /* Strato's Wi-Fi */
-    bigum_type("rhrohagoeoescoa"); MSHOT("password_typed");   /* Hunter2! */
-    bigum_tap(BIGUM_KEY0 + 20); MSHOT("connecting");
-    BM_ADV(2); BM_ADV(2); MSHOT("offer");
+    bigum_text("Hunter2!"); MSHOT("password_typed");
+    bigum_fn(6); MSHOT("connecting");                                   /* JOIN */
+    BM_ADV(2); MSHOT("checking"); BM_ADV(2); MSHOT("offer");
     { int x, y; update_big_where(BIGUM_L, &x, &y); update_touch((float)x, (float)y, true);
       for (int k = 0; k < 5; k++) { update_tick(0.1f); update_touch((float)x, (float)y, true); }
       MSHOT("offer_held");
@@ -13283,7 +13883,28 @@ static int bigum_shot(const char *prefix) {
     BM_ADV(2);
     setenv("POCKET_TANK_FAKE_UPDATE", "none", 1); update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1); MSHOT("up_to_date");
     setenv("POCKET_TANK_FAKE_UPDATE", "fail", 1); update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1); MSHOT("no_answer");
-    setenv("POCKET_TANK_FAKE_UPDATE", "later", 1); update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1); MSHOT("network_saved");   /* (0.4.4) */
+    /* (0.4.5) the update over Wi-Fi: the C6's stage still needed at the check, and the download's endings */
+    unsetenv("POCKET_TANK_FAKE_UPDATE");
+    setenv("POCKET_TANK_FAKE_STAGE", "wait", 1); update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1); MSHOT("stage_not_yet");
+    setenv("POCKET_TANK_FAKE_STAGE", "cable", 1); update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1); MSHOT("stage_cable");
+    unsetenv("POCKET_TANK_FAKE_STAGE");
+    { static const char *const E[][2] = { { "downloadfail", "download_stopped" }, { "badsig", "not_verified" }, { "plainimage", "wrong_board" }, { "toobig", "too_big" } };
+      for (unsigned k = 0; k < sizeof E / sizeof E[0]; k++) {
+          setenv("POCKET_TANK_FAKE_UPDATE", E[k][0], 1); update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1);
+          { int x, y; update_big_where(BIGUM_L, &x, &y); update_touch((float)x, (float)y, true);
+            for (int j = 0; j < 11; j++) { update_tick(0.1f); update_touch((float)x, (float)y, true); } update_touch((float)x, (float)y, false); }
+          for (int i = 0; i < 7; i++) BM_ADV(1);
+          MSHOT(E[k][1]);
+      } }
+    unsetenv("POCKET_TANK_FAKE_UPDATE");
+    update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1);
+    { int x, y; update_big_where(BIGUM_L, &x, &y); update_touch((float)x, (float)y, true);
+      for (int j = 0; j < 11; j++) { update_tick(0.1f); update_touch((float)x, (float)y, true); } update_touch((float)x, (float)y, false); }
+    BM_ADV(2); bigum_tap(BIGUM_MID); update_tick(0.03f); MSHOT("canceled");
+    /* (0.4.5) BACK TO TANK pressed: NO RADIO with the finger on it */
+    setenv("POCKET_TANK_FAKE_UPDATE", "radio", 1); update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1); MSHOT("no_radio");
+    { int x, y; update_big_where(BIGUM_MID, &x, &y); update_touch((float)x, (float)y, true); MSHOT("no_radio_back_pressed"); update_touch((float)x, (float)y, false); }
+    unsetenv("POCKET_TANK_FAKE_UPDATE");
     setenv("POCKET_TANK_FAKE_UPDATE", "radioupdate", 1); update_begin_add(50, false); for (int i = 0; i < 4; i++) BM_ADV(1); MSHOT("chip_not_yet");   /* (0.4.4) */
     update_show_wait(); MSHOT("one_moment");
     unsetenv("POCKET_TANK_FAKE_UPDATE");
@@ -13299,6 +13920,146 @@ static int bigum_shot(const char *prefix) {
     net_sim_see(NULL, -1); net_port_creds_forget();
     printf("bigum-shot: %s_*.ppm\n", prefix);
     return 0;
+}
+/* --kbmock-shot <prefix> (0.4.5, Strato 12-15 "the keys can be smaller"): A PROPOSAL, drawn over the real password page -
+   the big screens' keyboard as QWERTY rows. Nothing here is the firmware's: the look is for his yes before it is built.
+   A number row, then q..p, a..l, CAPS z..m DEL, and !?# SPACE BACK JOIN; the 32 symbols on one more page (ABC back).
+   Keys 84 x 84 px on a 94 px pitch. The r key is drawn pressed on the letters page (a finger on it). */
+static void kbm_key(uint16_t *fb, int x, int y, int w, int h, uint32_t fill, uint32_t edge, const char *lbl, bool ascii, int sc) {
+    render_rect(fb, TANK_W, x - PAGE_X, y - PAGE_Y, w, h, fill); render_rect_edge(fb, TANK_W, x - PAGE_X, y - PAGE_Y, w, h, edge);
+    if (!lbl || !lbl[0]) return;
+    if (ascii) update_text(fb, TANK_W, x - PAGE_X + (w - update_text_w(lbl, sc)) / 2, y - PAGE_Y + (h - 7 * sc) / 2, sc, 0xffffff, lbl);
+    else render_text(fb, TANK_W, x - PAGE_X + (w - render_text_w(lbl, sc)) / 2, y - PAGE_Y + (h - 7 * sc) / 2, sc, 0xffffff, lbl);
+}
+static void kbm_draw_at(uint16_t *fb, int X, int W, int KY, int H, int pg, bool caps, int lit_row, int lit_col);
+static void kbm_draw(uint16_t *fb, char variant, int pg, bool caps, int lit_row, int lit_col) {
+    (void)variant;
+    const int X = BIG_WC_X + 24, W = BIG_WC_W - 48, KT = BIG_WC_Y + (BIG_WC_H - 548) / 2, KY = KT + 128;
+    const uint32_t PANE = fb[(BIG_WC_Y + BIG_WC_H - 20) * TANK_W + X + 4];
+    for (int y = KY - 10; y < BIG_WC_Y + BIG_WC_H - 6; y++) for (int x = X - 16; x < X + W + 16; x++) fb[y * TANK_W + x] = PANE;
+    kbm_draw_at(fb, X, W, KY, 84, pg, caps, lit_row, lit_col);
+}
+static void kbm_draw_at(uint16_t *fb, int X, int W, int KY, int H, int pg, bool caps, int lit_row, int lit_col) {
+    const int G = 10, P = (W + G) / 10, K = P - G, PY = H + G;
+    const int x0 = X + (W - (10 * P - G)) / 2;
+    static const char *ROWS[2][4] = { { "1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm" },
+                                      { "!@#$%^&*()", "-_=+[]{}\\|", ";:'\",.<>/?", "`~" } };   /* all 95 printable characters between the two pages */
+    int y = KY;
+    for (int r = 0; r < 4; r++, y += PY) {
+        const char *row = ROWS[pg][r]; const int n = (int)strlen(row); int xs = x0;
+        if (r == 3 && pg == 0) { kbm_key(fb, xs, y, P + P / 2 - G, H, caps ? 0x155e58 : 0x1c2f36, caps ? 0x38dcc7 : 0x9fd8e2, "CAPS", false, 3); xs += P + P / 2; }
+        else if (n == 9) xs += P / 2;
+        for (int i = 0; i < n; i++) {
+            char c[2] = { row[i], 0 }; if (caps && c[0] >= 'a' && c[0] <= 'z') c[0] -= 32;
+            const bool lit = r == lit_row && i == lit_col;
+            kbm_key(fb, xs + i * P, y, K, H, lit ? 0x2f7f8a : 0x0e2229, lit ? 0x38dcc7 : 0x2a3f45, c, true, 4);
+        }
+        if (r == 3) kbm_key(fb, x0 + 10 * P - (P + P / 2), y, P + P / 2 - G, H, 0x1c2f36, 0x9fd8e2, "DEL", false, 3);
+    }
+    /* the bottom row: !?# (or ABC) 1.5, SPACE 4.5, BACK 2, JOIN 2 */
+    int xb = x0;
+    kbm_key(fb, xb, y, (3 * P) / 2 - G, H, 0x1c2f36, 0x9fd8e2, pg ? "ABC" : "!?#", pg ? false : true, 3); xb += (3 * P) / 2;
+    kbm_key(fb, xb, y, (9 * P) / 2 - G, H, 0x1c2f36, 0x9fd8e2, "", false, 3);
+    render_rect(fb, TANK_W, xb + 30 - PAGE_X, y + H / 2 + 6 - PAGE_Y, (9 * P) / 2 - G - 60, 4, 0xffffff); xb += (9 * P) / 2;
+    kbm_key(fb, xb, y, 2 * P - G, H, 0x0e2229, 0x2a3f45, "BACK", false, 3); xb += 2 * P;
+    kbm_key(fb, xb, y, 2 * P - G, H, 0x155e58, 0x38dcc7, "JOIN", false, 3);
+}
+/* --railmock-shot <prefix> (0.4.5, proposals for Strato, nothing changed in the firmware): DOWNLOADING as drawn today and with
+   the side menu not drawn in update mode; UP TO DATE mid-countdown as today (the bar shrinks to the left) and centered */
+static int railmock_shot(const char *prefix) {
+    static uint16_t fb[TANK_W * TANK_H]; char path[512]; extern void net_sim_see(const char *const *names, int n);
+    net_sim_see(NULL, -1); net_port_creds_forget(); net_port_creds_set("Fishbowl", "abcdefgh"); unsetenv("POCKET_TANK_FAKE_UPDATE");
+    update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1);
+    { int x, y; update_big_where(BIGUM_L, &x, &y); update_touch((float)x, (float)y, true);
+      for (int k = 0; k < 11; k++) { update_tick(0.1f); update_touch((float)x, (float)y, true); } update_touch((float)x, (float)y, false); }
+    BM_ADV(2.5f);
+    render_update(fb, TANK_W, 0.3f); snprintf(path, sizeof path, "%s_downloading_today.ppm", prefix); write_ppm(path, fb);
+    { const uint16_t ink = fb[4 * TANK_W + 4]; for (int y = 0; y < TANK_H; y++) for (int x = 0; x < BIG_WC_X - 4; x++) fb[y * TANK_W + x] = ink; }
+    snprintf(path, sizeof path, "%s_downloading_no_menu.ppm", prefix); write_ppm(path, fb);
+    BM_ADV(6);
+    setenv("POCKET_TANK_FAKE_UPDATE", "none", 1); update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1); update_tick(1.5f); unsetenv("POCKET_TANK_FAKE_UPDATE");
+    render_update(fb, TANK_W, 0.3f); snprintf(path, sizeof path, "%s_up_to_date_today.ppm", prefix); write_ppm(path, fb);
+    { const int cx = BIG_WC_X + BIG_WC_W / 2, y0 = BIG_WC_Y + BIG_WC_H / 2 + 20; const uint16_t pane = fb[(y0 + 40) * TANK_W + cx];
+      int x1 = cx - 320, x2 = cx + 320; for (int y = y0; y < y0 + 3; y++) for (int x = x1; x < x2; x++) fb[y * TANK_W + x] = pane;
+      int len = 0;
+      render_update(fb, TANK_W, 0.3f);                         /* the bar's length today */
+      for (int x = cx - 320; x < cx + 320; x++) if (fb[(y0 + 1) * TANK_W + x] != pane) len++;
+      for (int y = y0; y < y0 + 3; y++) for (int x = x1; x < x2; x++) fb[y * TANK_W + x] = pane;
+      render_rect(fb, TANK_W, cx - len / 2 - PAGE_X, y0 - PAGE_Y, len, 3, 0x1c2f36); }
+    snprintf(path, sizeof path, "%s_up_to_date_centered.ppm", prefix); write_ppm(path, fb);
+    /* option (b): the side menu down to CLOSE alone, on a page that has BACK TO TANK (CLOSE would do the same); NO RADIO */
+    setenv("POCKET_TANK_FAKE_UPDATE", "radio", 1); update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1); unsetenv("POCKET_TANK_FAKE_UPDATE");
+    render_update(fb, TANK_W, 0.3f); snprintf(path, sizeof path, "%s_no_radio_today.ppm", prefix); write_ppm(path, fb);
+    { int close_id = -1, close_y0 = TANK_H;
+      for (int y = TANK_H - 2; y > 0; y -= 2) { const int h = render_big_rail_hit(60.0f, (float)y); if (h >= 0) { if (close_id < 0) close_id = h; if (h == close_id) close_y0 = y; else break; } }
+      const uint16_t ink = fb[4 * TANK_W + 4];
+      for (int y = 0; y < close_y0 - 8; y++) for (int x = 0; x < BIG_WC_X - 4; x++) fb[y * TANK_W + x] = ink; }
+    snprintf(path, sizeof path, "%s_no_radio_close_only.ppm", prefix); write_ppm(path, fb);
+    net_port_creds_forget(); printf("railmock-shot: %s_*.ppm\n", prefix); return 0;
+}
+/* --widemock-shot <prefix> (0.4.5, a proposal with --railmock-shot's (a): pictures only): update mode with no side menu and
+   the panel across the whole glass, centered. The status pages are today's pane shifted to the middle; the password page is
+   redrawn with the keyboard widened to the new panel (keys as wide as the panel allows, as tall as the glass allows) */
+static void wide_frame(uint16_t *dst, const uint16_t *src, int pane_x, int pane_w) {
+    const uint16_t ink = src[4 * TANK_W + 4];
+    for (int i = 0; i < TANK_W * TANK_H; i++) dst[i] = ink;
+    render_big_pane(dst, TANK_W, pane_x, pane_w, false);
+    const int shift = (pane_x + pane_w / 2) - (BIG_WC_X + BIG_WC_W / 2);
+    for (int y = BIG_WC_Y + 3; y < BIG_WC_Y + BIG_WC_H - 3; y++) for (int x = BIG_WC_X + 3; x < BIG_WC_X + BIG_WC_W - 3; x++) {
+        const int nx = x + shift; if (nx > pane_x + 2 && nx < pane_x + pane_w - 3) dst[y * TANK_W + nx] = src[y * TANK_W + x]; }
+}
+static int widemock_shot(const char *prefix) {
+    static uint16_t a[TANK_W * TANK_H], b[TANK_W * TANK_H]; char path[512]; extern void net_sim_see(const char *const *names, int n);
+    const int PX = BIG_WC_Y, PW = TANK_W - 2 * BIG_WC_Y;      /* the panel: the same margin all round */
+    #define WSHOT(name_) do { snprintf(path, sizeof path, "%s_%s.ppm", prefix, name_); write_ppm(path, b); } while (0)
+    net_sim_see(NULL, -1); net_port_creds_forget(); net_port_creds_set("Fishbowl", "abcdefgh"); unsetenv("POCKET_TANK_FAKE_UPDATE");
+    update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1);
+    render_update(a, TANK_W, 0.3f); wide_frame(b, a, PX, PW); WSHOT("offer");
+    { int x, y; update_big_where(BIGUM_L, &x, &y); update_touch((float)x, (float)y, true);
+      for (int k = 0; k < 11; k++) { update_tick(0.1f); update_touch((float)x, (float)y, true); } update_touch((float)x, (float)y, false); }
+    BM_ADV(2.5f); render_update(a, TANK_W, 0.3f); wide_frame(b, a, PX, PW); WSHOT("downloading");
+    BM_ADV(6);
+    setenv("POCKET_TANK_FAKE_UPDATE", "none", 1); update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1); unsetenv("POCKET_TANK_FAKE_UPDATE");
+    render_update(a, TANK_W, 0.3f); wide_frame(b, a, PX, PW); WSHOT("up_to_date");
+    /* the password page, redrawn for the wide panel */
+    { static const char *const SEE[1] = { "TheReefDownstairs-Guest-2.4-EXT" }; net_sim_see(SEE, 1); }
+    net_port_creds_forget(); update_begin(50, false); for (int i = 0; i < 2; i++) BM_ADV(1);
+    bigum_tap(BIGUM_ROW0); bigum_text("Hunter2!+<\"<707+!");
+    const char *pw = update_typed();
+    const int X = PX + 24, W = PW - 48, KT = PX + 24, FY = KT + 44, KY = KT + 128;
+    const int bottom = TANK_H - PX - 14, H0 = (bottom - KY - 40) / 5, H = H0 > 100 ? 100 : H0;
+    for (int pg = 0; pg < 2; pg++) {
+        render_update(a, TANK_W, 0.3f); wide_frame(b, a, PX, PW);
+        const uint16_t pane = b[(TANK_H / 2) * TANK_W + PX + 8];
+        for (int y = PX + 4; y < TANK_H - PX - 4; y++) for (int x = PX + 4; x < PX + PW - 4; x++) b[y * TANK_W + x] = pane;
+        render_text(b, TANK_W, X - PAGE_X, KT - PAGE_Y, 3, 0x9fd8e2, "PASSWORD FOR");
+        update_text(b, TANK_W, X + render_text_w("PASSWORD FOR", 3) + 18 - PAGE_X, KT - PAGE_Y, 3, 0xffffff, "TheReefDownstairs-Guest-2.4-EXT");
+        char n[8]; snprintf(n, sizeof n, "%d", (int)strlen(pw));
+        render_text(b, TANK_W, X + W - render_text_w(n, 2) - PAGE_X, KT + 4 - PAGE_Y, 2, 0x7f9aa1, n);
+        render_rect(b, TANK_W, X - PAGE_X, FY - PAGE_Y, W, 60, 0x04141a); render_rect_edge(b, TANK_W, X - PAGE_X, FY - PAGE_Y, W, 60, 0x1c2f36);
+        update_text(b, TANK_W, X + 16 - PAGE_X, FY + 20 - PAGE_Y, 3, 0xffffff, pw);
+        kbm_draw_at(b, X, W, KY, H, pg, false, pg ? -1 : 1, pg ? -1 : 3);
+        WSHOT(pg ? "symbols" : "letters");
+    }
+    printf("widemock-shot: %s_*.ppm | keys %d x %d px (pitch %d)\n", prefix, (W + 10) / 10 - 10, H, (W + 10) / 10);
+    net_sim_see(NULL, -1); net_port_creds_forget(); return 0;
+}
+static int kbmock_shot(const char *prefix) {
+    static uint16_t fb[TANK_W * TANK_H]; char path[512];
+    net_port_creds_forget(); unsetenv("POCKET_TANK_FAKE_UPDATE");
+    static const char *const SEE[1] = { "TheReefDownstairs-Guest-2.4-EXT" }; extern void net_sim_see(const char *const *names, int n); net_sim_see(SEE, 1);
+    update_begin(50, false); for (int i = 0; i < 2; i++) { net_sim_advance(1); update_tick(1); }
+    bigum_tap(BIGUM_ROW0);                                       /* the long name */
+    bigum_text("Hunter2!+<\"<707+!");                          /* a long password */
+    struct { char v; int pg; bool caps; const char *name; int lr, lc; } S[] = {
+        { 'A', 0, false, "letters", 1, 3 }, { 'A', 0, true, "caps", -1, -1 }, { 'A', 1, false, "symbols", -1, -1 } };
+    for (unsigned k = 0; k < sizeof S / sizeof S[0]; k++) {
+        render_update(fb, TANK_W, 0.0f); kbm_draw(fb, S[k].v, S[k].pg, S[k].caps, S[k].lr, S[k].lc);
+        snprintf(path, sizeof path, "%s_%s.ppm", prefix, S[k].name); write_ppm(path, fb);
+    }
+    render_update(fb, TANK_W, 0.0f); snprintf(path, sizeof path, "%s_today.ppm", prefix); write_ppm(path, fb);
+    net_sim_see(NULL, -1); net_port_creds_forget();
+    printf("kbmock-shot: %s_*.ppm\n", prefix); return 0;
 }
 /* --selftest-bigum (0.4.3): THE BIG SCREENS' UPDATE MODE answers where it is drawn - the list's rows and its two
    buttons, every key, the offer's hold, a message's actions - and walks the whole way from a list to INSTALLED */
@@ -13330,14 +14091,15 @@ static int selftest_bigum(void) {
       if (strcmp(update_hit_name(update_hit(rx, ry)), "none")) MF("the rail picks a network"); }
     bigum_tap(BIGUM_ROW0 + 1);
     if (update_page() != UPD_PG_PASSWORD || strcmp(update_ssid(), "Strato's Wi-Fi")) MF("a row did not open its keyboard (%s)", update_ssid());
-    for (int c = 0; c < 21; c++) { snprintf(want, sizeof want, "key %d", c); if (strcmp(MHIT(BIGUM_KEY0 + c), want)) MF("key %d answers %s", c, update_hit_name(update_hit((float)x, (float)y))); }
-    bigum_type("rhrohagoeoescoa");                              /* CAPS h, the n-z page, 123, the symbols: Hunter2! */
+    const int nkeys = update_big_kb_count();
+    for (int c = 0; c < nkeys; c++) { snprintf(want, sizeof want, "key %d", c); if (strcmp(MHIT(BIGUM_KEY0 + c), want)) MF("key %d answers %s", c, update_hit_name(update_hit((float)x, (float)y))); }
+    bigum_text("Hunter2!");                                     /* CAPS, the number row, the symbols page */
     if (strcmp(update_typed(), "Hunter2!")) MF("typed '%s', not Hunter2!", update_typed());
-    bigum_tap(BIGUM_KEY0 + 19);                                /* BACK: the list, the text kept */
+    bigum_fn(5);                                                /* BACK: the list, the text kept */
     if (update_page() != UPD_PG_SCAN) MF("the keyboard's BACK");
     bigum_tap(BIGUM_ROW0 + 1);
     if (strcmp(update_typed(), "Hunter2!")) MF("BACK cost the typed password");
-    bigum_tap(BIGUM_KEY0 + 20);                                /* JOIN */
+    bigum_fn(6);                                                /* JOIN */
     if (update_page() != UPD_PG_BUSY) MF("JOIN");
     BM_ADV(2); BM_ADV(2);
     if (update_page() != UPD_PG_OFFER) MF("no offer (page %d)", update_page());
@@ -13365,7 +14127,444 @@ static int selftest_bigum(void) {
     if (update_page() != UPD_PG_MESSAGE) MF("no NO ANSWER (page %d)", update_page());
     if (strcmp(MHIT(BIGUM_A_L), "TRY AGAIN") || strcmp(MHIT(BIGUM_A_R), "OTHER NETWORK") || strcmp(MHIT(BIGUM_MID), "BACK TO TANK")) MF("NO ANSWER's buttons");
     bigum_tap(BIGUM_MID); net_port_creds_forget();
-    printf("selftest-bigum: PASS (%d rows a page, 21 keys, Hunter2! typed and kept, UPDATE held, the messages' buttons)\n", rows);
+    printf("selftest-bigum: PASS (%d rows a page, the keyboard's keys, Hunter2! typed and kept, UPDATE held, the messages' buttons)\n", rows);
+    return 0;
+}
+
+/* (0.4.5, Strato 12-15 "Yes, full width") UPDATE MODE ACROSS THE GLASS, checked on one frame of a page: no side menu (the strips
+   between the panel's edges and its content are plain pane, top to bottom), the panel centered (its left edge as far from
+   the glass's left as its right edge from the right), and every place that answers a tap has something drawn within 12 px.
+   0 = good, else a message in *why */
+#define UM_MARGIN BIG_WC_Y
+static int um_check(const uint16_t *fb, char *why, size_t n) {
+    const int y0 = BIG_WC_Y + 6, y1 = BIG_WC_Y + BIG_WC_H - 6, row = TANK_H / 2;
+    const uint16_t pane = fb[y0 * TANK_W + UM_MARGIN + 8];
+    for (int y = y0; y < y1; y++) for (int x = UM_MARGIN + 4; x < UM_MARGIN + 20; x++)
+        if (fb[y * TANK_W + x] != pane || fb[y * TANK_W + (TANK_W - 1 - x)] != pane) { snprintf(why, n, "the strip by the panel's edge is not plain at %d,%d (a side menu?)", x, y); return 1; }
+    const uint16_t ink = fb[row * TANK_W + 2];
+    int l = 0, r = TANK_W - 1; while (l < TANK_W && fb[row * TANK_W + l] == ink) l++; while (r > 0 && fb[row * TANK_W + r] == ink) r--;
+    if (l != UM_MARGIN || TANK_W - 1 - r != UM_MARGIN) { snprintf(why, n, "the panel spans %d..%d, not %d..%d (centered, the same margin)", l, r, UM_MARGIN, TANK_W - 1 - UM_MARGIN); return 1; }
+    for (int y = 4; y < TANK_H; y += 8) for (int x = 4; x < TANK_W; x += 8) {
+        const int h = update_hit((float)x, (float)y); if (!h) continue;
+        bool near = false;
+        for (int dy = -12; dy <= 12 && !near; dy++) for (int dx = -12; dx <= 12 && !near; dx++) {
+            const int xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= TANK_W || yy >= TANK_H) continue;
+            const uint16_t p = fb[yy * TANK_W + xx]; near = p != pane && p != ink; }
+        if (!near) { snprintf(why, n, "%s answers at %d,%d with nothing drawn near it", update_hit_name(h), x, y); return 1; }
+    }
+    return 0;
+}
+/* the named buttons: where they answer now is where they are drawn, and where the old layout (the panel right of the menu,
+   116 px further right) still stuck out past the new one, they no longer answer */
+static int um_old_places(const uint16_t *fb, char *why, size_t n) {
+    static const int W[] = { BIGUM_MID, BIGUM_L, BIGUM_R, BIGUM_A_L, BIGUM_A_R, BIGUM_A_MID, BIGUM_LIST_L, BIGUM_LIST_R };
+    const uint16_t pane = fb[(BIG_WC_Y + 6) * TANK_W + UM_MARGIN + 8];
+    const int shift = (BIG_WC_X + BIG_WC_W / 2) - (UM_MARGIN + (TANK_W - 2 * UM_MARGIN) / 2);
+    for (unsigned k = 0; k < sizeof W / sizeof *W; k++) {
+        int x, y; update_big_where(W[k], &x, &y); const int h = update_hit((float)x, (float)y); if (!h || h >= 100) continue;   /* (buttons: not a list row or a key) */
+        if (fb[y * TANK_W + x] == pane) { snprintf(why, n, "%s answers at %d,%d where nothing is drawn", update_hit_name(h), x, y); return 1; }
+        const int ox = x + shift + 140;                          /* the old button's right end: past the new one's */
+        if (ox < TANK_W && update_hit((float)ox, (float)y) == h) { snprintf(why, n, "%s still answers at the old place %d,%d", update_hit_name(h), ox, y); return 1; }
+    }
+    return 0;
+}
+/* --selftest-um-wide (P4, Tab5): every update-mode page, one by one, through um_check and um_old_places */
+static int selftest_um_wide(void) {
+    #define UWF(...) do { printf("FAIL: selftest-um-wide: " __VA_ARGS__); printf("\n"); return 1; } while (0)
+    static uint16_t fb[TANK_W * TANK_H]; char why[160]; int pages = 0; extern void net_sim_see(const char *const *names, int n);
+    #define UW(name_) do { render_update(fb, TANK_W, 0.3f); if (um_check(fb, why, sizeof why) || um_old_places(fb, why, sizeof why)) UWF("%s: %s", name_, why); pages++; } while (0)
+    net_sim_see(NULL, -1); net_port_creds_forget(); unsetenv("POCKET_TANK_FAKE_UPDATE"); unsetenv("POCKET_TANK_FAKE_STAGE");
+    update_begin(10, false); UW("PLUG IN");
+    update_begin(50, false); UW("LOOKING FOR NETWORKS");
+    BM_ADV(2); UW("the list");
+    if (update_big_rows() < 9) { bigum_tap(BIGUM_PG_DOWN); UW("the list's second page"); bigum_tap(BIGUM_PG_UP); }
+    bigum_tap(BIGUM_ROW0 + 1); UW("the keyboard, letters");
+    bigum_fn(1); UW("the keyboard, CAPS"); bigum_fn(1);
+    bigum_fn(3); UW("the keyboard, symbols"); bigum_fn(3);
+    bigum_text("Hunter2!"); bigum_fn(6); UW("CONNECTING");
+    BM_ADV(2); UW("CHECKING FOR UPDATES");
+    BM_ADV(2); UW("the offer");
+    { int x, y; update_big_where(BIGUM_L, &x, &y); update_touch((float)x, (float)y, true);
+      for (int k = 0; k < 5; k++) { update_tick(0.1f); update_touch((float)x, (float)y, true); }
+      UW("the offer, held");
+      for (int k = 0; k < 6; k++) { update_tick(0.1f); update_touch((float)x, (float)y, true); } update_touch((float)x, (float)y, false); }
+    BM_ADV(2.5f); UW("DOWNLOADING");
+    BM_ADV(4); UW("INSTALLED");
+    BM_ADV(2);
+    static const char *const MSG[][2] = { { "none", "UP TO DATE" }, { "fail", "NO ANSWER" }, { "odd", "ODD ANSWER" }, { "radio", "NO RADIO" },
+                                          { "radioupdate", "NOT YET" }, { "cable", "NEEDS THE CABLE" } };
+    for (unsigned k = 0; k < sizeof MSG / sizeof *MSG; k++) {
+        setenv("POCKET_TANK_FAKE_UPDATE", MSG[k][0], 1); update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1); UW(MSG[k][1]);
+    }
+    static const char *const END[][2] = { { "downloadfail", "DOWNLOAD STOPPED" }, { "badsig", "NOT VERIFIED" }, { "plainimage", "WRONG BOARD" }, { "toobig", "TOO BIG" } };
+    for (unsigned k = 0; k < sizeof END / sizeof *END; k++) {
+        setenv("POCKET_TANK_FAKE_UPDATE", END[k][0], 1); update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1);
+        { int x, y; update_big_where(BIGUM_L, &x, &y); update_touch((float)x, (float)y, true);
+          for (int j = 0; j < 11; j++) { update_tick(0.1f); update_touch((float)x, (float)y, true); } update_touch((float)x, (float)y, false); }
+        for (int i = 0; i < 8; i++) BM_ADV(1); UW(END[k][1]);
+    }
+    unsetenv("POCKET_TANK_FAKE_UPDATE");
+    setenv("POCKET_TANK_FAKE_STAGE", "wait", 1); update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1); UW("NOT YET (the stage)"); unsetenv("POCKET_TANK_FAKE_STAGE");
+    update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1);
+    { int x, y; update_big_where(BIGUM_L, &x, &y); update_touch((float)x, (float)y, true);
+      for (int j = 0; j < 11; j++) { update_tick(0.1f); update_touch((float)x, (float)y, true); } update_touch((float)x, (float)y, false); }
+    BM_ADV(2); bigum_tap(BIGUM_MID); update_tick(0.03f); UW("CANCELED");
+    { static const char *const SEE[1] = { "TheReefDownstairs-Guest-2.4-EXT" }; net_sim_see(SEE, 1); }
+    net_port_creds_forget(); net_port_creds_set("TheReefDownstairs-Guest-2.4-EXT", "wrongpass1");
+    update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1); UW("NOT ACCEPTED (three actions)");
+    net_sim_see(NULL, -1);
+    update_show_wait(); UW("ONE MOMENT");
+    net_port_creds_forget();
+    printf("selftest-um-wide: PASS (%d update-mode pages: no side menu, the panel centered, every tap near what is drawn, the old places silent)\n", pages);
+    return 0;
+}
+
+/* --selftest-bigkb (0.4.5; Strato 12-15 "Yes, this layout"): THE BIG SCREENS' KEYBOARD on the Wi-Fi password page. Every one of
+   the 95 printable characters typed through it lands as itself; CAPS stays on until tapped again and shows the capitals; a
+   63-character password is the most it takes; a finger slid off a key types nothing; a tap in a gap is no key and types
+   nothing; two quick taps type twice; the page key held down does not turn the page until let go, and slid off it turns
+   nothing; a finger that drifts inside a key still types it. (Nothing about keys in the log: tools/test_no_secret_log.py) */
+static int selftest_bigkb(void) {
+    #define KF(...) do { printf("FAIL: selftest-bigkb: " __VA_ARGS__); printf("\n"); return 1; } while (0)
+    extern void net_sim_see(const char *const *names, int n);
+    static const char *const SEE[2] = { "Kelp Forest", "Tide Pool" }; net_sim_see(SEE, 2);
+    net_port_creds_forget(); unsetenv("POCKET_TANK_FAKE_UPDATE");
+    update_begin(50, false); for (int i = 0; i < 2; i++) BM_ADV(1);
+    bigum_tap(BIGUM_ROW0);
+    if (update_page() != UPD_PG_PASSWORD) KF("no password page (page %d)", update_page());
+    #define CLEAR() do { for (int k = 0; k < 70 && update_typed()[0]; k++) bigum_fn(2); } while (0)
+    int x, y, x2, y2;
+    /* every printable character */
+    for (int c = 32; c < 127; c++) {
+        CLEAR(); const char one[2] = { (char)c, 0 };
+        if (!bigum_text(one)) KF("'%c' (%d) is on no key", c, c);
+        if (strcmp(update_typed(), one)) KF("'%c' typed as '%s'", c, update_typed());
+    }
+    /* CAPS */
+    CLEAR(); if (update_big_kb_key(0, 'a', &x, &y) == false) { bigum_fn(1); if (!update_big_kb_key(0, 'a', &x, &y)) bigum_fn(3); }
+    bigum_text("a");
+    if (!bigum_fn(1)) KF("no CAPS on the letters page");
+    if (update_big_kb_key(0, 'a', &x, &y) || !update_big_kb_key(0, 'A', &x, &y)) KF("CAPS on: the keys do not show capitals");
+    { int k; update_big_kb_key(0, 'A', &x, &y); update_touch((float)x, (float)y, true); update_touch((float)x, (float)y, false);
+      update_big_kb_key(0, 'B', &x, &y); update_touch((float)x, (float)y, true); update_touch((float)x, (float)y, false); (void)k; }
+    if (strcmp(update_typed(), "aAB")) KF("CAPS held for two letters: '%s', want aAB", update_typed());
+    bigum_fn(1); bigum_text("c");
+    if (strcmp(update_typed(), "aABc")) KF("CAPS off again: '%s'", update_typed());
+    /* the longest password */
+    CLEAR(); for (int k = 0; k < 7; k++) bigum_text("abcdefghij");
+    if (strlen(update_typed()) != 63) KF("70 letters typed: %d kept, want 63", (int)strlen(update_typed()));
+    /* slid off a key: nothing */
+    CLEAR(); update_big_kb_key(0, 'q', &x, &y); update_big_kb_key(0, 'w', &x2, &y2);
+    update_touch((float)x, (float)y, true); update_tick(0.05f); update_touch((float)x2, (float)y2, true); update_touch((float)x2, (float)y2, false);
+    if (update_typed()[0]) KF("a finger pressed on q and slid to w typed '%s'", update_typed());
+    /* a tap in a gap: no key, nothing */
+    { const int gx = (x + x2) / 2;                          /* halfway between q's and w's centres: the gap */
+      if (strcmp(update_hit_name(update_hit((float)gx, (float)y)), "none")) KF("the gap between q and w answers %s", update_hit_name(update_hit((float)gx, (float)y)));
+      update_touch((float)gx, (float)y, true); update_touch((float)gx, (float)y, false);
+      int ax, ay; update_big_kb_key(0, 'a', &ax, &ay); const int gy = (y + ay) / 2;   /* between two rows */
+      if (strcmp(update_hit_name(update_hit((float)x, (float)gy)), "none")) KF("the gap between two rows answers %s", update_hit_name(update_hit((float)x, (float)gy)));
+      update_touch((float)x, (float)gy, true); update_touch((float)x, (float)gy, false);
+      if (update_typed()[0]) KF("taps in the gaps typed '%s'", update_typed()); }
+    /* two quick taps */
+    update_big_kb_key(0, 'q', &x, &y);
+    update_touch((float)x, (float)y, true); update_touch((float)x, (float)y, false); update_touch((float)x, (float)y, true); update_touch((float)x, (float)y, false);
+    if (strcmp(update_typed(), "qq")) KF("two quick taps on q: '%s'", update_typed());
+    /* the page key held: no turn until it is let go; slid off it, no turn */
+    update_big_kb_key(3, 0, &x, &y);
+    update_touch((float)x, (float)y, true); for (int k = 0; k < 10; k++) { update_tick(0.1f); update_touch((float)x, (float)y, true); }
+    if (!update_big_kb_key(1, 0, &x2, &y2)) KF("the page turned while !?# was still held");
+    update_touch((float)x, (float)y, false);
+    if (update_big_kb_key(1, 0, &x2, &y2) || !update_big_kb_key(0, '!', &x2, &y2)) KF("!?# let go: no symbols page");
+    update_big_kb_key(3, 0, &x, &y); update_big_kb_key(0, ';', &x2, &y2);
+    update_touch((float)x, (float)y, true); update_touch((float)x2, (float)y2, true); update_touch((float)x2, (float)y2, false);
+    if (!update_big_kb_key(0, '!', &x2, &y2)) KF("ABC pressed and slid off turned the page");
+    if (strcmp(update_typed(), "qq")) KF("ABC slid onto ; typed: '%s'", update_typed());
+    /* a drift inside a key: still that key (the space bar, end to end) */
+    { int sx, sy; update_big_kb_key(4, 0, &sx, &sy); int l = sx, r = sx;
+      while (update_hit((float)(l - 2), (float)sy) == update_hit((float)sx, (float)sy)) l -= 2;
+      while (update_hit((float)(r + 2), (float)sy) == update_hit((float)sx, (float)sy)) r += 2;
+      update_touch((float)(l + 2), (float)sy, true); update_touch((float)(r - 2), (float)sy, true); update_touch((float)(r - 2), (float)sy, false);
+      if (strcmp(update_typed(), "qq ")) KF("a press drifted %d px along SPACE typed '%s', want 'qq '", r - l - 4, update_typed()); }
+    net_sim_see(NULL, -1); net_port_creds_forget();
+    printf("selftest-bigkb: PASS (%d keys; the 95 printable characters; CAPS held and released; 63 at most; slid off, gaps, two quick taps, the page key held, a drift inside a key)\n", update_big_kb_count());
+    return 0;
+}
+
+/* --selftest-wifi-update (0.4.5, docs/home-wifi-0.4.4.md section 12): THE BIG SCREENS' UPDATE OVER WI-FI, the pages and the
+   rules. common/home_net.h's two new rules case by case (the C6's stage: free / not yet / the cable; a radio image only), then
+   update mode on a big screen through every ending: the offer, HOLD TO UPDATE, the download's percent, INSTALLED and the
+   restart; the stage still needed at the check (NOT YET, NEEDS THE CABLE: no offer) and again before the first byte; the
+   download stopped (the Wi-Fi lost, the server gone quiet, a short file), another board's image or this board's without the
+   radio, a bad signature, too big, CANCEL, NOT NOW; no answer, an odd answer, no radio, no signal. Each ending says nothing
+   changed and offers a way back. The Tab5's PLUG IN gate, from a gauge carried across the restart. The firmware's own glue
+   (net_port_esp.c do_install's two checks, radio_hosted.c's record read) is code-read and the bench sheet's. */
+#include "home_net.h"
+#ifdef TANK_TAB5
+#include "gauge_2s.h"
+#endif
+static void wu_hold(int what) { int x, y; update_big_where(what, &x, &y); update_touch((float)x, (float)y, true);
+    for (int k = 0; k < 11; k++) { update_tick(0.1f); update_touch((float)x, (float)y, true); } update_touch((float)x, (float)y, false); }
+static void wu_check(const char *fake) {           /* a saved network in range, CHECK FOR UPDATES, the check's answer */
+    if (fake) setenv("POCKET_TANK_FAKE_UPDATE", fake, 1); else unsetenv("POCKET_TANK_FAKE_UPDATE");
+    update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1);
+}
+static int selftest_wifi_update(void) {
+    #define WUF(...) do { printf("FAIL: selftest-wifi-update: " __VA_ARGS__); printf("\n"); return 1; } while (0)
+    /* the blind review's 7: NOT YET is one card - taps while it is queued or up add none (as LOW BATTERY) */
+    { static tank_t lit; lit = tank; lit.night = false; lit.light_manual_off = false;   /* (the dark holds cards: a lit tank) */
+      notice_tick(&lit, 0.05f, false);                    /* (the first tick syncs: it starts the queue afresh) */
+      const int p0 = notice_pending();
+      notice_radio_not_yet(); notice_radio_not_yet(); notice_radio_not_yet();
+      if (notice_pending() != p0 + 1) WUF("three NOT YET taps queued %d cards", notice_pending() - p0);
+      for (int i = 0; i < 400 && !(notice_current() && notice_current()->kind == NOTICE_RADIO_NOT_YET); i++) notice_tick(&lit, 0.05f, false);
+      if (!notice_current() || notice_current()->kind != NOTICE_RADIO_NOT_YET) WUF("NOT YET never came up");
+      const int p1 = notice_pending(); notice_radio_not_yet();
+      if (notice_pending() != p1) WUF("a NOT YET tap while the card is up queued another");
+      notice_dismiss(); for (int i = 0; i < 400 && (notice_current() || notice_pending()); i++) { notice_tick(&lit, 0.05f, false); if (notice_current()) notice_dismiss(); } }
+    /* (0.4.5 audit, the pages fix 1) NOT YET ANSWERS A TAP: on the glass in the dark (the light off by hand), ahead of the cards
+       already queued, never lost to a full queue, and dropped unsaid once the radio chip's update is over (main.c asks
+       radio_hosted_update_waits each frame: notice_radio_not_yet_drop). The siblings: an ordinary card in the dark still waits
+       for the light, the queued ones keep their order behind it, the drop takes only NOT YET and never the one up */
+    { static tank_t lit, dark; lit = tank; lit.night = false; lit.light_manual_off = false; dark = lit; dark.night = true;
+      #define WU_DRAIN() for (int i_ = 0; i_ < 4000 && (notice_current() || notice_pending()); i_++) { notice_tick(&lit, 0.05f, false); if (notice_current()) notice_dismiss(); }
+      #define WU_UP(t_, n_) for (int i_ = 0; i_ < (n_) && !notice_current(); i_++) notice_tick((t_), 0.05f, false)
+      WU_DRAIN(); (void)notice_take_cue();
+      notice_radio_not_yet(); WU_UP(&dark, 400);                       /* A: the light off */
+      if (!notice_current() || notice_current()->kind != NOTICE_RADIO_NOT_YET) WUF("A: in the dark NOT YET never came up (%d queued)", notice_pending());
+      if (notice_take_cue() >= 0) WUF("A: NOT YET in the dark chimed");
+      notice_tick(&dark, 0.05f, false); notice_dismiss(); for (int i = 0; i < 40; i++) notice_tick(&dark, 0.05f, false);   /* (a tap after it came: THE TOUCH RULE) */
+      if (notice_current()) WUF("A: NOT YET would not close");
+      notice_updated(); for (int i = 0; i < 400 && !notice_current(); i++) notice_tick(&dark, 0.05f, false);
+      if (notice_current()) WUF("A: an ordinary card (UPDATED) came up in the dark");
+      WU_UP(&lit, 400);
+      if (!notice_current() || notice_current()->kind != NOTICE_UPDATED) WUF("A: the light on, the held UPDATED never came");
+      WU_DRAIN();
+      for (int k = 0; k < 3; k++) { notice_updated(); notice_tick(&lit, 0.05f, true); }   /* B: three cards queued under a page */
+      uint32_t first = 0;
+      notice_radio_not_yet(); notice_tick(&lit, 0.05f, true);
+      WU_UP(&lit, 400);
+      if (!notice_current() || notice_current()->kind != NOTICE_RADIO_NOT_YET) WUF("B: NOT YET came after %d queued cards, not ahead of them", notice_current() ? 1 : 0);
+      for (int k = 0; k < 3; k++) {                                       /* ... and the three after it, in the order they came */
+          notice_tick(&lit, 0.05f, false); notice_dismiss(); WU_UP(&lit, 400);
+          if (!notice_current() || notice_current()->kind != NOTICE_UPDATED || notice_current()->serial <= first) WUF("B: the queued cards' order behind NOT YET (card %d)", k);
+          first = notice_current()->serial; }
+      WU_DRAIN();
+      for (int k = 0; k < NOTICE_QUEUE; k++) { notice_updated(); notice_tick(&lit, 0.05f, true); }   /* C: a full queue */
+      if (notice_pending() != NOTICE_QUEUE) WUF("C: the queue holds %d, not %d", notice_pending(), NOTICE_QUEUE);
+      notice_radio_not_yet();
+      if (!notice_radio_not_yet_queued() || notice_pending() != NOTICE_QUEUE) WUF("C: NOT YET lost to a full queue (%d queued)", notice_pending());
+      WU_UP(&lit, 400);
+      if (!notice_current() || notice_current()->kind != NOTICE_RADIO_NOT_YET) WUF("C: a full queue: NOT YET did not come first");
+      WU_DRAIN();
+      notice_updated(); notice_radio_not_yet(); notice_tick(&lit, 0.05f, true);   /* D: the update over while NOT YET waits under a page */
+      notice_radio_not_yet_drop();
+      if (notice_radio_not_yet_queued() || notice_pending() != 1) WUF("D: the drop left NOT YET queued, or took another card (%d queued)", notice_pending());
+      WU_UP(&lit, 400);
+      if (!notice_current() || notice_current()->kind != NOTICE_UPDATED) WUF("D: the card queued beside NOT YET was dropped with it");
+      WU_DRAIN();
+      notice_radio_not_yet(); WU_UP(&lit, 400); notice_radio_not_yet_drop();   /* ... the one up stays its time */
+      if (!notice_current() || notice_current()->kind != NOTICE_RADIO_NOT_YET) WUF("D: the drop took the NOT YET that was up");
+      WU_DRAIN();
+      #undef WU_DRAIN
+      #undef WU_UP
+      printf("selftest-wifi-update: NOT YET in the dark (no chime; an ordinary card still waits for the light), ahead of 3 queued cards (their order kept), "
+             "in a full queue of %d, dropped unsaid once the update is over (the card beside it and the one up kept)\n", NOTICE_QUEUE); }
+    /* THE STAGE RULE: target_is_stage, the stage slot as read, the record, auto_left (Strato 12-15 "Yes, once finished": an
+       unreadable or missing record never counts as finished while a stage is there; "no stage" is a read that found none) */
+    { const home_net_c6_t none = { 0 }, ok = { .rec = true, .ok = true }, fresh = { .rec = true }, prob = { .rec = true, .wrote = true },
+          seen = { .rec = true, .seen = true }, greet = { .rec = true, .greet = true }, esc = { .rec = true, .esc = true },
+          open = { .rec = true, .phase = 1 }, never = { .rec = true, .never = true }, bench = { .rec = true, .ok = true, .bench = true },
+          bad = { .rec_bad = true }, bad_ok = { .rec = true, .ok = true, .rec_bad = true };
+      struct { const char *what; bool over; int stage; const home_net_c6_t *c; bool auto_left; int want; } C[] = {
+          { "the tank runs ota_1: the download goes to ota_0",            false, HN_STG_OURS,    &fresh,  true,  HN_STAGE_FREE },
+          { "the slot read, no stage header (never, or written over)",    true,  HN_STG_ABSENT,  &none,   false, HN_STAGE_FREE },
+          { "the stage in the C6, confirmed",                             true,  HN_STG_OURS,    &ok,     false, HN_STAGE_FREE },
+          { "the stage slot would not read (not an absence)",             true,  HN_STG_UNREAD,  &ok,     false, HN_STAGE_WAIT },
+          { "a stage header there but refused (damaged, not ours)",       true,  HN_STG_REFUSED, &ok,     false, HN_STAGE_CABLE },
+          { "no record yet: the first quiet minute after an install",     true,  HN_STG_OURS,    &none,   false, HN_STAGE_WAIT },
+          { "the record there but unreadable",                            true,  HN_STG_OURS,    &bad,    false, HN_STAGE_CABLE },
+          { "an unreadable record is never finished, whatever it said",   true,  HN_STG_OURS,    &bad_ok, false, HN_STAGE_CABLE },
+          { "a write on probation",                                       true,  HN_STG_OURS,    &prob,   false, HN_STAGE_WAIT },
+          { "seen in the C6, not yet confirmed",                          true,  HN_STG_OURS,    &seen,   false, HN_STAGE_WAIT },
+          { "a greeting owed",                                            true,  HN_STG_OURS,    &greet,  false, HN_STAGE_WAIT },
+          { "the escape chain",                                           true,  HN_STG_OURS,    &esc,    false, HN_STAGE_WAIT },
+          { "a check left open",                                          true,  HN_STG_OURS,    &open,   false, HN_STAGE_WAIT },
+          { "a record, the handover still checks by itself",              true,  HN_STG_OURS,    &fresh,  true,  HN_STAGE_WAIT },
+          { "turned back / out of the tank's own tries / a check cut",    true,  HN_STG_OURS,    &fresh,  false, HN_STAGE_CABLE },
+          { "never (too big, no way back, stuck on probation)",           true,  HN_STG_OURS,    &never,  true,  HN_STAGE_CABLE },
+          { "the console's bench mark, even with a confirmed record",     true,  HN_STG_OURS,    &bench,  false, HN_STAGE_CABLE } };
+      for (unsigned i = 0; i < sizeof C / sizeof C[0]; i++)
+          if (home_net_stage(C[i].over, C[i].stage, C[i].c, C[i].auto_left) != C[i].want)
+              WUF("the stage, %s: %d, want %d", C[i].what, home_net_stage(C[i].over, C[i].stage, C[i].c, C[i].auto_left), C[i].want); }
+    /* A RADIO IMAGE ONLY: the marker's board field, 24 bytes */
+    { struct { const char *what; const char bytes[24]; bool want; } M[] = {
+          { "this board's radio image",                 "p4home101\0hosted",  true  },
+          { "this board's image without the radio",     "p4home101",          false },
+          { "another board's radio image",              "tab5\0hosted",       false },
+          { "a board whose name starts the same",       "p4home1010\0hosted", false },
+          { "a tag of another word",                    "p4home101\0hostes",  false },
+          { "a tag cut short",                          "p4home101\0host",    false } };
+      for (unsigned i = 0; i < sizeof M / sizeof M[0]; i++)
+          if (home_net_radio_image(M[i].bytes, 24, "p4home101") != M[i].want) WUF("the marker, %s: %d", M[i].what, !M[i].want);
+      if (home_net_radio_image("p4lcd8\0hosted", 24, "p4lcd8") != true) WUF("the 8 inch's radio image refused");
+      if (home_net_radio_image("abcdefghijklmnopqrstuvw", 24, "abcdefghijklmnopqrstuvw")) WUF("a name with no room for the tag taken"); }
+
+    extern void net_sim_see(const char *const *names, int n);
+    net_sim_see(NULL, -1); net_port_creds_forget(); net_port_creds_set("Fishbowl", "abcdefgh"); unsetenv("POCKET_TANK_FAKE_STAGE");
+    /* THE WHOLE WAY: the offer, a tap is not enough, HOLD TO UPDATE, the percent rising, INSTALLED, the restart */
+    wu_check(NULL);
+    if (update_page() != UPD_PG_OFFER) WUF("no offer (page %d, %s)", update_page(), update_message_title());
+    bigum_tap(BIGUM_L); if (update_page() != UPD_PG_OFFER) WUF("a tap on UPDATE installed (it is held)");
+    wu_hold(BIGUM_L);
+    if (update_page() != UPD_PG_BUSY || strcmp(update_message_title(), "DOWNLOADING")) WUF("HOLD TO UPDATE: page %d, %s", update_page(), update_message_title());
+    BM_ADV(1); BM_ADV(1); { int pct = 0; net_port_install_state(&pct); if (pct <= 0 || pct >= 100) WUF("the percent at 2 s: %d", pct); }
+    { int x, y; update_big_where(BIGUM_MID, &x, &y); if (strcmp(update_hit_name(update_hit((float)x, (float)y)), "CANCEL")) WUF("no CANCEL while it downloads"); }
+    /* the blind review's 6: the console's ota kbd / ota calib wait while a download runs (the page and the download stay) */
+    if (!update_downloading()) WUF("a download runs, update_downloading() says no");
+    if (update_debug_keyboard() || update_page() != UPD_PG_BUSY) WUF("ota kbd took the page during the download (page %d)", update_page());
+    if (update_debug_calib() || update_page() != UPD_PG_BUSY) WUF("ota calib took the page during the download (page %d)", update_page());
+    BM_ADV(2); BM_ADV(2.5f);
+    if (strcmp(update_message_title(), "INSTALLED")) WUF("no INSTALLED (%s)", update_message_title());
+    if (!update_downloading() || update_debug_keyboard()) WUF("ota kbd taken on INSTALLED (the restart is on its way)");
+    { int x, y; update_big_where(BIGUM_MID, &x, &y); if (strcmp(update_hit_name(update_hit((float)x, (float)y)), "none")) WUF("INSTALLED answers a tap (the restart is on its way)"); }
+    BM_ADV(2);
+    if (update_outcome() != UPD_RESTART) WUF("the install did not end in a restart (outcome %d)", update_outcome());
+
+    /* THE C6'S STAGE AT THE CHECK: no offer */
+    setenv("POCKET_TANK_FAKE_STAGE", "wait", 1); wu_check(NULL); unsetenv("POCKET_TANK_FAKE_STAGE");
+    if (update_page() != UPD_PG_MESSAGE || strcmp(update_message_title(), "NOT YET") || strcmp(update_message_line1(), "THE RADIO CHIP NEEDS ITS UPDATE."))
+        WUF("the stage still needed (the handover will get there): page %d, %s / %s", update_page(), update_message_title(), update_message_line1());
+    { int x, y; update_big_where(BIGUM_MID, &x, &y); if (strcmp(update_hit_name(update_hit((float)x, (float)y)), "BACK TO TANK")) WUF("NOT YET has no BACK TO TANK"); }
+    setenv("POCKET_TANK_FAKE_STAGE", "cable", 1); wu_check(NULL); unsetenv("POCKET_TANK_FAKE_STAGE");
+    if (update_page() != UPD_PG_MESSAGE || strcmp(update_message_title(), "NEEDS THE CABLE") || strcmp(update_message_line1(), "THIS UPDATE IS INSTALLED"))
+        WUF("the stage still needed (it will not): page %d, %s / %s", update_page(), update_message_title(), update_message_line1());
+    /* ... and up to date wins over it (nothing to install, nothing to say about the chip) */
+    setenv("POCKET_TANK_FAKE_STAGE", "wait", 1); wu_check("none"); unsetenv("POCKET_TANK_FAKE_STAGE");
+    if (strcmp(update_message_title(), "UP TO DATE")) WUF("up to date with the stage still needed: %s", update_message_title());
+
+    /* THE DOWNLOAD'S ENDINGS: each says what happened and that nothing changed; TRY AGAIN where trying again can help */
+    { struct { const char *fake, *title, *line1, *primary; } E[] = {
+          { "downloadfail", "DOWNLOAD STOPPED", "NOTHING HAS CHANGED", "TRY AGAIN" },   /* the Wi-Fi lost, the server quiet, a short file */
+          { "boardimage",   "WRONG BOARD",      "THIS UPDATE IS FOR",  NULL },
+          { "plainimage",   "WRONG BOARD",      "THIS UPDATE IS FOR",  NULL },          /* this board's, no radio */
+          { "badsig",       "NOT VERIFIED",     "THE UPDATE WAS NOT SIGNED", NULL },
+          { "toobig",       "TOO BIG",          "THE UPDATE DOES NOT FIT", NULL },
+          { "stagelate",    "NOT YET",          "THE RADIO CHIP NEEDS ITS UPDATE.", NULL } };
+      for (unsigned k = 0; k < sizeof E / sizeof E[0]; k++) {
+          wu_check(E[k].fake);
+          if (update_page() != UPD_PG_OFFER) WUF("%s: no offer", E[k].fake);
+          wu_hold(BIGUM_L);
+          for (int i = 0; i < 8; i++) BM_ADV(1);
+          if (update_page() != UPD_PG_MESSAGE || strcmp(update_message_title(), E[k].title) || strcmp(update_message_line1(), E[k].line1))
+              WUF("%s: page %d, %s / %s (want %s / %s)", E[k].fake, update_page(), update_message_title(), update_message_line1(), E[k].title, E[k].line1);
+          if (update_outcome() == UPD_RESTART) WUF("%s: a restart", E[k].fake);
+          int x, y; update_big_where(E[k].primary ? BIGUM_A_MID : BIGUM_MID, &x, &y);
+          if (strcmp(update_hit_name(update_hit((float)x, (float)y)), E[k].primary ? E[k].primary : "BACK TO TANK")) WUF("%s: its button is %s", E[k].fake, update_hit_name(update_hit((float)x, (float)y)));
+          if (E[k].primary) { update_big_where(BIGUM_MID, &x, &y); if (strcmp(update_hit_name(update_hit((float)x, (float)y)), "BACK TO TANK")) WUF("%s: no BACK TO TANK", E[k].fake); }
+      } }
+    /* DOWNLOAD STOPPED, then TRY AGAIN with the Wi-Fi back: the whole download again, and the restart */
+    wu_check("downloadfail"); wu_hold(BIGUM_L); for (int i = 0; i < 4; i++) BM_ADV(1);
+    if (strcmp(update_message_title(), "DOWNLOAD STOPPED")) WUF("no DOWNLOAD STOPPED to try again from (%s)", update_message_title());
+    unsetenv("POCKET_TANK_FAKE_UPDATE"); bigum_tap(BIGUM_A_MID);
+    if (strcmp(update_message_title(), "DOWNLOADING")) WUF("TRY AGAIN did not download (%s)", update_message_title());
+    for (int i = 0; i < 9; i++) BM_ADV(1);
+    if (update_outcome() != UPD_RESTART) WUF("TRY AGAIN's download did not end in a restart (%d)", update_outcome());
+    /* CANCEL mid-download: CANCELED, nothing changed, BACK TO TANK; the keeper leaving the offer: NOT NOW */
+    wu_check(NULL); wu_hold(BIGUM_L); BM_ADV(2); bigum_tap(BIGUM_MID);
+    { int x, y; update_big_where(BIGUM_MID, &x, &y); if (strcmp(update_hit_name(update_hit((float)x, (float)y)), "none")) WUF("CANCEL still offered after a tap on it"); }
+    if (update_page() != UPD_PG_BUSY || strcmp(update_message_title(), "ONE MOMENT")) WUF("the CANCEL tap: '%s' (want ONE MOMENT at once)", update_message_title());
+    update_tick(0.03f);                                          /* (0.4.5) the port's answer decides the page */
+    if (strcmp(update_message_title(), "CANCELED") || strcmp(update_message_line1(), "NOTHING HAS CHANGED")) WUF("CANCEL: %s / %s", update_message_title(), update_message_line1());
+    bigum_tap(BIGUM_MID); if (update_outcome() != UPD_BACK) WUF("CANCELED's BACK TO TANK did not leave");
+    /* (0.4.5, the safety review) CANCEL too late: every byte in, the image being verified and armed - the page does not say CANCELED /
+       NOTHING HAS CHANGED, it ends as the install ends: INSTALLED, the restart */
+    wu_check(NULL); wu_hold(BIGUM_L); for (int i = 0; i < 59; i++) BM_ADV(0.1f); BM_ADV(0.05f);   /* (5.95 s of the sim's 6: 99%) */
+    { int pct = 0; net_port_install_state(&pct); if (pct < 99) WUF("the late-cancel case reached only %d%%", pct); }
+    bigum_tap(BIGUM_MID);
+    if (strcmp(update_message_title(), "ONE MOMENT")) WUF("the late CANCEL tap: '%s' (want ONE MOMENT at once)", update_message_title());
+    update_tick(0.03f);
+    if (!strcmp(update_message_title(), "CANCELED")) WUF("a CANCEL while the image was being verified said CANCELED (the slot was armed)");
+    for (int i = 0; i < 4 && update_outcome() != UPD_RESTART; i++) BM_ADV(1);
+    if (update_outcome() != UPD_RESTART) WUF("a CANCEL too late: no restart into the installed image (%s, %d)", update_message_title(), update_outcome());
+    /* (0.4.5 audit, the pages fix 2) ONE MOMENT HAS AN END. H: a dead connection - the read never returns, the abort is never
+       seen: the port's own answer has UPD_CANCEL_WAIT_S, then the page settles it - CANCELED / NOTHING HAS CHANGED, BACK TO TANK.
+       S: CANCEL as the image is checked and armed, and that takes longer than the wait: never CANCELED (af9ae0be), INSTALLED.
+       (The quick answer above settles nothing: it came by itself.) */
+    { const int s0 = net_sim_settled();
+      if (s0) WUF("the CANCEL the port answered at once was settled by the page (%d)", s0);
+      wu_check("hang"); wu_hold(BIGUM_L); for (int i = 0; i < 4; i++) BM_ADV(1);
+      { int pct = 0; if (net_port_install_state(&pct) != NET_BUSY || pct != 40) WUF("H: the hung download is not stuck at 40%% (%d%%)", pct); }
+      bigum_tap(BIGUM_MID);
+      for (int i = 0; i < 29; i++) BM_ADV(0.1f);                 /* 2.9 s: the port's own answer still has its time */
+      if (strcmp(update_message_title(), "ONE MOMENT")) WUF("H: before UPD_CANCEL_WAIT_S the page said %s", update_message_title());
+      for (int i = 0; i < 300 && !strcmp(update_message_title(), "ONE MOMENT"); i++) BM_ADV(0.1f);
+      if (strcmp(update_message_title(), "CANCELED") || strcmp(update_message_line1(), "NOTHING HAS CHANGED"))
+          WUF("H: a dead connection's CANCEL: '%s' / '%s' after 30 s (want CANCELED / NOTHING HAS CHANGED)", update_message_title(), update_message_line1());
+      if (net_sim_settled() != s0 + 1) WUF("H: the page did not settle it with the port (%d)", net_sim_settled() - s0);
+      { int x, y; update_big_where(BIGUM_MID, &x, &y); if (strcmp(update_hit_name(update_hit((float)x, (float)y)), "BACK TO TANK")) WUF("H: no way out (%s)", update_hit_name(update_hit((float)x, (float)y))); }
+      bigum_tap(BIGUM_MID); if (update_outcome() != UPD_BACK) WUF("H: BACK TO TANK did not leave (%d)", update_outcome());
+      net_port_off();
+      wu_check("slowfinish"); wu_hold(BIGUM_L); for (int i = 0; i < 61; i++) BM_ADV(0.1f);
+      { int pct = 0; net_port_install_state(&pct); if (pct < 99) WUF("S: reached only %d%%", pct); }
+      bigum_tap(BIGUM_MID);
+      for (int i = 0; i < 40; i++) { BM_ADV(0.1f); if (!strcmp(update_message_title(), "CANCELED")) WUF("S: CANCELED while the image was checked and armed"); }
+      if (strcmp(update_message_title(), "ONE MOMENT")) WUF("S: past the wait, the page said %s (want ONE MOMENT)", update_message_title());
+      for (int i = 0; i < 100 && update_outcome() != UPD_RESTART; i++) { BM_ADV(0.1f); if (!strcmp(update_message_title(), "CANCELED")) WUF("S: CANCELED late"); }
+      if (update_outcome() != UPD_RESTART) WUF("S: no restart into the installed image (%s, %d)", update_message_title(), update_outcome());
+      if (net_sim_settled() != s0 + 1) WUF("S: a CANCEL too late was settled (%d)", net_sim_settled() - s0);
+      net_port_off(); unsetenv("POCKET_TANK_FAKE_UPDATE");
+      printf("selftest-wifi-update: CANCEL on a dead connection: ONE MOMENT %.0f s, then CANCELED / NOTHING HAS CHANGED, BACK TO TANK; CANCEL as the image is armed, slower than the wait: ONE MOMENT, INSTALLED\n", (double)UPD_CANCEL_WAIT_S); }
+    /* (the blind review's 4) a CANCEL's wait never outlives its page: the next download offers CANCEL again */
+    wu_check(NULL); wu_hold(BIGUM_L); BM_ADV(1);
+    { int x, y; update_big_where(BIGUM_MID, &x, &y); if (strcmp(update_hit_name(update_hit((float)x, (float)y)), "CANCEL")) WUF("the next download lost its CANCEL"); }
+    for (int i = 0; i < 8 && update_outcome() != UPD_RESTART; i++) BM_ADV(1);
+    wu_check(NULL); bigum_tap(BIGUM_R); if (update_outcome() != UPD_BACK) WUF("NOT NOW did not leave (%d)", update_outcome());
+    /* BEFORE THE DOWNLOAD: the server not answering, an odd answer, the radio chip not answering, the network gone */
+    { struct { const char *fake, *title; } B[] = { { "fail", "NO ANSWER" }, { "odd", "ODD ANSWER" }, { "radio", "NO RADIO" }, { "radioupdate", "NOT YET" } };
+      for (unsigned k = 0; k < sizeof B / sizeof B[0]; k++) {
+          wu_check(B[k].fake);
+          if (update_page() != UPD_PG_MESSAGE || strcmp(update_message_title(), B[k].title)) WUF("%s: page %d, %s", B[k].fake, update_page(), update_message_title());
+      } }
+    unsetenv("POCKET_TANK_FAKE_UPDATE");
+    { static const char *const NOBODY[1] = { "Somebody Else" }; net_sim_see(NOBODY, 1); }
+    wu_check(NULL);
+    if (strcmp(update_message_title(), "NO SIGNAL")) WUF("the network gone: %s", update_message_title());
+    net_sim_see(NULL, -1);
+    /* THE SIDE MENU IN UPDATE MODE (0.4.5, Strato 12-15 "Yes, full width"): not drawn at all - on the offer, DOWNLOADING and
+       INSTALLED the strips by the panel's edges are plain pane and the panel is centered (--selftest-um-wide: every page) */
+    { static uint16_t fbm[TANK_W * TANK_H]; char why[160];
+      wu_check(NULL); render_update(fbm, TANK_W, 0.3f); if (um_check(fbm, why, sizeof why)) WUF("the offer: %s", why);
+      wu_hold(BIGUM_L); BM_ADV(1); render_update(fbm, TANK_W, 0.3f); if (um_check(fbm, why, sizeof why)) WUF("DOWNLOADING: %s", why);
+      for (int i = 0; i < 6 && strcmp(update_message_title(), "INSTALLED"); i++) BM_ADV(1);
+      render_update(fbm, TANK_W, 0.3f); if (um_check(fbm, why, sizeof why)) WUF("INSTALLED: %s", why);
+      BM_ADV(2); }
+    /* THE BATTERY GATE (the Tab5 is the big screen with a pack): low on battery -> PLUG IN TO UPDATE, BACK TO TANK; on the
+       cable, or no reading (no pack, a mains board) -> on with the check */
+    update_begin(15, false);
+    if (update_page() != UPD_PG_POWER || strcmp(update_power_title(), "PLUG IN TO UPDATE")) WUF("15%% on battery: page %d (%s)", update_page(), update_power_title());
+    update_begin_add(15, false); if (update_page() != UPD_PG_POWER || strcmp(update_power_title(), "PLUG IN FIRST")) WUF("ADD A NETWORK at 15%%: %s", update_power_title());
+    update_begin(15, true);  if (update_page() == UPD_PG_POWER) WUF("15%% on the cable was stopped");
+    update_begin(-1, false); if (update_page() == UPD_PG_POWER) WUF("no reading was stopped (a board with no pack)");
+#ifdef TANK_TAB5
+    /* ... and the reading update mode gets on a Tab5 is the tank's gauge, carried across the restart (gauge_2s.h, battery_port_carry):
+       a pack shown at 15% on battery before CHECK FOR UPDATES is 15% on battery in update mode, so the gate applies */
+    { gauge_2s_t g = { 0 }, got = { 0 }; gauge_2s_carry_t c = { 0 };
+      g.have = true; g.pct = 15.0f; g.state = BAT_ON_BATTERY;
+      gauge_2s_carry_put(&c, &g);
+      if (!gauge_2s_carry_take(&c, &got)) WUF("the carried gauge was not taken");
+      update_begin((int)(got.pct + 0.5f), BAT_ON_POWER(got.state));
+      if (update_page() != UPD_PG_POWER) WUF("the carried 15%% on battery did not stop the update");
+      if (gauge_2s_carry_take(&c, &got)) WUF("the carry taken twice (a second boot would read an old gauge)");
+      update_begin(50, false); }
+#endif
+    net_port_creds_forget();
+    printf("selftest-wifi-update: PASS (17 stage cases, 7 markers; the offer held, the percent, INSTALLED, the restart; the stage at the check (NOT YET, NEEDS THE CABLE); 6 download endings with nothing changed; TRY AGAIN; CANCEL, and CANCEL too late (INSTALLED); NOT NOW; 4 endings before it; no signal; no side menu drawn; the battery gate%s)\n",
+#ifdef TANK_TAB5
+           " and the Tab5's carried gauge"
+#else
+           ""
+#endif
+           );
     return 0;
 }
 
@@ -13473,36 +14672,31 @@ static int selftest_home_wifi(void) {
           if (clock_gate(&g0) != CLOCK_ASK) HWF("a clock %s, never synced: the gate does not ask", C[i].what);
       }
       if (HOME_NET_YEAR("Nov 27 2026") != 2026) HWF("the build's year from __DATE__"); }
-    /* update mode: CHECK FOR UPDATES with a saved network in range -> joined -> NOT YET */
+    /* update mode: CHECK FOR UPDATES with a saved network in range -> joined -> (0.4.5) the check over Wi-Fi: the offer.
+       NETWORK SAVED / ... COMING SOON (0.4.4) is gone (the update itself: --selftest-wifi-update) */
     extern void net_sim_see(const char *const *names, int n);
     int x, y;
-    net_sim_see(NULL, -1); net_port_creds_forget(); net_port_creds_set("Fishbowl", "abcdefgh"); setenv("POCKET_TANK_FAKE_UPDATE", "later", 1);
+    net_sim_see(NULL, -1); net_port_creds_forget(); net_port_creds_set("Fishbowl", "abcdefgh"); unsetenv("POCKET_TANK_FAKE_UPDATE"); unsetenv("POCKET_TANK_FAKE_STAGE");
     update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1);
-    unsetenv("POCKET_TANK_FAKE_UPDATE");
-    if (update_page() != UPD_PG_MESSAGE || strcmp(update_message_title(), "NETWORK SAVED")) HWF("no NETWORK SAVED (page %d, %s)", update_page(), update_message_title());
-    if (strcmp(update_message_line1(), "THIS TANK CAN SAVE A NETWORK")) HWF("NETWORK SAVED's first line: %s", update_message_line1());
+    if (update_page() != UPD_PG_OFFER) HWF("CHECK FOR UPDATES on a big screen: no offer (page %d, %s)", update_page(), update_message_title());
     if (!net_port_nets()->n || strcmp(net_port_nets()->net[0].ssid, "Fishbowl")) HWF("the network is not kept");
-    update_big_where(BIGUM_MID, &x, &y);
-    if (strcmp(update_hit_name(update_hit((float)x, (float)y)), "BACK TO TANK")) HWF("NETWORK SAVED's button is not BACK TO TANK");
-    update_big_where(BIGUM_A_L, &x, &y);
-    if (strcmp(update_hit_name(update_hit((float)x, (float)y)), "none")) HWF("NETWORK SAVED offers %s (TRY AGAIN would only say it again)", update_hit_name(update_hit((float)x, (float)y)));
-    /* the third and fourth lines: drawn between the second and the buttons - held against NO RADIO, the same pane with two */
+    update_big_where(BIGUM_R, &x, &y); update_touch((float)x, (float)y, true); update_touch((float)x, (float)y, false);   /* NOT NOW */
+    /* a third line: drawn between the second and the buttons - the chip's NOT YET held against NO RADIO, the same pane with two */
     static uint16_t fa[TANK_W * TANK_H], fb2[TANK_W * TANK_H];
+    setenv("POCKET_TANK_FAKE_UPDATE", "radioupdate", 1); update_begin_add(50, false); for (int i = 0; i < 4; i++) BM_ADV(1); unsetenv("POCKET_TANK_FAKE_UPDATE");
     render_update(fa, TANK_W, 0.3f);
     update_big_where(BIGUM_MID, &x, &y);
     const int my = y - 180 - 28;                               /* WM_MY: the middle button's row B is WM_MY + 180, 56 tall */
     setenv("POCKET_TANK_FAKE_UPDATE", "radio", 1); update_begin(50, false); for (int i = 0; i < 4; i++) BM_ADV(1); unsetenv("POCKET_TANK_FAKE_UPDATE");
     if (strcmp(update_message_title(), "NO RADIO")) HWF("no NO RADIO to hold it against (%s)", update_message_title());
     render_update(fb2, TANK_W, 0.3f);
-    int d3 = 0, d4 = 0, d_low = 0;
+    int d3 = 0, d_low = 0;
     for (int yy = 0; yy < TANK_H; yy++) for (int xx = 0; xx < TANK_W; xx++) if (fa[yy * TANK_W + xx] != fb2[yy * TANK_W + xx]) {
         if (yy >= my - 68 && yy < my - 47) d3++;
-        else if (yy >= my - 34 && yy < my - 13) d4++;
         else if (yy >= my - 13) d_low++;
     }
     if (d3 < 200) HWF("the third line is not drawn (%d px differ in its row)", d3);
-    if (d4 < 100) HWF("the fourth line is not drawn (%d px differ in its row)", d4);
-    if (d_low) HWF("NETWORK SAVED differs from NO RADIO in %d px below its fourth line (the buttons' rows)", d_low);
+    if (d_low) HWF("the chip's NOT YET differs from NO RADIO in %d px below its third line (the buttons' rows)", d_low);
     update_big_where(BIGUM_MID, &x, &y); update_touch((float)x, (float)y, true); update_touch((float)x, (float)y, false);
     if (update_outcome() != UPD_BACK) HWF("BACK TO TANK did not leave");
     /* the radio chip still to be updated: its own NOT YET, the scan refused (ADD A NETWORK) */
@@ -13572,7 +14766,7 @@ static int selftest_home_wifi(void) {
           static const char *const SN[] = { "1_looking", "2_checking", "3_no_network_found", "4_could_not_join", "5_no_time", "6_radio" };
           for (int i = 0; i < 6; i++) { char path[512]; render_clock_sync_line(pa, TANK_W, 0.5, SL[i]); snprintf(path, sizeof path, "%s/clock_%s.ppm", shots, SN[i]); write_ppm(path, pa); }
       } }
-    printf("selftest-home-wifi: PASS (the owner both ways, the off failing closed, 14 C6 cases, the time's answer, the boot's gate, a clock years off never given up on, NETWORK SAVED and the chip's NOT YET, the wait page, the early give-up in 7 looks + several saved, the clock page's lines and endings)\n");
+    printf("selftest-home-wifi: PASS (the owner both ways, the off failing closed, 14 C6 cases, the time's answer, the boot's gate, a clock years off never given up on, CHECK FOR UPDATES offering, the chip's NOT YET, the wait page, the early give-up in 7 looks + several saved, the clock page's lines and endings)\n");
     return 0;
     #undef HWF
 }
@@ -15933,6 +17127,7 @@ static int night_movers_shot(const char *prefix) {
    grown - pumpkin only, tree only, both, both close together: <prefix>_<case>.ppm; then the cost of neither / pumpkin / tree / both, lit
    and with no light at all (render_debug_lights_off: the pieces alone), over 1800 ticks and frames (host us; the lit frond span pixels
    and the movers touched a frame); then 60 frames with a fish swimming past both (<prefix>_clip_NN.ppm) */
+static int night_frames(const char *prefix);   /* (night_frames.inc, below: it stages animals with stack_subject) */
 static int night_light_shot(const char *prefix) {
     static uint16_t fb[TANK_W * TANK_H];
     char path[512];
@@ -17243,6 +18438,7 @@ static void stack_passer(int sp, float px, float py) {
 static int plant_under_stack(int *cells_out);   /* (with --selftest-plant-under, below) */
 static uint8_t st_pmask[TANK_W * TANK_H];   /* (selftest_stack: the piece-alone frame's silhouette) */
 #include "night_movers_test.inc"   /* --selftest-night-movers (0.4.4, the review): every animal beside a night light takes it */
+#include "night_frames.inc"   /* --night-frames <prefix> (0.4.5, the cheaper night light: every frame's hash, before and after a cut) */
 #include "sh_trap_test.inc"      /* --selftest-sh-trap, --selftest-sh-pellet-turn (0.4.4, #help 11-29): the seahorse stuck between two pieces; the pellet turn */
 static int selftest_stack(const char *prefix) {
     const size_t FB = (size_t)TANK_W * TANK_H;
@@ -17503,6 +18699,66 @@ static int selftest_floor(const char *prefix) {
     return 0;
 }
 
+#ifndef TANK_P4
+/* (0.4.5) the pocket boards' frame loop for --selftest-octo-den-move a2: two buffers, the scene put back under what each frame
+   touched (render_restore_touched), as --selftest-restore - each frame held against the same frame drawn fresh on a whole copy of
+   the scene (the octopus's picture held for it: the one the frame drew) */
+extern void octopus_debug_hold_picture(int on);
+static uint16_t odg_fb[2][TANK_W * TANK_H], odg_ref[TANK_W * TANK_H]; static uint32_t odg_t[2][RENDER_DIRTY_WORDS], odg_scr[RENDER_DIRTY_WORDS];
+static int odg_cur; static bool odg_pend[2]; static unsigned odg_ep[2]; static bool odg_break_now;
+static int odg_frame(void) {
+    tank_tick(&tank, 0.04f, advisor_rules);
+    uint16_t *b = odg_fb[odg_cur];
+    if (odg_pend[odg_cur]) { render_fb_primed(b, odg_ep[odg_cur]); odg_pend[odg_cur] = false; }
+    render_set_touched_mask(odg_t[odg_cur]);
+    extern void render_debug_boxes(bool save); render_debug_boxes(true);   /* (SWIM DEPTH's last-frame boxes: the same for the frame and its reference, as tl_frame) */
+    render_tank(&tank, b, TANK_W); if (setup_active()) render_setup(&tank, b, TANK_W, tank.clock);
+    render_debug_boxes(false);
+    unsigned sep; const uint16_t *scene = render_scene_buf(&sep);
+    memcpy(odg_ref, scene, sizeof odg_ref); render_fb_primed(odg_ref, sep); render_set_touched_mask(odg_scr);
+    octopus_debug_hold_picture(1); render_tank(&tank, odg_ref, TANK_W); if (setup_active()) render_setup(&tank, odg_ref, TANK_W, tank.clock); octopus_debug_hold_picture(0);
+    int n = 0, x0 = TANK_W, y0 = TANK_H, x1 = -1, y1 = -1;
+    for (int i = 0; i < TANK_W * TANK_H; i++) if (b[i] != odg_ref[i]) { n++; const int x = i % TANK_W, y = i / TANK_W; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+    if (n && getenv("ODG_SAY")) printf("  odg: %d px in x %d..%d y %d..%d (octopus x %.0f, den %d inn %.2f)\n", n, x0, x1, y0, y1, (double)octopus_x(), octopus_den_item(), (double)octopus_inn());
+    if (n && getenv("ODG_SHOT")) { char p2[300]; snprintf(p2, sizeof p2, "%s_fb.ppm", getenv("ODG_SHOT")); write_ppm(p2, b); snprintf(p2, sizeof p2, "%s_ref.ppm", getenv("ODG_SHOT")); write_ppm(p2, odg_ref); }
+    if (odg_break_now) { odg_break_now = false; odg_ep[odg_cur] = sep; odg_pend[odg_cur] = true; odg_cur ^= 1; return n; }   /* (ODG_BREAK, the check's own control: the buffer
+                                                  said to hold the scene with nothing put back - this frame's pixels left under the next) */
+    odg_ep[odg_cur] = render_restore_touched(b, odg_t[odg_cur]); odg_pend[odg_cur] = true; odg_cur ^= 1;
+    return n;
+}
+#define ODM_FRAME(what) odg_frame()
+static int odm_ghost_run(int k, int g, int drag) {
+    uint16_t *fb = od_stage(k, g);
+    memset(odg_pend, 0, sizeof odg_pend); odg_cur = 0;
+
+    const int item = OD_CASE[k].item, z = OD_CASE[k].z; (void)z;
+    const char *how = drag ? "dragged" : "moved";
+    if (!odm_in(fb, OD_CASE[k].name, g)) return 1;
+    for (int i = 0; i < 400; i++) { tank_tick(&tank, 0.04f, advisor_rules); render_tank(&tank, fb, TANK_W); }   /* (at rest: a picture 6 a second) */
+    const float x0 = tank_decor_x(&tank, item), dir = x0 + 80.0f < OCTO_XHI - 40.0f ? 1.0f : -1.0f;
+    int bad = 0, worst = 0, frames = 0; float moved = 0;
+    for (int f = 0; f < 70; f++) {
+        if (!drag && f == 10) { tank_decor_set(&tank, item, x0 + 80.0f * dir, tank_decor_z(&tank, item)); odg_break_now = getenv("ODG_BREAK") != NULL; }
+        if (drag) {
+            if (f == 5) setup_begin_place(&tank, item);
+            const float fx = x0 + dir * 4.0f * (f - 10);              /* (a finger on the floor at the piece, then 4 px a frame for 20 frames) */
+            if (f >= 10 && f <= 30) setup_touch(&tank, fx, TANK_H - 20.0f, true);
+            else if (f == 31) setup_touch(&tank, fx, TANK_H - 20.0f, false);
+            if (f == 50) setup_cancel(&tank);   /* (the page put away: the piece stays where it was dragged? cancel puts it back - a second move) */
+        }
+        const int n = ODM_FRAME(drag ? "a drag" : "a move");
+        if (n && getenv("ODG_SAY")) printf("  odg: frame %d (piece at %.0f)\n", f, (double)tank_decor_x(&tank, item));
+        frames++; if (n) { bad++; if (n > worst) worst = n; }
+        const float m = fabsf(tank_decor_x(&tank, item) - x0); if (m > moved) moved = m;
+    }
+    printf("octo-den-move a2 %s size %d: the piece %s (%.0f px at most), %d frames by the board's loop: %d with pixels not the frame's (worst %d)\n",
+           OD_CASE[k].name, g, how, (double)moved, frames, bad, worst);
+    if (moved < 40.0f) { printf("FAIL: octo-den-move a2 %s size %d: the piece was not %s (%.0f px) - the test sees nothing\n", OD_CASE[k].name, g, how, (double)moved); return 1; }
+    if (bad) { printf("FAIL: octo-den-move a2 %s size %d: the piece %s with the octopus inside: %d frames left pixels that are not the frame's (worst %d)\n", OD_CASE[k].name, g, how, bad, worst); return 1; }
+    return 0;
+}
+#undef ODM_FRAME
+#endif
 /* --selftest-restore (2026-10-23): the firmware's frame loop keeps a TOUCHED
  * mask per framebuffer and, once a frame has left the wire, copies only the
  * words it wrote back from the scene (render_restore_touched) instead of the
@@ -18964,10 +20220,13 @@ static int selftest_shop(void) {
                 { int s4 = 0; while (!(tank.sh_mode == SH_PERCH && tank.sh_akind == SH_ANCHOR_POST && (tank.sh_front || fabsf(tank.sh_x - (tank_decor_x(&tank, 2) + 39)) < 0.5f)) && s4 < 60) { SHOP_TICK(60); s4++; }
                   if (tank.sh_mode != SH_PERCH || tank.sh_akind != SH_ANCHOR_POST || tank.sh_aitem != 2) { printf("FAIL: the castle in front: not on a tower (mode %d kind %d item %d)\n", tank.sh_mode, tank.sh_akind, tank.sh_aitem); return 1; }
                   bool rear = fabsf(tank.sh_x - (tank_decor_x(&tank, 2) + 39)) < 0.5f;
-                  if (tank.sh_front != !rear) { printf("FAIL: the castle in front: on %s tower but front lane %d\n", rear ? "the rear" : "a front", tank.sh_front); return 1; }
+                  if (!tank.sh_front) { printf("FAIL: the castle in front: on %s tower but front lane %d\n", rear ? "the rear" : "a front", tank.sh_front); return 1; }   /* (every tower
+                                                                         in the castle's lane, the rear one too - THE PIECE'S STACK, 0.4, --selftest-seahorse-post; this
+                                                                         line asked the rear tower for 0.3.9.6's back lane, and passed only while the stream never landed
+                                                                         there: 0.4.5's share draw moved it onto the rear tower) */
                   printf("selftest-shop: seahorse: the castle IN FRONT -> %s tower after %d s, %s lane\n", rear ? "its rear" : "a front", s4, tank.sh_front ? "the FRONT" : "the fish"); px0 = tank.sh_x;
                   tank.sh_stay = 0.5f; SHOP_TICK(60 * 8);                 /* its stay over: another tower (any depth now) */
-                  if (tank.sh_mode != SH_PERCH || tank.sh_akind != SH_ANCHOR_POST || tank.sh_aitem != 2) { printf("FAIL: its stay over on the front castle: not on another tower (mode %d kind %d)\n", tank.sh_mode, tank.sh_akind); return 1; }
+                  if (tank.sh_mode != SH_PERCH || tank.sh_akind != SH_ANCHOR_POST || tank.sh_aitem != 2) { printf("FAIL: its stay over on the front castle: not on another tower (mode %d kind %d item %d, at %.0f,%.0f, to %.0f,%.0f from %.0f,%.0f)\n", tank.sh_mode, tank.sh_akind, tank.sh_aitem, tank.sh_x, tank.sh_y, tank.sh_tx, tank.sh_ty, px0, py0); return 1; }
                   /* a coral IN FRONT (its default) alone: its trunk, in the front lane */
                   tank.sd_unlocks &= ~SD_ITEM_CASTLE; tank.sd_unlocks |= SD_ITEM_CORAL; tank_coral_place(&tank); tank_decor_set(&tank, 3, (TANK_FX0 + TANK_FX1) / 2, DECOR_Z_FRONT); tank.coral_growth = 1.0f;
                   s4 = 0; while (!(tank.sh_mode == SH_PERCH && tank.sh_akind == SH_ANCHOR_POST && tank.sh_aitem == 3) && s4 < 60) { SHOP_TICK(60); s4++; }
@@ -21991,20 +23250,29 @@ static bool vo_read(int fd, void *buf, size_t n) { char *p = buf; while (n) { ss
 /* (0.4.4 THE NIGHT LIGHTS, variant B - docs/night-lights.md: retaken in all four worlds, after the review of tree-044 put the lone
    lantern back to 0.4.3's but for the animals' touch and the frond spans. The scenarios with the lantern lit - night, switch,
    trim-night, background - moved; day, trim and night-nolamp (the lantern hidden) are the old tables' byte for byte) */
+/* (0.4.5 helpforum-045, the bubble column's stone behind every piece: retaken in all four worlds. The staging's pumpkin BEHIND stands over
+   its stone; with the stone drawn under the pieces IN FRONT only (render_debug_airstone_front_only) these frames are the old tables' byte
+   for byte, and every frame of the seven scenarios, both ways of baking, differs from them only inside the stone's 27 x 15 box, the same
+   in both: rect 94 px a frame, round up to 94, watch up to 94, square 93 - git log has the counts) */
 #if defined(TANK_SQUARE)                            /* MEDIUM's --gfx-hash on main (8efc9c4), the Mac's: the frames' end, between frames (0.4.3: taken again with the castle's den and lights, as GFX_GOLD) */
-static const uint32_t VO_GOLD_MED[2][GFX_HASH_N] = { { 0xb19c2254, 0x4c9c3afc, 0x799055d3, 0x5e9c831b, 0xb6f5dce0, 0xd2a96f56, 0xfbbfa564 }, { 0xb19c2254, 0x4c9c3afc, 0x799055d3, 0x5e9c831b, 0xf80f7fee, 0x74cd2e4d, 0x3de42892 } };
+static const uint32_t VO_GOLD_MED[2][GFX_HASH_N] = { { 0x1ed45563, 0x5a2be9de, 0x111cde25, 0x3d1cdb97, 0x6e6bf88b, 0x1d966dab, 0x1abc5571 }, { 0x1ed45563, 0x5a2be9de, 0x111cde25, 0x3d1cdb97, 0x0d532719, 0x2a5783c4, 0x4bdd2677 } };
 #elif defined(TANK_WATCH)
-static const uint32_t VO_GOLD_MED[2][GFX_HASH_N] = { { 0x15491f29, 0xc498280c, 0xb77822fc, 0xfe35ecaf, 0xe9a88c3f, 0xbe08c5f3, 0x895de2c6 }, { 0x15491f29, 0xc498280c, 0xb77822fc, 0xfe35ecaf, 0xde97a153, 0xa38a1e95, 0xb46974bf } };
+static const uint32_t VO_GOLD_MED[2][GFX_HASH_N] = { { 0x5cff81ab, 0xf703fff1, 0x77c8e33a, 0x95e75be7, 0x4b9d904b, 0xb87039ff, 0x453da511 }, { 0x5cff81ab, 0xf703fff1, 0x77c8e33a, 0x95e75be7, 0x7a2f7e27, 0xc266bd0d, 0xeb1553b4 } };
 #elif defined(TANK_ROUND)
-static const uint32_t VO_GOLD_MED[2][GFX_HASH_N] = { { 0x8a191591, 0x19e5d559, 0x86bf2c56, 0x65d0a439, 0x6ed26827, 0xe9f26cfe, 0xa972ba54 }, { 0x8a191591, 0x19e5d559, 0x86bf2c56, 0x65d0a439, 0x66cea73b, 0xd6276aa2, 0xb3e5355a } };
+static const uint32_t VO_GOLD_MED[2][GFX_HASH_N] = { { 0xa5c0738e, 0xd85202b6, 0xb45eebfe, 0x9a955562, 0x2afb4258, 0xcdc04180, 0xda8ec833 }, { 0xa5c0738e, 0xd85202b6, 0xb45eebfe, 0x9a955562, 0x570d647c, 0x2e02752c, 0x9e880019 } };
 #else
-static const uint32_t VO_GOLD_MED[2][GFX_HASH_N] = { { 0xc40a2356, 0x15f53a56, 0xe75fcb11, 0xaf124129, 0x4ecf615c, 0xeceaa37e, 0x51ffc3af }, { 0xc40a2356, 0x15f53a56, 0xe75fcb11, 0xaf124129, 0xc8fae604, 0x519b0654, 0x98476dc6 } };
+static const uint32_t VO_GOLD_MED[2][GFX_HASH_N] = { { 0xa0d78ae2, 0x33e38cf6, 0x0c454dbd, 0xcdcb7730, 0x03f95837, 0x70dd167d, 0xd940e99f }, { 0xa0d78ae2, 0x33e38cf6, 0x0c454dbd, 0xcdcb7730, 0x936df707, 0x74e06db7, 0xb4f5f7ca } };
 #endif
 #endif
+void tank_debug_sh_seen_old(bool on);              /* (tank.c, the sim only: every seahorse hold offered, as 8e03d6fd had it) */
 static int selftest_vignette_off(void) {
     tank_debug_nod_old(true);                      /* (THE NOD: likewise, the body's pitch as it was drawn when they were recorded) */
     tank_debug_look_old(true);                     /* (THE LOOK BACK, SIDE-ON: its frames were recorded with the fish swimming as before it - what is
                                                       compared here is the drawing; the swim's own change is --selftest-look-once's and -oldfish's) */
+    tank_debug_sh_seen_old(true);                  /* (THE SEAHORSE IN SIGHT, 0.4.5 audit E: its frames were recorded with every hold offered. gfx_stage's
+                                                      castle IN FRONT now refuses leaves behind it, so sh_pick scores fewer holds and draws fewer random
+                                                      numbers: the seahorse takes the same leaf, but the tank's stream shifts and every scene moves. The
+                                                      drawing is unchanged; the rule's own test is --selftest-sh-seen) */
     static uint16_t fr[3][3][TANK_W * TANK_H];      /* [mode][day, night, background] */
     static const char *const LV[4] = { "", "LOW", "MEDIUM", "HIGH" }, *const SCN[3] = { "by day", "by night, the lantern lit", "on a new background" };
     int fails = 0;
@@ -22107,35 +23375,40 @@ static int gfx_hash(int argc, char **argv, int a0) { uint32_t out[GFX_HASH_N]; g
 /* (0.4.4 THE NIGHT LIGHTS, variant B - docs/night-lights.md: retaken in all four worlds, after the review of tree-044 put the lone
    lantern back to 0.4.3's but for the animals' touch and the frond spans. The scenarios with the lantern lit - night, switch,
    trim-night, background - moved; day, trim and night-nolamp (the lantern hidden) are the old tables' byte for byte) */
+/* (0.4.5 helpforum-045: HIGH and LOW retaken in all four worlds for the same stone, with the same proof as VO_GOLD_MED's above) */
 #if defined(TANK_SQUARE)
 static const uint32_t GFX_GOLD[4][GFX_HASH_N] = {   /* HIGH frames' end, HIGH between frames, LOW frames' end, LOW between frames */
-    { 0x294d649f, 0x15cc3e4e, 0xfbcfcdaa, 0x3c36028e, 0xc7bd322d, 0x8a955cd0, 0x550b460c },
-    { 0x294d649f, 0x15cc3e4e, 0xfbcfcdaa, 0x3c36028e, 0x8fc8626a, 0x2eae8f02, 0xb24c0c08 },
-    { 0xa13638ea, 0x99c3aeae, 0xf6e71870, 0xa15d320e, 0x8d58b3f7, 0x36fe1027, 0x2ce13588 },
-    { 0xa13638ea, 0xb86c2b0b, 0xb5129df9, 0xf336bedb, 0x9ad9f6d0, 0x370aec1c, 0x70e8bc7b } };
+    { 0x2d7bff28, 0xe398d404, 0xd6625dbc, 0x9698e6ef, 0x4a92de2e, 0xbe6d60d4, 0x83a01a08 },
+    { 0x2d7bff28, 0xe398d404, 0xd6625dbc, 0x9698e6ef, 0xd7682395, 0xd2225666, 0xdb584ed8 },
+    { 0x035c28a5, 0xa0729ef8, 0xc44ce1de, 0xd691be1e, 0x04056cfc, 0x001295f6, 0x31aebe25 },
+    { 0x035c28a5, 0x2695d38d, 0x82ca4afb, 0xde6d059b, 0x9f0e5d77, 0xb2ca5501, 0xf9831c6a } };
 #elif defined(TANK_WATCH)
 static const uint32_t GFX_GOLD[4][GFX_HASH_N] = {
-    { 0xb433b951, 0x9549c72e, 0xd7d84455, 0xf4644f18, 0x189f0305, 0x24b17442, 0xa8018421 },
-    { 0xb433b951, 0x9549c72e, 0xd7d84455, 0xf4644f18, 0x530da134, 0xb86a1e62, 0x23ca9681 },
-    { 0x03ae8a75, 0xd04828d1, 0x63bd0343, 0x6dd7c7d2, 0xc80fc18e, 0xaf941250, 0xcd584c62 },
-    { 0x03ae8a75, 0x7c3fcf44, 0xa66b437e, 0xb0da5caf, 0x18899089, 0xf488d3f3, 0xdda8230d } };
+    { 0xb2a4f693, 0x3ca5c1eb, 0x66dc141f, 0x1e47ef5f, 0x96c0e761, 0xa4220c5d, 0xf544393d },
+    { 0xb2a4f693, 0x3ca5c1eb, 0x66dc141f, 0x1e47ef5f, 0x42f45f24, 0xcfe674c9, 0xc56bb4a1 },
+    { 0x73a158f3, 0x465bf180, 0x518fcab1, 0x236e1966, 0x6faf4072, 0x7ea7717c, 0xb063cf8d },
+    { 0x73a158f3, 0xc3dfca99, 0xeeda68e8, 0x058efb4f, 0x55ea22c5, 0x07e65ecf, 0xb75bb486 } };
 #elif defined(TANK_ROUND)
 static const uint32_t GFX_GOLD[4][GFX_HASH_N] = {
-    { 0x68587961, 0x143ddebb, 0x720d3538, 0x0f18445b, 0x968046d1, 0x4221c388, 0xd000bc49 },
-    { 0x68587961, 0x143ddebb, 0x720d3538, 0x0f18445b, 0x5af5b76d, 0xf03cf7d9, 0x629698cd },
-    { 0x57f7fe6a, 0xfc05264f, 0xa320057e, 0xbc1eb639, 0xa9660fe4, 0x610e94f8, 0x693b2167 },
-    { 0x57f7fe6a, 0x05c9aa62, 0x878b017f, 0xb8573d88, 0xca8f5beb, 0x228a5677, 0xb633dc44 } };
+    { 0x65c3088e, 0x606b1550, 0x3ceed304, 0xe8a6a965, 0x372c2922, 0x0c4e6da2, 0x4f764afb },
+    { 0x65c3088e, 0x606b1550, 0x3ceed304, 0xe8a6a965, 0x5ecd1c9e, 0xc768dd8b, 0x8ef4ae77 },
+    { 0x8090b025, 0x39ecef04, 0x6e9df32e, 0x6fa8d01a, 0x2174180b, 0x2404b9aa, 0xd251b6b4 },
+    { 0x8090b025, 0x582b5cb9, 0x952b7cc7, 0x5281b34b, 0xce777a44, 0x7227397d, 0xe07c6323 } };
 #else
 static const uint32_t GFX_GOLD[4][GFX_HASH_N] = {
-    { 0x6fab8b7d, 0x6833ed74, 0xc6293cb0, 0xea846709, 0x99ff8189, 0x93130596, 0xed38c6c5 },
-    { 0x6fab8b7d, 0x6833ed74, 0xc6293cb0, 0xea846709, 0x52eafa6b, 0xe26c35f3, 0x66670b08 },
-    { 0xd7343ac8, 0x1044ba89, 0x24869ee1, 0x4c8410e8, 0x1b1942e9, 0x90bff482, 0x00618c3b },
-    { 0xd7343ac8, 0x7bb8d470, 0x04916de4, 0x343d8c55, 0x107818de, 0x6f2a3281, 0xad7d8878 } };
+    { 0x1034c4dd, 0x1f440cd4, 0x03119e9c, 0x769927a6, 0xf9f3205a, 0xcb3bb5b7, 0x65d2a01b },
+    { 0x1034c4dd, 0x1f440cd4, 0x03119e9c, 0x769927a6, 0x78fe434c, 0x7f8ddc7e, 0xc53f81ce },
+    { 0x5865b114, 0x5e7f12f9, 0x2daa97b1, 0x299e4785, 0x7f9bdf2a, 0x7e317ec9, 0xa37fd7d3 },
+    { 0x5865b114, 0x96fef484, 0x6ccf7b18, 0x943d7460, 0x8ee53ef1, 0xa64a27d6, 0xadbad4d0 } };
 #endif
 static int selftest_gfx_high(void) {
     tank_debug_nod_old(true);                      /* (THE NOD: likewise, the body's pitch as it was drawn when they were recorded) */
     tank_debug_look_old(true);                     /* (THE LOOK BACK, SIDE-ON: its frames were recorded with the fish swimming as before it - what is
                                                       compared here is the drawing; the swim's own change is --selftest-look-once's and -oldfish's) */
+    tank_debug_sh_seen_old(true);                  /* (THE SEAHORSE IN SIGHT, 0.4.5 audit E: its frames were recorded with every hold offered. gfx_stage's
+                                                      castle IN FRONT now refuses leaves behind it, so sh_pick scores fewer holds and draws fewer random
+                                                      numbers: the seahorse takes the same leaf, but the tank's stream shifts and every scene moves. The
+                                                      drawing is unchanged; the rule's own test is --selftest-sh-seen) */
     render_debug_gaze_still(true);                 /* (0.4.3 MOVING EYES: the golden frames' fish looked nowhere) */
     static const char *RUN[6] = { "HIGH, bakes at the frames' end", "HIGH, bakes between frames", "LOW, bakes at the frames' end", "LOW, bakes between frames",
                                   "HIGH after a HIGH day and night", "HIGH after a MEDIUM day and night" };
@@ -23547,6 +24820,7 @@ static void tl_link_draw(uint16_t *fb) {
     render_link_drift(&tl_lv, fb, TANK_W, tank.clock);
 }
 static unsigned tl_fb_ep[2] = { ~0u, ~0u };
+static bool tl_octo_hold, tl_skip_restore;                         /* (--selftest-octo-den-move a2: the reference drawn with the octopus's picture held - the one the frame drew) */
 static int tl_probe = -1, tl_probe_mode = -1; static long tl_probe_bad; static int tl_probe_frames;   /* (--selftest-dep-room: the reference drawn with this much room; what differed) */
 static void tl_page_draw(uint16_t *fb) {
     if (tl_page == TL_PG_KEEPER) render_milestones(&tank, fb, TANK_W);
@@ -23557,7 +24831,7 @@ static void tl_page_draw(uint16_t *fb) {
 }
 static bool tl_page_dry(void) { return tl_page != TL_PG_NONE && render_page_dry_ok(tl_page == TL_PG_KEEPER || tl_page == TL_PG_SHOP || tl_page == TL_PG_SETTINGS || tl_page == TL_PG_VISITORS || tl_page == TL_PG_UPDATES); }   /* (main.c's rule) */
 /* the bench (--selftest-linkpage): the CPU time of the frame under test's tank and of LINK's drawing, on this Mac */
-static double tl_ns_tank, tl_ns_link;
+static double tl_ns_tank, tl_ns_link, tl_ns_card;   /* (+ the card's: --card-bench, 0.4.5) */
 static double tl_now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1e9 + ts.tv_nsec; }
 static double tl_draw_us;
 static uint16_t *tl_zref;                          /* (the reference's own zoom frame: the reveal's held one is left alone - setup_debug_zoom_buf) */
@@ -23581,7 +24855,7 @@ static void tl_draw(uint16_t *fb, bool real) {    /* main.c's frame, in its orde
         if (real) tl_ns_tank += tl_now_ns() - b0;
         render_sd_toast(&tank, fb, TANK_W);
     }
-    if (sel >= 0) render_stats_card(&tank, sel, fb, TANK_W);
+    if (sel >= 0) { const double b0 = tl_now_ns(); render_stats_card(&tank, sel, fb, TANK_W); if (real) tl_ns_card += tl_now_ns() - b0; }
     if (!page && !setup_active() && !tl_confirm) render_tool_chip(&tank, sel, fb, TANK_W);
     if (!page && !setup_active() && !tl_confirm) { const double b0 = tl_now_ns(); tl_link_draw(fb); if (real) tl_ns_link += tl_now_ns() - b0; }
     if (!page) { const notice_t *nt = notice_current();
@@ -23640,7 +24914,7 @@ static int tl_frame(const char *what) {
        device does while the next frame is drawn - into the other buffer, so done here at once it reads the same) */
     unsigned ep; const uint16_t *scene = render_scene_buf(&ep);
     if (page) tl_fb_ep[0] = tl_fb_ep[1] = ~0u;
-    else if (scene) { p4_tiles_restore(next, scene, tl_fb_ep[tl_cur ^ 1] != ep, &tl_ops); tl_fb_ep[tl_cur ^ 1] = ep; render_fb_primed(next, ep); }
+    else if (scene && !tl_skip_restore) { p4_tiles_restore(next, scene, tl_fb_ep[tl_cur ^ 1] != ep, &tl_ops); tl_fb_ep[tl_cur ^ 1] = ep; render_fb_primed(next, ep); }
     tl_src = fb; tl_on_glass ^= 1;                /* display_port_flush: into the buffer that is not on the glass, then it is */
     p4_tiles_flush(tl_on_glass, false, &tl_ops);
     /* the reference: the same frame, whole, into a buffer nothing was ever put back into */
@@ -23648,7 +24922,7 @@ static int tl_frame(const char *what) {
     extern void render_debug_page_whole(bool on);
     extern void render_debug_dep_room(int px);
     if (tl_probe >= 0) render_debug_dep_room(tl_probe);
-    if (!ref_first) { render_debug_boxes(false); render_debug_p4_dep_tiles(false); render_debug_page_whole(true); tl_draw(tl_ref, false); render_debug_page_whole(false); render_debug_p4_dep_tiles(true); }   /* (the reference: SWIM DEPTH's masks whole, and the keeper page whole - its kept frames left to the two buffers under test) */
+    if (!ref_first) { extern void octopus_debug_hold_picture(int); if (tl_octo_hold) octopus_debug_hold_picture(1); render_debug_boxes(false); render_debug_p4_dep_tiles(false); render_debug_page_whole(true); tl_draw(tl_ref, false); octopus_debug_hold_picture(0); render_debug_page_whole(false); render_debug_p4_dep_tiles(true); }   /* (the reference: SWIM DEPTH's masks whole, and the keeper page whole - its kept frames left to the two buffers under test) */
     if (!page && scene) render_fb_primed(next, ep);       /* (the reference render spent the priming) */
     const uint16_t *glass = tl_dsi[tl_on_glass];
     int bad = 0, bx = -1, by = -1;
@@ -23676,6 +24950,47 @@ static int tl_frame(const char *what) {
     return 0;
 }
 #define TL_RUN(what, n) do { for (int k_ = 0; k_ < (n); k_++) if (tl_frame(what)) return 1; } while (0)
+/* (0.4.5) the big screens' frame loop for --selftest-octo-den-move a2: the tiles test's own (tl_frame: the port's bookkeeping, the
+   glass held against a whole render of the same frame; the octopus's picture held for that render) */
+static bool odg_break_now;
+static int odg_frame_big(const char *what) {
+    tl_skip_restore = odg_break_now; odg_break_now = false;   /* (ODG_BREAK, the check's own control: the scene NOT put back into the next buffer this frame) */
+    tl_octo_hold = true; const int r = tl_frame(what); tl_octo_hold = false; tl_skip_restore = false; return r ? 1 : 0;
+}
+#define ODM_FRAME(what) odg_frame_big(what)
+static int odm_ghost_run(int k, int g, int drag) {
+    uint16_t *fb = od_stage(k, g);
+    if (!tl_ref) { for (int i = 0; i < 2; i++) { tl_fb[i] = calloc(TANK_W * TANK_H, 2); tl_dsi[i] = calloc(TANK_W * TANK_H, 2); } tl_ref = calloc(TANK_W * TANK_H, 2); }
+    { static uint32_t tmask[RENDER_DIRTY_WORDS]; render_set_touched_mask(tmask); }
+    for (int i = 0; i < 3; i++) (void)tl_frame("the stage, whole");   /* (the glass caught up with the new stage: the scene baked again) */
+
+    const int item = OD_CASE[k].item, z = OD_CASE[k].z; (void)z;
+    const char *how = drag ? "dragged" : "moved";
+    if (!odm_in(fb, OD_CASE[k].name, g)) return 1;
+    for (int i = 0; i < 400; i++) { tank_tick(&tank, 0.04f, advisor_rules); render_tank(&tank, fb, TANK_W); }   /* (at rest: a picture 6 a second) */
+    const float x0 = tank_decor_x(&tank, item), dir = x0 + 80.0f < OCTO_XHI - 40.0f ? 1.0f : -1.0f;
+    int bad = 0, worst = 0, frames = 0; float moved = 0;
+    for (int f = 0; f < 70; f++) {
+        if (!drag && f == 10) { tank_decor_set(&tank, item, x0 + 80.0f * dir, tank_decor_z(&tank, item)); odg_break_now = getenv("ODG_BREAK") != NULL; }
+        if (drag) {
+            if (f == 5) setup_begin_place(&tank, item);
+            const float fx = x0 + dir * 4.0f * (f - 10);              /* (a finger on the floor at the piece, then 4 px a frame for 20 frames) */
+            if (f >= 10 && f <= 30) setup_touch(&tank, fx, TANK_H - 20.0f, true);
+            else if (f == 31) setup_touch(&tank, fx, TANK_H - 20.0f, false);
+            if (f == 50) setup_cancel(&tank);   /* (the page put away: the piece stays where it was dragged? cancel puts it back - a second move) */
+        }
+        const int n = ODM_FRAME(drag ? "a drag" : "a move");
+        if (n && getenv("ODG_SAY")) printf("  odg: frame %d (piece at %.0f)\n", f, (double)tank_decor_x(&tank, item));
+        frames++; if (n) { bad++; if (n > worst) worst = n; }
+        const float m = fabsf(tank_decor_x(&tank, item) - x0); if (m > moved) moved = m;
+    }
+    printf("octo-den-move a2 %s size %d: the piece %s (%.0f px at most), %d frames by the board's loop: %d with pixels not the frame's (worst %d)\n",
+           OD_CASE[k].name, g, how, (double)moved, frames, bad, worst);
+    if (moved < 40.0f) { printf("FAIL: octo-den-move a2 %s size %d: the piece was not %s (%.0f px) - the test sees nothing\n", OD_CASE[k].name, g, how, (double)moved); return 1; }
+    if (bad) { printf("FAIL: octo-den-move a2 %s size %d: the piece %s with the octopus inside: %d frames left pixels that are not the frame's (worst %d)\n", OD_CASE[k].name, g, how, bad, worst); return 1; }
+    return 0;
+}
+#undef ODM_FRAME
 /* --selftest-dep-room (0.4.3, A FRAME'S TRAVEL): a fish BEHIND and THROUGH the grass carried along a bed at so many px
    a frame, each frame held against the same frame drawn with room to spare (64 px). With the old flat 8 px the fish's
    leading edge shows before the fronds once it travels past 8 (the control: it must differ); with the rule, never */
@@ -23946,6 +25261,242 @@ static int selftest_tiles(bool everything) {
     printf("selftest-tiles: OK - %d frames, the glass the frame's own pixel for pixel through every overlay coming, moving and leaving%s; %u tiles turned, %u spared\n",
            tl_frames, everything ? " (the OLD rule: everything under any overlay)" : "", s_turned, s_spared);
     return 0;
+}
+/* --card-bench (0.4.5, the fish card's frame rate on the big screens): the tiles test's frame (the port's own bookkeeping,
+   the glass held against a whole render every frame) with a fish's card up and without, on a settled tank. Per frame: the
+   host time of render_tank and of render_stats_card (the frame the card's cache is redrawn apart), and the port's tiles -
+   turned, spared, put back. A host time says how the work splits, not what the board's chip and PSRAM take. */
+static int card_bench(void) {
+    setenv("POCKET_TANK_SAVE", "/tmp/pocket-tank-cardbench.sav", 1);
+    (void)system("rm -f /tmp/pocket-tank-cardbench.sav");
+    for (int i = 0; i < 2; i++) { tl_fb[i] = calloc(TANK_W * TANK_H, 2); tl_dsi[i] = calloc(TANK_W * TANK_H, 2); }
+    tl_ref = calloc(TANK_W * TANK_H, 2);
+    static uint16_t scene[TANK_W * TANK_H];
+    render_set_scene_cache(scene); render_set_vignette_cache(vig_buf); render_set_card_cache(card_buf); render_set_dirty_mask(dirty_buf);
+    { static uint32_t tmask[RENDER_DIRTY_WORDS]; render_set_touched_mask(tmask); }
+    tank_init(&tank, 77); progression_boot(&tank); progression_setup_done(&tank); notice_sync(&tank);
+    (void)progression_sd_take_award();
+    for (int k = 0; k < 60; k++) if (tl_frame("settling")) return 1;
+    const int N = getenv("CB_FRAMES") ? atoi(getenv("CB_FRAMES")) : 500;
+    uint32_t cb_hash = 2166136261u;
+    double cb_kind_ns[3] = { 0 }; int cb_kind_n[3] = { 0 };
+    const bool cb_async = getenv("PT_NK_ASYNC") && *getenv("PT_NK_ASYNC") == '1'; int cb_slices = 0; double cb_slice_ns = 0;
+#if RENDER_CARD2X
+    render_side_keep_async(cb_async);
+#endif
+    const int passes = getenv("CB_TOGGLE") ? 3 : 2;
+    const int cb_every = getenv("CB_TOGGLE") && atoi(getenv("CB_TOGGLE")) > 1 ? atoi(getenv("CB_TOGGLE")) : 1;   /* (CB_TOGGLE=n: a new look every n frames) */   /* (CB_TOGGLE=1: a third pass, the tool in hand changed every frame - every frame a new look) */
+    for (int pass = 0; pass < passes; pass++) {
+        tl_sel = pass ? 0 : -1;
+        for (int k = 0; k < 30; k++) if (tl_frame("warm")) return 1;
+        double tank_ns = 0, card_ns = 0, card_max = 0; int spikes = 0; double spike_ns = 0;
+        unsigned t0 = s_turned, sp0 = s_spared, r0 = s_restored;
+        for (int k = 0; k < N; k++) {
+            tl_ns_tank = tl_ns_card = 0;
+            if (pass == 2) tank_set_tool(&tank, ((k / cb_every) & 1) ? TOOL_SPONGE : TOOL_HAND);
+#if RENDER_CARD2X
+            unsigned nb0, nr0, nf0, nc0, nx0, nl0; render_side_keep_stats(&nb0, &nr0, &nf0); render_side_keep_checks(&nc0, &nx0, &nl0);
+#endif
+            if (tl_frame(pass ? "the card up" : "the tank alone")) return 1;
+#if RENDER_CARD2X
+            if (cb_async) { const double b0 = tl_now_ns(); while (render_side_keep_bake_slice(&tank)) cb_slices++; cb_slice_ns += tl_now_ns() - b0; }   /* (the board's bake task, between frames) */
+            { unsigned nb1, nr1, nf1, nc1, nx1, nl1; render_side_keep_stats(&nb1, &nr1, &nf1); render_side_keep_checks(&nc1, &nx1, &nl1);
+              const int kind = nb1 != nb0 ? 1 : nc1 != nc0 ? 2 : 0;   /* a frame that made a picture, one that checked it, an other */
+              cb_kind_ns[kind] += tl_ns_card; cb_kind_n[kind]++; }
+#endif
+            { const uint16_t *gl = tl_dsi[tl_on_glass]; for (int i = 0; i < TANK_W * TANK_H; i++) cb_hash = (cb_hash ^ gl[i]) * 16777619u; }   /* (the glass, every frame: kept and whole must agree) */
+            tank_ns += tl_ns_tank; card_ns += tl_ns_card;
+            if (tl_ns_card > card_max) card_max = tl_ns_card;
+            if (tl_ns_card > 0) { static double base = 0; if (k > 3 && tl_ns_card > 3 * (base > 0 ? base : tl_ns_card)) { spikes++; spike_ns += tl_ns_card; } else base = base > 0 ? 0.9 * base + 0.1 * tl_ns_card : tl_ns_card; }
+        }
+        printf("card-bench %s: %d frames | tank %.0f us | card %.0f us a frame (max %.0f; %d redraw frames, %.0f us each) | tiles a frame: turned %.1f spared %.1f put back %.1f\n",
+               pass == 2 ? "NEW LOOK" : pass ? "CARD UP " : "NO CARD ", N, tank_ns / N / 1e3, card_ns / N / 1e3, card_max / 1e3, spikes, spikes ? spike_ns / spikes / 1e3 : 0,
+               (double)(s_turned - t0) / N, (double)(s_spared - sp0) / N, (double)(s_restored - r0) / N);
+        if (pass) printf("card-bench   the card's us by frame: made a picture %.0f (x%d), checked one %.0f (x%d), others %.0f (x%d)\n",
+                         cb_kind_n[1] ? cb_kind_ns[1] / cb_kind_n[1] / 1e3 : 0, cb_kind_n[1], cb_kind_n[2] ? cb_kind_ns[2] / cb_kind_n[2] / 1e3 : 0, cb_kind_n[2],
+                         cb_kind_n[0] ? cb_kind_ns[0] / cb_kind_n[0] / 1e3 : 0, cb_kind_n[0]);
+        if (pass && cb_async) printf("card-bench   (the bake task between frames: %d slices, %.0f us each)\n", cb_slices, cb_slices ? cb_slice_ns / cb_slices / 1e3 : 0);
+        cb_slices = 0; cb_slice_ns = 0;
+        memset(cb_kind_ns, 0, sizeof cb_kind_ns); memset(cb_kind_n, 0, sizeof cb_kind_n);
+    }
+#if RENDER_CARD2X
+    { unsigned bb, rr, ff, ck, bad, rel; render_side_keep_stats(&bb, &rr, &ff); render_side_keep_checks(&ck, &bad, &rel);
+      printf("card-bench: the glass of every frame hashed 0x%08x | the toolbox and NEXT kept %u times (%u pictures built, %u looks refused, %u checks, %u failed)\n", cb_hash, ff, bb, rr, ck, bad); }
+#else
+    printf("card-bench: the glass of every frame hashed 0x%08x\n", cb_hash);
+#endif
+    printf("card-bench: OK (the glass held against a whole render every frame)\n");
+    return 0;
+}
+/* --selftest-side-keep (0.4.5, render.c THE CARD'S NEIGHBOURS KEPT): the toolbox and NEXT kept - shaded on their ground, their
+   face copied from a picture - against the same boxes drawn whole, pixel for pixel, over every value the shade can meet
+   in each channel (eight flat grounds), over noise and over a real tank frame, for every look they take: each tool in
+   hand, SELECTIVE BREEDING owned or not, GIVE's tile in each of its looks, NEXT lit and dim; at the build's card scale and
+   at 1x (PT_CARD2X=0). Fails too if a look was not kept (no win), or the kept path was not the one drawn.
+   CS_SHOTS=dir: the card over the tank, drawn whole and kept, written as before.ppm / after.ppm there. */
+extern void render_debug_give_look(int look);
+extern void render_card2x(int on);
+static bool gw_tight, gw_none; static int gw_refusals, gw_none_refusals;     /* (the give-way test: PSRAM with no room for a card's bake while the pictures are held) */
+static void *gw_alloc(size_t n) {
+    size_t held = 0; render_side_keep_held(&held);
+    if (gw_tight && n == (size_t)GIFT_CARD_W * GIFT_CARD_H * 2 && held) { gw_refusals++; return NULL; }
+    if (gw_none) { gw_none_refusals++; return NULL; }   /* (no room at all) */
+    return malloc(n);
+}
+static int selftest_side_keep(void) {
+#if !RENDER_CARD2X
+    printf("selftest-side-keep: SKIP - the big card is compiled out (RENDER_CARD2X 0): nothing kept\n"); return 0;
+#else
+    setenv("POCKET_TANK_SAVE", "/tmp/pocket-tank-sidekeep.sav", 1);
+    (void)system("rm -f /tmp/pocket-tank-sidekeep.sav");
+    for (int i = 0; i < 2; i++) { tl_fb[i] = calloc(TANK_W * TANK_H, 2); tl_dsi[i] = calloc(TANK_W * TANK_H, 2); }
+    tl_ref = calloc(TANK_W * TANK_H, 2);
+    static uint16_t scene[TANK_W * TANK_H];
+    render_set_scene_cache(scene); render_set_vignette_cache(vig_buf); render_set_card_cache(card_buf); render_set_dirty_mask(dirty_buf);
+    { static uint32_t tmask[RENDER_DIRTY_WORDS]; render_set_touched_mask(tmask); }
+    tank_init(&tank, 77); progression_boot(&tank); progression_setup_done(&tank); notice_sync(&tank);
+    (void)progression_sd_take_award();
+    for (int k = 0; k < 40; k++) if (tl_frame("settling")) return 1;
+    uint16_t *water = malloc(TANK_W * TANK_H * 2), *a = malloc(TANK_W * TANK_H * 2), *b = malloc(TANK_W * TANK_H * 2);
+    tl_sel = -1; if (tl_frame("the water")) return 1;
+    memcpy(water, tl_fb[tl_cur ^ 1], TANK_W * TANK_H * 2);          /* (the frame just drawn: a real tank under the card) */
+    if (getenv("CS_SHOTS")) {                                       /* the pictures: the card over the tank, whole and kept */
+        char p[512];
+        memcpy(b, water, TANK_W * TANK_H * 2); render_side_keep(0); render_overlay_begin(b); render_stats_card(&tank, 0, b, TANK_W);
+        memcpy(a, water, TANK_W * TANK_H * 2); render_side_keep(1); render_overlay_begin(a); render_stats_card(&tank, 0, a, TANK_W);
+        snprintf(p, sizeof p, "%s/before.ppm", getenv("CS_SHOTS")); write_ppm(p, b);
+        snprintf(p, sizeof p, "%s/after.ppm", getenv("CS_SHOTS")); write_ppm(p, a);
+        long d = 0; for (int i = 0; i < TANK_W * TANK_H; i++) d += a[i] != b[i];
+        printf("selftest-side-keep: shots in %s, %ld px differ\n", getenv("CS_SHOTS"), d);
+    }
+    unsigned b0, r0, f0; render_side_keep_stats(&b0, &r0, &f0);
+    int looks = 0, grounds = 0;
+    for (int async = 0; async < 2; async++) {         /* the render core's build, then the board's: the bake task's, between frames */
+    render_side_keep_async(async);
+    for (int big = 1; big >= 0; big--) {
+        render_card2x(big);
+        for (int breed = 0; breed < 2; breed++) {
+            if (breed) tank.sd_unlocks |= SD_ITEM_BREED; else tank.sd_unlocks &= ~SD_ITEM_BREED;
+            for (int tool = TOOL_HAND; tool <= TOOL_BREED; tool++) {
+                if (tool == TOOL_BREED && !breed) continue;
+                for (int give = -1; give <= 4; give++)
+                    for (int lone = 0; lone < 2; lone++) {
+                        tank.tool = tool; render_debug_give_look(give);
+                        const int nf = tank.n_fish; if (lone) tank.n_fish = 1;
+                        looks++;
+                        {   /* a frame orders the picture (drawn whole, the same pixels); then the bake task (async) makes and checks it */
+                            memcpy(a, water, TANK_W * TANK_H * 2); render_side_keep(1); render_overlay_begin(a); render_stats_card(&tank, 0, a, TANK_W);
+                            memcpy(b, water, TANK_W * TANK_H * 2); render_side_keep(0); render_overlay_begin(b); render_stats_card(&tank, 0, b, TANK_W); render_side_keep(1);
+                            for (int i = 0; i < TANK_W * TANK_H; i++) if (a[i] != b[i]) { printf("selftest-side-keep: FAIL - the ordering frame differs from drawn whole at (%d, %d)\n", i % TANK_W, i / TANK_W); return 1; }
+                            if (!async) for (int q = 0; q < 6; q++) {   /* (no bake task: a step a frame - a few more frames to be checked) */
+                                memcpy(a, water, TANK_W * TANK_H * 2); render_side_keep(1); render_overlay_begin(a); render_stats_card(&tank, 0, a, TANK_W);
+                                for (int i = 0; i < TANK_W * TANK_H; i++) if (a[i] != b[i]) { printf("selftest-side-keep: FAIL - a frame while the picture is made differs from drawn whole at (%d, %d)\n", i % TANK_W, i / TANK_W); return 1; }
+                            }
+                            if (async) {
+                                /* THE ORDER IS A COPY (the second review): the tank changed between the frame and the bake task's slices -
+                                   another tool in hand, one fish, GIVE in another look - must not reach the picture */
+                                const int tool0 = tank.tool, nf0 = tank.n_fish;
+                                tank.tool = tool == TOOL_HAND ? TOOL_SCISSORS : TOOL_HAND; tank.n_fish = lone ? nf : 1; render_debug_give_look(give == 3 ? 4 : 3);
+                                int sl = 0; while (render_side_keep_bake_slice(&tank)) if (++sl > 12) { printf("selftest-side-keep: FAIL - the bake task's slices never end\n"); return 1; }
+                                if (sl != 4 && sl != 8) { printf("selftest-side-keep: FAIL - %d bake slices for a look (4 a box: dark, runs, bright, compare)\n", sl); return 1; }
+                                tank.tool = tool0; tank.n_fish = nf0; render_debug_give_look(give);
+                            }
+                        }
+                        for (int gk = 0; gk < 10; gk++) {
+                            for (int i = 0; i < TANK_W * TANK_H; i++) {
+                                uint16_t v;
+                                if (gk < 8) { const int k = gk; v = (uint16_t)(((k & 3) * 8 + (i & 7)) << 11 | ((k * 8) + (i % 7)) << 5 | ((k & 3) * 8 + (i % 5))); }
+                                else if (gk == 8) v = (uint16_t)((uint32_t)i * 2654435761u >> 16);
+                                else v = water[i];
+                                a[i] = b[i] = gk < 9 ? FB_SWAP16(v) : v;
+                            }
+                            unsigned bb, rr, ff0, ff1; render_side_keep_stats(&bb, &rr, &ff0);
+                            render_side_keep(1); render_overlay_begin(a); render_stats_card(&tank, 0, a, TANK_W);
+                            render_side_keep_stats(&bb, &rr, &ff1);
+                            render_side_keep(0); render_overlay_begin(b); render_stats_card(&tank, 0, b, TANK_W);
+                            grounds++;
+                            if (ff1 - ff0 != 2) { printf("selftest-side-keep: FAIL - big %d breed %d tool %d give %d lone %d: %u of the two boxes kept (refused so far %u)\n", big, breed, tool, give, lone, ff1 - ff0, rr - r0); return 1; }
+                            for (int i = 0; i < TANK_W * TANK_H; i++) if (a[i] != b[i]) {
+                                printf("selftest-side-keep: FAIL - big %d breed %d tool %d give %d lone %d ground %d: (%d, %d) kept 0x%04x, drawn 0x%04x\n", big, breed, tool, give, lone, gk, i % TANK_W, i / TANK_W, FB_SWAP16(a[i]), FB_SWAP16(b[i]));
+                                write_ppm("/tmp/pocket-tank-sidekeep-kept.ppm", a); write_ppm("/tmp/pocket-tank-sidekeep-drawn.ppm", b);
+                                return 1;
+                            }
+                        }
+                        tank.n_fish = nf;
+                    }
+            }
+        }
+    }
+    }
+    render_side_keep_async(false);
+    render_card2x(1); render_debug_give_look(-1); render_side_keep(1); tank.tool = TOOL_HAND;
+    unsigned b1, r1, f1; render_side_keep_stats(&b1, &r1, &f1);
+    if (r1 != r0) { printf("selftest-side-keep: FAIL - %u looks were not kept\n", r1 - r0); return 1; }
+    if (render_side_keep_early()) { printf("selftest-side-keep: FAIL - %u times a box was kept before its picture's compare passed\n", render_side_keep_early()); return 1; }
+    printf("selftest-side-keep: kept before its check: 0 times (per box, against the key its compare last passed for)\n");
+    { unsigned ck, bad, rel; render_side_keep_checks(&ck, &bad, &rel);
+      if (bad || ck < (unsigned)looks) { printf("selftest-side-keep: FAIL - the glass's check (the brightest ground): %u passed, %u FAILED (%d looks)\n", ck - bad, bad, looks); return 1; }
+      printf("selftest-side-keep: the glass's check passed %u times, failed 0\n", ck); }
+    {   /* THE CARDS LENT's rule: no card for BAKE_IDLE_FRAMES (75) frames - the pictures' memory back; a card again - made again */
+        size_t held0, held1, held2; render_side_keep_held(&held0);
+        for (int k = 0; k < 80; k++) render_frame_begin();
+        render_side_keep_held(&held1);
+        memcpy(a, water, TANK_W * TANK_H * 2); render_overlay_begin(a); render_stats_card(&tank, 0, a, TANK_W); render_side_keep_held(&held2);
+        memcpy(b, water, TANK_W * TANK_H * 2); render_side_keep(0); render_overlay_begin(b); render_stats_card(&tank, 0, b, TANK_W); render_side_keep(1);
+        long d = 0; for (int i = 0; i < TANK_W * TANK_H; i++) d += a[i] != b[i];
+        printf("selftest-side-keep: memory held %zu B, after 80 frames with no card %zu B, the card again %zu B (%ld px differ from drawn whole)\n", held0, held1, held2, d);
+        if (!held0 || held1 || !held2 || d) { printf("selftest-side-keep: FAIL - the pictures' memory is not given back and taken again as THE CARDS LENT's\n"); return 1; } }
+    {   /* THE CARDS LENT come first: PSRAM too tight for the GIVE modal's bake while the pictures are held - the pictures give
+           their memory back, the bake takes it, and the pictures are not made again for BAKE_IDLE_FRAMES (the card drawn whole) */
+        extern void render_side_keep_checks(unsigned *, unsigned *, unsigned *);
+        memcpy(a, water, TANK_W * TANK_H * 2); render_side_keep(1); render_overlay_begin(a); render_stats_card(&tank, 0, a, TANK_W);
+        size_t h0; render_side_keep_held(&h0);
+        unsigned c0, x0, l0; render_side_keep_checks(&c0, &x0, &l0);
+        render_set_modal_alloc(gw_alloc, free); gw_tight = true;
+        static gift_book_t gwb; memset(&gwb, 0, sizeof gwb); gift_attach(&tank, &gwb);
+        tank.door_open[LINK_LEFT] = true; gwb.door_peer[LINK_LEFT] = 0x49439648u;
+        render_frame_begin(); render_give_tap(&tank, 0);
+        if (render_give_modal_step(&tank) == RENDER_GM_OFF) { printf("selftest-side-keep: FAIL - the GIVE modal did not open\n"); return 1; }
+        memcpy(a, water, TANK_W * TANK_H * 2); render_overlay_begin(a); render_give_modal(&tank, a, TANK_W);
+        int nb = 0; render_modal_bakes_held(&nb);
+        size_t h1; render_side_keep_held(&h1);
+        unsigned c1, x1, l1; render_side_keep_checks(&c1, &x1, &l1);
+        printf("selftest-side-keep: PSRAM tight, the GIVE modal opened: its bakes held %d (refused %d times while the pictures held %zu B), pictures now %zu B, given back %u\n", nb, gw_refusals, h0, h1, l1 - l0);
+        if (!h0 || nb < 1 || h1 || l1 == l0 || !gw_refusals) { printf("selftest-side-keep: FAIL - the bake did not come first\n"); return 1; }
+        render_give_modal_close();
+        for (int k = 0; k < 10; k++) {                 /* the card again within BAKE_IDLE_FRAMES: drawn whole, nothing taken */
+            render_frame_begin();
+            memcpy(a, water, TANK_W * TANK_H * 2); render_overlay_begin(a); render_stats_card(&tank, 0, a, TANK_W);
+            memcpy(b, water, TANK_W * TANK_H * 2); render_side_keep(0); render_overlay_begin(b); render_stats_card(&tank, 0, b, TANK_W); render_side_keep(1);
+            for (int i = 0; i < TANK_W * TANK_H; i++) if (a[i] != b[i]) { printf("selftest-side-keep: FAIL - a card after giving way differs at (%d, %d)\n", i % TANK_W, i / TANK_W); return 1; }
+        }
+        size_t h2; render_side_keep_held(&h2);
+        if (h2) { printf("selftest-side-keep: FAIL - the pictures were made again at once (%zu B) after giving way\n", h2); return 1; }
+        gw_tight = false; tank.door_open[LINK_LEFT] = false; gift_attach(&tank, NULL);
+    }
+    {   /* NO ROOM FOR THE CHECK, AGAIN AND AGAIN (the third review): the view is given up after NK_CHECK_TRIES - refused, its
+           picture's memory back - and stays drawn whole (the same pixels) until it changes */
+        tank.tool = TOOL_HAND;
+        {   unsigned f_a, f_b, bq, rq; render_side_keep_stats(&bq, &rq, &f_a);   /* (past the give-way's hold-off: both boxes made, checked and kept) */
+            for (int k = 0; k < 200; k++) { render_frame_begin(); memcpy(a, water, TANK_W * TANK_H * 2); render_overlay_begin(a); render_stats_card(&tank, 0, a, TANK_W);
+                                            render_side_keep_stats(&bq, &rq, &f_b); if (f_b - f_a >= 2) break; f_a = f_b; } }
+        size_t h0; render_side_keep_held(&h0); unsigned b0_, r0_, f0_; render_side_keep_stats(&b0_, &r0_, &f0_);
+        gw_none = true; tank.tool = TOOL_SPONGE;      /* (the same box: its picture's buffers kept, only the bright scratch is asked for - and refused) */
+        for (int k = 0; k < 200; k++) {
+            render_frame_begin();
+            memcpy(a, water, TANK_W * TANK_H * 2); render_overlay_begin(a); render_stats_card(&tank, 0, a, TANK_W);
+            memcpy(b, water, TANK_W * TANK_H * 2); render_side_keep(0); render_overlay_begin(b); render_stats_card(&tank, 0, b, TANK_W); render_side_keep(1);
+            for (int i = 0; i < TANK_W * TANK_H; i++) if (a[i] != b[i]) { printf("selftest-side-keep: FAIL - with no room for the check, frame %d differs at (%d, %d)\n", k, i % TANK_W, i / TANK_W); return 1; }
+        }
+        gw_none = false;
+        size_t h1; render_side_keep_held(&h1); unsigned b1_, r1_, f1_; render_side_keep_stats(&b1_, &r1_, &f1_);
+        printf("selftest-side-keep: no room for the check: %d scratches refused, the view refused %u time(s), memory %zu -> %zu B, %u kept frames meanwhile (the same pixels)\n", gw_none_refusals, r1_ - r0_, h0, h1, f1_ - f0_);
+        if (r1_ - r0_ != 1 || h1 >= h0 || gw_none_refusals < 4 || gw_none_refusals > 6) { printf("selftest-side-keep: FAIL - the check's lack of room was not given up as it should be\n"); return 1; }
+        tank.tool = TOOL_HAND;
+    }
+    printf("selftest-side-keep: OK - %d looks over %d grounds each (%d frames), kept and drawn whole the same pixel for pixel; %u pictures built\n", looks, grounds / looks, grounds, b1 - b0);
+    return 0;
+#endif
 }
 #include "linkpage_test.inc"   /* LINK's page on the kept-frame path (0.4.3, 11-24): --selftest-linkpage [old] */
 #include "bigheld_test.inc"   /* THE REVEAL KEPT AT 2X (0.4.3, 11-24): --selftest-bigheld [old] */
@@ -25652,6 +27203,10 @@ static int selftest_vignette(void) {
  * (colour, alpha) pairs + 1/2/4/8-bit indices (or raw past 256 pairs) and hashes every pixel as drawn from the PNGs;
  * icon_at must give back exactly those pixels, every icon, every packing. */
 static int selftest_icons(void) {
+#ifdef PT_POCKET_ICONS_PAGED
+    { void icons_pg_use(const icon_t *ic); for (int n = 0; n < ICONS_N; n++) icons_pg_use(icons_all[n]); }   /* (the paged build: the page
+       icons unpacked as a page's first blit would - this check reads the pixels without a blit) */
+#endif
     uint32_t h = 0x811c9dc5u; int nb[9] = { 0 }, px = 0;
     for (int n = 0; n < ICONS_N; n++) {
         const icon_t *ic = icons_all[n]; nb[ic->bits]++;
@@ -26301,7 +27856,10 @@ static void own_pumpkin_str(void) { tank.sd_unlocks |= SD_ITEM_PUMPKIN; tank_pum
 #include "str2_audit.inc"   /* (0.4.4 audit r2 STR: --selftest-str2-boot, NL-1 in main.c's own loading order at every GRAPHICS level (STR2-1 on HIGH: AUDIT044_FINDINGS=1); --str2-posts, --str2-edge, --str2-pair probes) */
 #include "sbg2.inc"   /* (0.4.4 audit r2 SBG: --sbg2-show <0|1|2>, the big screens' boot show x the night lights; 2 is the control) */
 int main(int argc, char **argv) {
+    { extern void tank_debug_sh_share_old(bool); if (getenv("PT_SH_SHARE_OLD")) tank_debug_sh_share_old(true); }   /* (0.4.5: 0.4.4's seahorse picks, for any test - the before column) */
     { extern void render_debug_octo_cache(bool); render_debug_octo_cache(getenv("PT_OCTO_NOCACHE") == NULL); }
+    if (getenv("PT_OCTO_DENMOVE_OLD")) { extern void octopus_debug_denmove_old(int); octopus_debug_denmove_old(1); }   /* (0.4.5: --selftest-octo-den-move's control - its picture left at the old door) */
+    if (getenv("PT_CLOCK_WRAP_OFF")) { extern void octopus_debug_wrap_off(int); extern void tank_debug_shrimp_wrap_off(bool); octopus_debug_wrap_off(1); tank_debug_shrimp_wrap_off(true); }   /* (0.4.5: the octopus's clock and the shrimp's phase never turned back - --selftest-octo-clock's and --selftest-shrimp-clock's control) */
     { extern void render_debug_octo_async(bool); render_debug_octo_async(getenv("PT_OCTO_ASYNC") != NULL); }
     octo_debug_sack_cache(getenv("PT_OCTO_NOSACK") == NULL);
     { int r = jelly_sim_main(argc, argv); if (r >= 0) return r; }   /* --jelly*: the jelly tank, its own world */
@@ -26309,6 +27867,12 @@ int main(int argc, char **argv) {
     progression_cap_hook = cap_breach;
     tank_link_swim_hook = swim_breach;
     for (int a = 1; a < argc; a++) if (!strncmp(argv[a], "--selftest", 10) || !strcmp(argv[a], "--square-boot")) g_cap_fatal = g_sim_selftest = true;
+#if !defined(TANK_P4) && defined(PT_POCKET_ICONS_PAGED)
+    { extern void icons_pg_init(void); icons_pg_init(); }   /* THE POCKET BOARDS' PAGE ICONS (0.4.5): as main.c does on a board */
+#endif
+#ifdef TANK_P4
+    { extern bool icons_unpack(void); icons_unpack(); }   /* THE BIG SCREENS' ICONS PACKED (0.4.5): unpacked before anything draws, as main.c does on a board */
+#endif
 #ifdef TANK_P4
     /* THE BIG SCREENS' UPGRADES PAGE (render_big.c): the suites and shots written for the pocket shop page keep it (its
        answers are the same lines); the tile test, the big page's own test and shots, and a run by hand see the wide one */
@@ -26317,10 +27881,11 @@ int main(int argc, char **argv) {
                                        && strcmp(argv[a], "--selftest-tiles") && strcmp(argv[a], "--selftest-linkpage") && strcmp(argv[a], "--selftest-bigshop") && strcmp(argv[a], "--bigshop-shot")
                                        && strcmp(argv[a], "--selftest-bigset") && strcmp(argv[a], "--bigset-shot")
                                        && strcmp(argv[a], "--selftest-switch-off") && strcmp(argv[a], "--switch-off-shot")
+                                       && strcmp(argv[a], "--selftest-start-hold") && strcmp(argv[a], "--start-hold-shot")
                                        && strcmp(argv[a], "--selftest-bigshelf") && strcmp(argv[a], "--bigshelf-shot")
                                        && strcmp(argv[a], "--selftest-bigvis") && strcmp(argv[a], "--bigvis-shot")
-                                       && strcmp(argv[a], "--selftest-bigupd") && strcmp(argv[a], "--bigupd-shot") && strcmp(argv[a], "--selftest-bigum") && strcmp(argv[a], "--bigum-shot")
-                                       && strcmp(argv[a], "--selftest-home-wifi")) render_big_pocket_pages(true);
+                                       && strcmp(argv[a], "--selftest-bigupd") && strcmp(argv[a], "--bigupd-shot") && strcmp(argv[a], "--selftest-bigum") && strcmp(argv[a], "--bigum-shot") && strcmp(argv[a], "--kbmock-shot") && strcmp(argv[a], "--widemock-shot") && strcmp(argv[a], "--railmock-shot") && strcmp(argv[a], "--cancel-shot")
+                                       && strcmp(argv[a], "--selftest-home-wifi") && strcmp(argv[a], "--selftest-wifi-update") && strcmp(argv[a], "--selftest-bigkb") && strcmp(argv[a], "--selftest-um-wide") && strcmp(argv[a], "--selftest-back-press")) render_big_pocket_pages(true);
 #endif
     sim_settings_boot();                                         /* GRAPHICS and the VIGNETTE (0.4.2): the device's, as the boards read NVS at boot */
     if (getenv("PT_GFX")) { const char *g = getenv("PT_GFX");   /* (PT_GFX=low|medium: the tests at that level) */
@@ -26352,6 +27917,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--selftest-card2x") == 0) return selftest_card2x();
         if (strcmp(argv[a], "--selftest-linknote") == 0) return selftest_linknote();
         if (strcmp(argv[a], "--selftest-smother-height") == 0) return selftest_smother_height();
+        if (strcmp(argv[a], "--selftest-calm-height") == 0) return selftest_calm_height();
         if (strcmp(argv[a], "--selftest-left-edge") == 0) return selftest_left_edge();
         if (strcmp(argv[a], "--left-shot") == 0 && a + 1 < argc) return left_shot(argv[a + 1]);
         if (strcmp(argv[a], "--smother-shot") == 0 && a + 1 < argc) return smother_shot(argv[a + 1]);
@@ -26366,6 +27932,8 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--selftest-bigset") == 0) return selftest_bigset();
 #if PT_SWITCH_OFF
         if (strcmp(argv[a], "--selftest-switch-off") == 0) return selftest_switch_off();
+        if (strcmp(argv[a], "--selftest-start-hold") == 0) return selftest_start_hold();
+        if (strcmp(argv[a], "--start-hold-shot") == 0 && a + 1 < argc) return start_hold_shot(argv[a + 1]);
         if (strcmp(argv[a], "--switch-off-shot") == 0 && a + 1 < argc) return switch_off_shot(argv[a + 1]);
 #endif
         if (strcmp(argv[a], "--bigshelf-shot") == 0 && a + 1 < argc) return bigshelf_shot(argv[a + 1]);
@@ -26375,8 +27943,14 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--bigupd-shot") == 0 && a + 1 < argc) return bigupd_shot(argv[a + 1]);
         if (strcmp(argv[a], "--selftest-bigupd") == 0) return selftest_bigupd();
         if (strcmp(argv[a], "--bigum-shot") == 0 && a + 1 < argc) return bigum_shot(argv[a + 1]);
+        if (strcmp(argv[a], "--kbmock-shot") == 0 && a + 1 < argc) return kbmock_shot(argv[a + 1]);
+        if (strcmp(argv[a], "--widemock-shot") == 0 && a + 1 < argc) return widemock_shot(argv[a + 1]);
+        if (strcmp(argv[a], "--railmock-shot") == 0 && a + 1 < argc) return railmock_shot(argv[a + 1]);
         if (strcmp(argv[a], "--selftest-bigum") == 0) return selftest_bigum();
         if (strcmp(argv[a], "--selftest-home-wifi") == 0) return selftest_home_wifi();
+        if (strcmp(argv[a], "--selftest-wifi-update") == 0) return selftest_wifi_update();
+        if (strcmp(argv[a], "--selftest-bigkb") == 0) return selftest_bigkb();
+        if (strcmp(argv[a], "--selftest-um-wide") == 0) return selftest_um_wide();
         if (getenv("PT_LOOK_ON")) tank_big_look(true);     /* (the pocket's part turn: a test's control) */
         if (getenv("PT_PACE_OFF")) tank_big_pace(false);   /* (the pocket's speeds: a test's control) */
         if (strcmp(argv[a], "--pace-report") == 0) return pace_report(false);
@@ -26425,6 +27999,13 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--have-shot") == 0 && a + 1 < argc) return have_shot(argv[a + 1]);   /* the shop's YOU HAVE lines, short (0.4.4) */
         if (strcmp(argv[a], "--toolbox-shot") == 0 && a + 1 < argc) return toolbox_shot(argv[a + 1]);
         if (strcmp(argv[a], "--vicon-bench") == 0) { extern int vicon_bench(void); return vicon_bench(); }   /* vicon_bench.c: the fish card's frame cost, the 1x card against the 2x (0.4.4 item 8) */
+#ifndef TANK_P4
+        if (strcmp(argv[a], "--selftest-icon-page") == 0) { extern int selftest_icon_page(void); return selftest_icon_page(); }   /* selftest_icon_page.c: the pocket boards' page icons (0.4.5, POCKET_ICONS_PAGED=1) */
+#endif
+#ifdef TANK_P4
+        if (strcmp(argv[a], "--selftest-icon-pack") == 0) { extern int selftest_icon_pack(void); return selftest_icon_pack(); }   /* selftest_icon_pack.c: the big screens' icons packed (0.4.5) */
+#endif
+        if (strcmp(argv[a], "--selftest-bgt-pack") == 0) { extern int selftest_bgt_pack(void); return selftest_bgt_pack(); }   /* selftest_bgt_pack.c: the big screens' background pictures packed (0.4.5) */
         if (strcmp(argv[a], "--selftest-vicons") == 0) { extern int vicon_selftest(void); return vicon_selftest(); }   /* vicon_bench.c: each code-drawn icon's pixels pinned at 1x and 2x, and the warm-up (0.4.4) */
         if (strcmp(argv[a], "--selftest-card-cover") == 0) { extern int tp_card_cover(void); return tp_card_cover(); }   /* vicon_bench.c: the bigger card's every drawn pixel answers as itself; TP-1's toolbox slop (0.4.4 audit TP) */
         if (strcmp(argv[a], "--selftest-card2x-taps") == 0) { extern int vicon_selftest_taps(void); return vicon_selftest_taps(); }   /* vicon_bench.c: the 2x card's taps (0.4.4 review) */
@@ -26452,6 +28033,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--selftest-breed-wait") == 0) { extern int selftest_breedwait(void); return selftest_breedwait(); }   /* selftest_breedwait.c (0.4.2 audit r2, SLP-1 / SPS-1) */
         if (strcmp(argv[a], "--breed-wait-shot") == 0 && a + 1 < argc) { extern int breed_wait_shot(const char *); return breed_wait_shot(argv[a + 1]); }   /* ... NEW FRY's wait, the pictures */
         if (strcmp(argv[a], "--selftest-upgrade-042") == 0) { extern int selftest_upgrade042(void); return selftest_upgrade042(); }   /* selftest_upgrade042.c (0.4.3 release prep) */
+        if (strcmp(argv[a], "--selftest-upgrade-044") == 0) { extern int selftest_upgrade044(void); return selftest_upgrade044(); }   /* selftest_upgrade044.c (0.4.5 release prep) */
         if (strcmp(argv[a], "--selftest-move") == 0) { extern int selftest_move(void); return selftest_move(); }   /* selftest_move.c (0.4.2, THE TRAVEL BOWL) */
         if (strcmp(argv[a], "--selftest-home") == 0) { extern int selftest_home(void); return selftest_home(); }   /* selftest_home.c (0.4.2, A HARD BOOT LOADS THE MAIN TANK) */
         if (strcmp(argv[a], "--selftest-xtclock") == 0) { extern int selftest_xtclock(void); return selftest_xtclock(); }   /* selftest_xtclock.c (0.4.2 audit r2, FW2-1) */
@@ -26473,15 +28055,25 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--selftest-a44-clock") == 0) { extern int selftest_a44_clock(void); return selftest_a44_clock(); }   /* selftest_audit044.c: PW-2, PW-3 (AUDIT044_FINDINGS=1) */
         if (strcmp(argv[a], "--selftest-a44-oldcard") == 0) { extern int selftest_a44_oldcard(void); return selftest_a44_oldcard(); }   /* selftest_audit044.c: TP-5 (AUDIT044_FINDINGS=1) */
         if (strcmp(argv[a], "--selftest-a44-linknote") == 0) { extern int selftest_a44_linknote(void); return selftest_a44_linknote(); }   /* selftest_audit044.c: LK-2 (AUDIT044_FINDINGS=1) */
+        if (strcmp(argv[a], "--selftest-sh-share") == 0) { extern int selftest_sh_share(void); return selftest_sh_share(); }   /* selftest_sh_share.c (0.4.5) */
+        if (strcmp(argv[a], "--sh-share") == 0) { extern int sh_share_table(int, float); return sh_share_table(a + 1 < argc ? atoi(argv[a + 1]) : 6, a + 2 < argc ? (float)atof(argv[a + 2]) : 0.55f); }   /* (hidden) the seahorse's holds by piece */
+        if (strcmp(argv[a], "--selftest-nightk") == 0) { extern int selftest_nightk(void); return selftest_nightk(); }   /* selftest_nightk.c (0.4.5) */
         if (strcmp(argv[a], "--selftest-tree") == 0) { extern int selftest_tree(void); return selftest_tree(); }   /* selftest_tree.c (0.4.4) */   /* selftest_soc.c (0.4.3 audit SOC) */
         if (strcmp(argv[a], "--selftest-octo-core1") == 0) { extern int selftest_octo_core1(void); return selftest_octo_core1(); }   /* selftest_octofw.c (0.4.3 audit FW-1) */
+        if (strcmp(argv[a], "--selftest-shrimp-clock") == 0) { extern int selftest_shrimp_clock(void); return selftest_shrimp_clock(); }   /* selftest_shrimpclock.c (0.4.5: the legs raced from 6 days, stopped from 12) */
+        if (strcmp(argv[a], "--selftest-octo-clock") == 0) { extern int selftest_octo_clock(void); return selftest_octo_clock(); }   /* selftest_octoclock.c (0.4.5: the picture stood still after 3 days) */
         if (strcmp(argv[a], "--selftest-octo-find") == 0) { extern int selftest_octo_find(void); return selftest_octo_find(); }   /* selftest_octofind.c (0.4.3 audit PE-1, PE-5) */
         if (strcmp(argv[a], "--selftest-octo-keep") == 0) { extern int selftest_octo_keep(void); return selftest_octo_keep(); }   /* selftest_octokeep.c (0.4.3, the octopus bought and kept) */
         if (strcmp(argv[a], "--selftest-crit-shelf") == 0) { extern int selftest_crit_shelf(void); return selftest_crit_shelf(); }   /* selftest_critshelf.c (0.4.2, the critter shelf) */
         if (strcmp(argv[a], "--selftest-pw") == 0) { extern int selftest_pw(void); return selftest_pw(); }   /* selftest_pw.c (0.4.3 audit, PW) */
+        if (strcmp(argv[a], "--selftest-tab5-save") == 0) { extern int selftest_tab5_save(void); return selftest_tab5_save(); }   /* selftest_tab5save.c (0.4.5: the Tab5's 120 s save on battery) */
         if (strcmp(argv[a], "--selftest-light-tap") == 0) { extern int selftest_light_tap(void); return selftest_light_tap(); }   /* selftest_light_tap.c (0.4.4) */
         if (strcmp(argv[a], "--selftest-boot-light") == 0) { extern int selftest_boot_light(void); return selftest_boot_light(); }   /* selftest_boot_light.c (0.4.3) */
         if (strcmp(argv[a], "--selftest-dark-notices") == 0) { extern int selftest_dark_notices(void); return selftest_dark_notices(); }   /* selftest_dark_notices.c (0.4.2) */
+#if PT_UPD_HINT_SHOW
+        if (strcmp(argv[a], "--updhint-shot") == 0 && a + 1 < argc) return updhint_shot(argv[a + 1]);
+#endif
+        if (strcmp(argv[a], "--selftest-updhint") == 0) { extern int selftest_updhint(void); return selftest_updhint(); }   /* selftest_updhint.c (0.4.5, the DNS hint) */
         if (strcmp(argv[a], "--selftest-clock-check") == 0) { extern int selftest_clock_check(void); return selftest_clock_check(); }   /* selftest_clock_check.c (0.4.4, C1704) */
         if (strcmp(argv[a], "--selftest-clock-rebase") == 0) { extern int selftest_clock_rebase(void); return selftest_clock_rebase(); }   /* selftest_clock_rebase.c (0.4.2 audit r2, PW2-4 / PW2-5) */
         if (strcmp(argv[a], "--selftest-night-cards") == 0) { extern int selftest_night_cards(void); return selftest_night_cards(); }   /* selftest_nightcards.c (0.4.2, OWED CARDS: audit PW2-2 + PW2-3) */
@@ -26538,6 +28130,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--tree-icon") == 0 && a + 1 < argc) return tree_icon(argv[a + 1]);
         if (strcmp(argv[a], "--tree-pumpkin") == 0 && a + 1 < argc) return tree_pumpkin_shot(argv[a + 1]);
         if (strcmp(argv[a], "--night-light") == 0 && a + 1 < argc) return night_light_shot(argv[a + 1]);   /* (0.4.4: THE NIGHT LIGHTS) */
+        if (strcmp(argv[a], "--night-frames") == 0 && a + 1 < argc) return night_frames(argv[a + 1]);   /* (0.4.5: the cheaper night light's proof) */
         if (strcmp(argv[a], "--night-movers") == 0 && a + 1 < argc) return night_movers_shot(argv[a + 1]);
         if (strcmp(argv[a], "--night-checks") == 0 && a + 1 < argc) return night_checks_shot(argv[a + 1]);
         if (strcmp(argv[a], "--night-quality") == 0 && a + 1 < argc) return night_quality_shot(argv[a + 1]);
@@ -26585,6 +28178,10 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--selftest-den-shade") == 0) return selftest_den_shade();
         if (strcmp(argv[a], "--castle-icons") == 0) return castle_icons(a + 1 < argc ? argv[a + 1] : NULL);
         if (strcmp(argv[a], "--selftest-den") == 0) return selftest_den(a + 1 < argc ? argv[a + 1] : NULL);
+        if (strcmp(argv[a], "--airstone-shot") == 0 && a + 1 < argc) return airstone_shot(argv[a + 1]);
+        if (strcmp(argv[a], "--sh-tops") == 0) return sh_tops();
+        if (strcmp(argv[a], "--sh-seen-shot") == 0 && a + 2 < argc) return sh_seen_shot(argv[a + 1], atoi(argv[a + 2]), a + 3 < argc && argv[a + 3][0] == '1');
+        if (strcmp(argv[a], "--selftest-sh-seen") == 0) return selftest_sh_seen(a + 1 < argc && argv[a + 1][0] != '-' ? atoi(argv[a + 1]) : 2);
         if (strcmp(argv[a], "--castle-bench") == 0) return castle_bench();
         if (strcmp(argv[a], "--selftest-cave") == 0) return selftest_cave(a + 1 < argc ? argv[a + 1] : NULL);
         if (strcmp(argv[a], "--selftest-roost") == 0) return selftest_roost(a + 1 < argc ? argv[a + 1] : NULL);
@@ -26693,9 +28290,14 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--selftest-shelf-away") == 0) return selftest_shelf_away();
         if (strcmp(argv[a], "--selftest-tend") == 0) return selftest_tend();
         if (strcmp(argv[a], "--selftest-update") == 0) return selftest_update();
+        if (strcmp(argv[a], "--selftest-back-press") == 0) return selftest_back_press();
+        if (strcmp(argv[a], "--back-press-shot") == 0 && a + 1 < argc) return back_press_shot(argv[a + 1]);
+        if (strcmp(argv[a], "--cancel-shot") == 0 && a + 1 < argc) return cancel_shot(argv[a + 1]);
         if (strcmp(argv[a], "--selftest-passport") == 0) return selftest_passport();
 #ifdef TANK_P4
         if (strcmp(argv[a], "--selftest-tiles") == 0) return selftest_tiles(a + 1 < argc && !strcmp(argv[a + 1], "everything"));
+        if (strcmp(argv[a], "--card-bench") == 0) return card_bench();
+        if (strcmp(argv[a], "--selftest-side-keep") == 0) return selftest_side_keep();
         if (strcmp(argv[a], "--selftest-linkpage") == 0) return selftest_linkpage(a + 1 < argc && !strcmp(argv[a + 1], "old"));
         if (strcmp(argv[a], "--selftest-bigheld") == 0) return selftest_bigheld(a + 1 < argc && !strcmp(argv[a + 1], "old"));
 #endif

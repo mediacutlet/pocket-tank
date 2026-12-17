@@ -46,3 +46,26 @@ CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y
 CONFIG_LWIP_DHCP_DOES_NOT_CHECK_OFFERED_IP=y
 # CONFIG_LWIP_ESP_GRATUITOUS_ARP is not set
 # CONFIG_LWIP_NETIF_LOOPBACK is not set
+# THE BIG SCREENS' UPDATE OVER WI-FI (0.4.5, docs/home-wifi-0.4.4.md section 12): the radio image now carries the TLS
+# client, the HTTP client and esp_https_ota (about 212 KB). The parts of mbedTLS the update path never uses are left out
+# here, radio images only (the pocket boards keep sdkconfig.defaults' set, unchanged): the update check and the download
+# are a TLS 1.2 client that verifies a server chain against the certificate bundle - it never writes a PEM, reads a CRL or
+# a CSR, verifies PKCS#7, renegotiates, resumes a session, signs with ECDSA, reads files, uses CCM or CMAC,
+# or a client key in the DS peripheral; the peer's certificate is not kept after the handshake. mbedTLS's error texts go
+# (an error is logged as its number, as esp_err_to_name is since 0.4.5). firmware/CMakeLists.txt clears an older radio
+# build folder's own values for these keys, so these win. A real install over Wi-Fi is the proof after any change here.
+# CONFIG_MBEDTLS_ERROR_STRINGS is not set
+# CONFIG_MBEDTLS_PEM_WRITE_C is not set
+# CONFIG_MBEDTLS_X509_CRL_PARSE_C is not set
+# CONFIG_MBEDTLS_X509_CSR_PARSE_C is not set
+# CONFIG_MBEDTLS_PKCS7_C is not set
+# CONFIG_MBEDTLS_SSL_RENEGOTIATION is not set
+# CONFIG_MBEDTLS_CLIENT_SSL_SESSION_TICKETS is not set
+# CONFIG_MBEDTLS_SERVER_SSL_SESSION_TICKETS is not set
+# CONFIG_MBEDTLS_ECDSA_DETERMINISTIC is not set
+# CONFIG_MBEDTLS_FS_IO is not set
+# CONFIG_MBEDTLS_CCM_C is not set
+# CONFIG_MBEDTLS_CMAC_C is not set
+# CONFIG_MBEDTLS_GCM_SUPPORT_NON_AES_CIPHER is not set
+# CONFIG_MBEDTLS_SSL_KEEP_PEER_CERTIFICATE is not set
+# CONFIG_ESP_TLS_USE_DS_PERIPHERAL is not set

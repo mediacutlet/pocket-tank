@@ -73,11 +73,38 @@ CONFIG_FATFS_LFN_HEAP=y
 CONFIG_FATFS_MAX_LFN=255
 
 # THE APP'S ROOM (0.4.2): the tank is only ever a Wi-Fi STATION and a TLS CLIENT (the update check + OTA from GitHub),
-# so the parts it never runs are left out - ~120 KB of the app slot (docs/release-0.4.2.md, app space). The error-name
-# table stays: the logs keepers send (pocketank.com/help's tank check) need the cause. firmware/CMakeLists.txt takes
+# so the parts it never runs are left out - ~120 KB of the app slot (docs/release-0.4.2.md, app space). (0.4.2 kept the
+# error-name table for the logs keepers send; since 0.4.5 the logs carry the code's number instead, move 2b below.) firmware/CMakeLists.txt takes
 # these keys out of an older sdkconfig so they apply there too.
 # A real OTA install is the proof after any change here.
 CONFIG_MBEDTLS_TLS_CLIENT_ONLY=y
 # CONFIG_ESP_WIFI_SOFTAP_SUPPORT is not set
 # CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT is not set
 # CONFIG_LWIP_IPV6 is not set
+
+# THE APP'S ROOM (0.4.5, docs app-space-0.4.5.md move 2a): silent asserts on every image, as the radio images have had since
+# 0.4.3 (sdkconfig.p4radio). A failed assert still aborts and prints "assert failed: 0x<pc>" and the panic's backtrace (the
+# help page's tank check still counts it as a crash); only the expression's text and file:line are gone - decode the
+# backtrace with the release's kept ELF. ESP_ERROR_CHECK still aborts ("abort() was called at PC ..."). ~51 KB.
+CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y
+# (0.4.5, move 2b) no error-name table (~8 KB): esp_err_to_name is wrapped to answer "ESP error 0x<code>" (main/err_number.c),
+# so a keeper's log still carries the cause as a number. The help page's tank check reads no error names.
+# CONFIG_ESP_ERR_TO_NAME_LOOKUP is not set
+
+# (0.4.5, app room move 6) TLS cut to what the update path's hosts negotiate. Checked 12-02 from a Mac (openssl, TLS 1.2,
+# only these offered): github.com ECDHE-ECDSA on P-256 (the only group it takes at TLS 1.2), chain P-256 / P-384 (Sectigo
+# E46 via USERTrust ECC); release-assets.githubusercontent.com (the release files' redirect) and pocketank.com ECDHE-RSA on
+# X25519, P-256 or P-384, RSA chains to ISRG Root X1. Kept: P-256, P-384, X25519, ECDHE-RSA, ECDHE-ECDSA. Out: the other
+# nine curves and static RSA / ECDH key exchange (~6.5 KB). If a host ever moves to something else, this is the place.
+# CONFIG_MBEDTLS_ECP_DP_SECP192R1_ENABLED is not set
+# CONFIG_MBEDTLS_ECP_DP_SECP224R1_ENABLED is not set
+# CONFIG_MBEDTLS_ECP_DP_SECP521R1_ENABLED is not set
+# CONFIG_MBEDTLS_ECP_DP_SECP192K1_ENABLED is not set
+# CONFIG_MBEDTLS_ECP_DP_SECP224K1_ENABLED is not set
+# CONFIG_MBEDTLS_ECP_DP_SECP256K1_ENABLED is not set
+# CONFIG_MBEDTLS_ECP_DP_BP256R1_ENABLED is not set
+# CONFIG_MBEDTLS_ECP_DP_BP384R1_ENABLED is not set
+# CONFIG_MBEDTLS_ECP_DP_BP512R1_ENABLED is not set
+# CONFIG_MBEDTLS_KEY_EXCHANGE_RSA is not set
+# CONFIG_MBEDTLS_KEY_EXCHANGE_ECDH_ECDSA is not set
+# CONFIG_MBEDTLS_KEY_EXCHANGE_ECDH_RSA is not set

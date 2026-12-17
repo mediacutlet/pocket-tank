@@ -255,3 +255,52 @@ static int left_shot(const char *prefix) {
     printf("left-shot: no fish reached the pellets in 120 s\n");
     return 1;
 }
+/* --selftest-calm-height (0.4.5, Strato 12-14: "make the calming change"): COVER CALMS by the grass's height against the
+ * tank's own ceiling. The calming term is 0.18 x the beds' mean height per second, on top of the base 0.18 (tank.c, the
+ * vegetation comfort). THE BIG SCREENS' CEILING (x0.60, a frame-rate cut) held a grown Home Tank's beds at about half the
+ * height a pocket tank's reach, so it calmed its fish about a third less from the same full grass. Now on TANK_P4 a bed's
+ * height counts against the uncut ceiling (over the scale, at most 1), as the smother band has since 0.4.4 (cd37fada).
+ * Measured from behavior: one fish pinned in open water above the grass, its stress set to 5 before each of 120 ticks,
+ * the drop read back as the cover it felt: (drop / dt - 0.18) / 0.18. Every world prints its numbers; on TANK_P4 a tank
+ * grown to its ceiling must feel the cover a pocket tank grown to its own does (the mean of the 0.72 .. 0.95 skyline,
+ * within 0.06). Built on the big screens only (this file is): the pocket worlds' tank.c compiles to the same object as before
+ * the change, byte for byte, on all four. */
+static float calm_cover_felt(int grown, float h) {
+    fish_t *f = &tank.fish[0];
+    if (grown) { for (int b = 0; b < VEG_BEDS; b++) for (int i = 0; i < VEG_FRONDS_MAX; i++) tank.veg_h[b][i] = tank_veg_cap(b, i); tank_veg_sync(&tank); }
+    else for (int b = 0; b < VEG_BEDS; b++) tank_veg_set(&tank, b, h);
+    double sum = 0; int n = 0;
+    const float dt = 1.0f / 60.0f;
+    for (int i = 0; i < 120; i++) {
+        f->x = TANK_W * 0.5f; f->y = TANK_H * 0.06f; f->goal.id = GOAL_EXPLORE; f->stress = 5.0f;
+        if (tank_in_grass(&tank, f->x, f->y)) { printf("FAIL: calm-height: the staging - the fish is in the grass\n"); return -1; }
+        tank_tick(&tank, dt, advisor_rules);
+        sum += (5.0f - f->stress) / dt; n++;
+    }
+    return (float)((sum / n - 0.18) / 0.18);
+}
+static int selftest_calm_height(void) {
+    setenv("POCKET_TANK_SAVE", "/tmp/pocket-tank-selftest-calm.sav", 1);
+    (void)system("rm -f /tmp/pocket-tank-selftest-calm.sav");
+    tank_init(&tank, 777);
+    progression_boot(&tank);
+    int bad = 0;
+    double skyline = 0, raw = 0; int nf = 0;            /* the uncut skyline's mean, and the beds' raw mean grown */
+    float sc = 1.0f;
+#ifdef TANK_P4
+    sc = tank_veg_cap_scale_now();
+#endif
+    for (int b = 0; b < VEG_BEDS; b++) {
+        int n; tank_veg_bed(&tank, b, NULL, NULL, NULL, &n);
+        double m = 0; for (int i = 0; i < n; i++) m += tank_veg_cap(b, i) / n;
+        skyline += m / sc / VEG_BEDS; raw += m / VEG_BEDS; nf++;
+    }
+    const float g = calm_cover_felt(1, 0), q = calm_cover_felt(0, 0.25f);
+    printf("selftest-calm-height: grown to the ceiling (beds' mean %.2f of the height): cover felt %.2f, calming +%.3f/s on the base 0.18; "
+           "beds at 0.25: %.2f; the uncut skyline's mean %.2f\n", raw, g, 0.18f * g, q, skyline);
+    if (g < 0 || q < 0) bad++;
+    else if (fabsf(g - (float)skyline) > 0.06f) { printf("FAIL: a Home Tank grown to its ceiling feels %.2f of cover, a pocket tank grown to its own %.2f\n", g, skyline); bad++; }
+    else if (fabsf(q - 0.25f / sc) > 0.02f) { printf("FAIL: beds at 0.25 feel %.2f, want %.2f (0.25 over the ceiling's scale %.2f)\n", q, 0.25f / sc, sc); bad++; }
+    printf("selftest-calm-height: %s\n", bad ? "FAIL" : "PASS");
+    return bad ? 1 : 0;
+}

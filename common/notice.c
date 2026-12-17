@@ -33,11 +33,19 @@ _Static_assert(MS_FISH_COUNT <= 16, "OWED CARDS: a fish's badges are saved in 16
 #define TMS_SILENT  (TMS_PAIR | TMS_RETIRED_4)
 #define MS_STAGES   (MS_REACHED_JUV | MS_REACHED_ADULT | MS_REACHED_ELDER)
 
+#ifdef TANK_P4
+#define NOTICE_IS_RNY(k) ((k) == NOTICE_RADIO_NOT_YET)   /* (0.4.5) the radio chip's NOT YET: no sound (it answers a tap) */
+#else
+#define NOTICE_IS_RNY(k) 0
+#endif
 /* (0.4.2, the dark holds notices) the ones a dark tank still shows: the notice that explains the dark, and the three
-   that can't wait for morning */
+   that can't wait for morning. (0.4.5 audit) And the radio chip's NOT YET: it answers a tap the keeper just made (CHECK FOR
+   UPDATES, ADD A NETWORK, SWAP IN, ERASE EVERYTHING closed the pages and did nothing) - held for the light, the tap was
+   answered by nothing, and the card came hours later, when it was no longer true */
 static bool dark_says(int kind) {
-    return kind == NOTICE_LIGHTS_OUT || kind == NOTICE_LOW_BATTERY || kind == NOTICE_MODEL_DAMAGED || kind == NOTICE_WRONG_BOARD;
+    return kind == NOTICE_LIGHTS_OUT || kind == NOTICE_LOW_BATTERY || kind == NOTICE_MODEL_DAMAGED || kind == NOTICE_WRONG_BOARD || NOTICE_IS_RNY(kind);
 }
+static uint32_t s_serial;                         /* (0.4.5) the last card's number (notice_t.serial) */
 static void push(int kind, int fish, uint32_t bit) {
     if (s_qn >= NOTICE_QUEUE) {              /* a burst beyond the queue: the page still shows the rings */
         if (!dark_says(kind)) return;
@@ -47,7 +55,8 @@ static void push(int kind, int fish, uint32_t bit) {
         if (k < 0) return;
         memmove(&s_q[k], &s_q[k + 1], sizeof(notice_t) * (size_t)(s_qn - 1 - k)); s_qn--;
     }
-    s_q[s_qn++] = (notice_t){ kind, fish, bit, 0, 0 };
+    if (!++s_serial) s_serial = 1;
+    s_q[s_qn++] = (notice_t){ kind, fish, bit, 0, 0, s_serial };
 }
 
 static void drop_evolve(int fish) {               /* a READY TO EVOLVE card of this fish, queued or up: gone (it has evolved) */
@@ -219,7 +228,7 @@ void notice_tick(const tank_t *t, float dt, bool blocked) {
     s_cur.age = again ? s_q[k].since : 0;    /* (back from the dark: the time it was shown; from under a page: 0) */
     memmove(&s_q[k], &s_q[k + 1], sizeof(notice_t) * (size_t)(s_qn - 1 - k)); s_qn--;
     s_up = true;
-    s_cue = again || s_cur.kind == NOTICE_LIGHTS_OUT ? -1 : s_cur.kind == NOTICE_STAGE || s_cur.kind == NOTICE_EVOLVE || s_cur.kind == NOTICE_PARAGON ? SND_STAGE_UP : s_cur.kind == NOTICE_LOW_BATTERY || s_cur.kind == NOTICE_MODEL_DAMAGED || s_cur.kind == NOTICE_WRONG_BOARD ? SND_LOW_BATTERY : SND_MILESTONE;
+    s_cue = again || s_cur.kind == NOTICE_LIGHTS_OUT || NOTICE_IS_RNY(s_cur.kind) ? -1 : s_cur.kind == NOTICE_STAGE || s_cur.kind == NOTICE_EVOLVE || s_cur.kind == NOTICE_PARAGON ? SND_STAGE_UP : s_cur.kind == NOTICE_LOW_BATTERY || s_cur.kind == NOTICE_MODEL_DAMAGED || s_cur.kind == NOTICE_WRONG_BOARD ? SND_LOW_BATTERY : SND_MILESTONE;
 }
 
 /* a fish left and the slots shifted (progression: a sale, a gift): a notice about a fish follows it; about the one that
@@ -268,6 +277,28 @@ void notice_low_battery(void) {
 void notice_updated(void) { push(NOTICE_UPDATED, -1, 0); }
 void notice_model_damaged(void) { if (s_model_told) return; s_model_told = true; push(NOTICE_MODEL_DAMAGED, -1, 0); }
 void notice_wrong_board(void) { push(NOTICE_WRONG_BOARD, -1, 0); }
+#ifdef TANK_P4
+void notice_radio_not_yet(void) {                  /* (0.4.5: goes by itself, as a milestone does - never the busy glass for long) */
+    for (int i = 0; i < s_qn; i++) if (s_q[i].kind == NOTICE_RADIO_NOT_YET) return;   /* (the blind review's 7: one card, */
+    if (s_up && s_cur.kind == NOTICE_RADIO_NOT_YET) return;                              /*  as LOW BATTERY: taps don't stack) */
+    push(NOTICE_RADIO_NOT_YET, -1, 0);       /* (0.4.5 audit) a full queue: dark_says - the newest ordinary card gives it its place (the
+                                                others dark_says names are one card each: they never fill the queue) */
+    int k = s_qn - 1;                        /* ... and AHEAD of every queued card: it answers the tap just made, the badges can wait */
+    if (k > 0 && s_q[k].kind == NOTICE_RADIO_NOT_YET) {
+        const notice_t n = s_q[k];
+        memmove(&s_q[1], &s_q[0], sizeof(notice_t) * (size_t)k); s_q[0] = n;
+    }
+}
+bool notice_radio_not_yet_queued(void) {
+    for (int i = 0; i < s_qn; i++) if (s_q[i].kind == NOTICE_RADIO_NOT_YET) return true;
+    return false;
+}
+void notice_radio_not_yet_drop(void) {             /* (0.4.5 audit) the update is over: a NOT YET still queued is no longer true - gone, unsaid */
+    int n = 0;
+    for (int i = 0; i < s_qn; i++) if (s_q[i].kind != NOTICE_RADIO_NOT_YET) s_q[n++] = s_q[i];
+    s_qn = n;
+}
+#endif
 /* OLDER VERSION (0.4.4): said once a start for each partner (RAM only, the last four): a door that closes and opens
    again, or the same neighbor tomorrow after a restart, is not news twice in a day. Only the shown tank's links */
 static uint32_t s_old_told[4];

@@ -2,6 +2,7 @@
 #pragma once
 #include "octo.h"
 
+#define OCTO_T_WRAP (20.0f * 3.14159265f * 16.0f)   /* its clock turns back every 1005 s: a whole number of turns of every sway it drives (0.4.5) */
 void octopus_proto_set(int on, int growth, float x, float floor, float xlo, float xhi);   /* growth 0..255: baby .. adult (twice the baby) */
 int  octopus_proto_on(void);
 void octopus_tick(float dt);

@@ -137,7 +137,15 @@ void radio_hosted_boot(void) {
     }
     if (bench) greet_mark(false);
     e.bench = bench; e.raw = raw; e.n = got > 0 ? (uint16_t)sz : 0; e.unreadable = got < 0;
-    if (ho_step(&e, false) == C6A_GREET) { ESP_LOGI(TAG, "c6: greeting the C6"); xTaskCreate(greet_task, "pt_c6_greet", 6144, NULL, 3, NULL); }
+    if (ho_step(&e, false) == C6A_GREET) {
+        ESP_LOGI(TAG, "c6: greeting the C6");
+        if (xTaskCreate(greet_task, "pt_c6_greet", 6144, NULL, 3, NULL) != pdPASS) {   /* (0.4.5, the blind review) as ho_start: no room for the
+                                                  task - the record's phase CHECK ended as "not now, not the stage's fault" (C6E_STAGE ok 2), so
+                                                  nothing stays held all boot (c6_ho_holds_restart) and the next boot is no cut check */
+            ESP_LOGE(TAG, "c6: no room for the greeting's task");
+            const c6_ho_ev_t n2 = { .type = C6E_STAGE, .ok = 2 }; ho_step(&n2, false);
+        }
+    }
     free(raw);
     radio_hosted_report();                      /* (the tank check's restart reads a startup: the radio's last state is in it) */
 }
@@ -160,6 +168,43 @@ int radio_hosted_c6_flash(home_net_c6_t *c) {
                                  : c->esc ? "the escape chain" : c->wrote || c->seen ? "a write of ours not yet confirmed" : "a check left open");
     return v;
 }
+/* (0.4.5, common/home_net.h home_net_stage) MAY AN UPDATE OVER WI-FI WRITE THE SLOT `target`? Read from the flash and the
+   record only: nothing here writes the C6, the stage or the record. HN_STAGE_FREE / _WAIT / _CABLE */
+int radio_hosted_stage_rule(const esp_partition_t *target) {
+    const bool over = target && target->address < C6_STAGE_OFFSET + sizeof(c6_stage2_t) + C6_STAGE_MAX && C6_STAGE_OFFSET < target->address + target->size;
+    home_net_c6_t c; memset(&c, 0, sizeof c);
+    int stage = HN_STG_ABSENT; bool auto_left = false; uint8_t bench = 0;
+    c6_stage2_t h; uint8_t head[128];
+    if (over) {                                  /* the slot read here, not through stage_read: a failed read must not look like no stage */
+        if (esp_flash_read(NULL, &h, C6_STAGE_OFFSET, sizeof h) != ESP_OK || esp_flash_read(NULL, head, C6_STAGE_OFFSET + sizeof h, sizeof head) != ESP_OK) stage = HN_STG_UNREAD;
+        else { const int k = c6_stage_check(&h, head, sizeof head, true); stage = k == C6S_NO_STAGE ? HN_STG_ABSENT : k == C6S_OK ? HN_STG_OURS : HN_STG_REFUSED; }
+    }
+    if (stage == HN_STG_OURS) {                  /* the record for THIS stage: none (the handover has not run), whole, or there and unreadable */
+        nvs_handle_t n; const esp_err_t o = nvs_open("radio", NVS_READONLY, &n);
+        if (o == ESP_OK) {
+            nvs_get_u8(n, "c6chk", &bench);
+            uint8_t raw[64]; size_t sz = 0;
+            const esp_err_t g = nvs_get_blob(n, "c6rec", NULL, &sz);
+            if (g == ESP_OK && sz <= sizeof raw && nvs_get_blob(n, "c6rec", raw, &sz) == ESP_OK) {
+                c6_rec_t r;
+                if (sz >= 8 && memcmp(raw, h.sha256, 8)) { /* another stage's record: none for this one (the handover starts it afresh) */ }
+                else if (sz == sizeof r && ((const c6_rec_t *)(const void *)raw)->ver == C6_REC_VER) {
+                    memcpy(&r, raw, sizeof r);
+                    c.rec = true; c.ok = r.ok; c.never = r.never; c.wrote = r.wrote; c.seen = r.seen; c.greet = r.greet; c.esc = r.esc; c.phase = r.phase;
+                    auto_left = c6_ho_will_check(&r, h.size);           /* (c6_ho.h: the rule stays there) */
+                } else c.rec_bad = true;                                 /* this stage's, another size or layout */
+            } else if (g != ESP_ERR_NVS_NOT_FOUND) c.rec_bad = true;     /* there, but it would not read */
+            nvs_close(n);
+        } else if (o != ESP_ERR_NVS_NOT_FOUND) c.rec_bad = true;         /* the namespace would not open: nothing known */
+        c.bench = bench != 0;
+    }
+    const int v = home_net_stage(over, stage, &c, auto_left);
+    ESP_LOGI(TAG, "c6: the download to %s %s", target ? target->label : "?", v == HN_STAGE_FREE ? (!over || stage == HN_STG_ABSENT ? "touches no stage" : "may write over the stage (in the C6, confirmed)")
+             : stage == HN_STG_UNREAD ? "- the stage slot would not read: not now" : stage == HN_STG_REFUSED ? "would erase a stage that is not ours or damaged - the cable"
+             : c.rec_bad ? "would erase the stage, its record unreadable - the cable"
+             : v == HN_STAGE_WAIT ? "would erase the stage the radio chip still needs - not before its update" : "would erase the stage the radio chip still needs - the cable");
+    return v;
+}
 /* (0.4.4) THE RADIO'S OWNER (common/home_net.h): one claim at a time - the link, the station or the C6's update - under a spinlock (the tank
    task claims for LINK: it never waits on the radio's own lock) */
 static portMUX_TYPE s_own_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -173,7 +218,7 @@ uint8_t radio_hosted_owner(void) { portENTER_CRITICAL(&s_own_mux); const uint8_t
 static bool stage_read(c6_stage2_t *h, bool verify, bool relay_only) {
     const esp_partition_t *run = esp_ota_get_running_partition();   /* (the stage is ota_1: never the app that runs) */
     if (run && run->address < C6_STAGE_OFFSET + sizeof *h + C6_STAGE_MAX && C6_STAGE_OFFSET < run->address + run->size) {
-        ESP_LOGE(TAG, "c6: stage 0x%x is the app's slot", (unsigned)C6_STAGE_OFFSET); return false; }
+        ESP_LOGI(TAG, "c6: no stage - 0x%x holds the running app (an update over Wi-Fi went there)", (unsigned)C6_STAGE_OFFSET); return false; }
     uint8_t head[128];                        /* (on the caller's stack: the tank task reads a header while the handover verifies) */
     if (esp_flash_read(NULL, h, C6_STAGE_OFFSET, sizeof *h) != ESP_OK || esp_flash_read(NULL, head, C6_STAGE_OFFSET + sizeof *h, sizeof head) != ESP_OK) {
         ESP_LOGE(TAG, "c6: the P4's flash would not read at 0x%x", (unsigned)C6_STAGE_OFFSET); return false; }
@@ -348,11 +393,21 @@ int radio_hosted_ho_link(void) { const c6_ho_ev_t e = { .type = C6E_LINK }; cons
 int radio_hosted_ho_link_failed(void) { const c6_ho_ev_t e = { .type = C6E_LINK_FAILED }; return ho_step(&e, false); }
 int radio_hosted_ho_esc_abort(void) { const c6_ho_ev_t e = { .type = C6E_ESC_ABORT }; return ho_step(&e, false); }
 int radio_hosted_handover_state(int *pct) { if (pct) *pct = s_ho_pct; return s_hs.ho; }
+bool radio_hosted_update_waits(void) { return c6_ho_holds_restart(&s_hs); }   /* (0.4.5) main.c's keeper restarts: c6_ho.h's rule */
 /* THE RADIO REPORT (the one-install audit's H2): the chip as last seen, kept across restarts in NVS - no bring-up, so the
    tank check on pocketank.com/help (it sends `state`) reads it on any tank. Two or three "radio report:" lines. */
 void radio_hosted_report(void) {
     const c6_rec_t *r = &s_hs.r;
-    if (!s_hs.size) { ESP_LOGI(TAG, "radio report: no stage"); return; }
+    if (!s_hs.size) {                           /* (0.4.5) the stage written over by an update over Wi-Fi, ONLY after the C6 had it confirmed
+                                                   (home_net_stage): say so from the record kept in NVS, so the help page's tank check reads
+                                                   the chip as fine, not "the radio update is missing" */
+        c6_rec_t k; size_t sz = sizeof k; nvs_handle_t n; bool kept = false;
+        if (nvs_open("radio", NVS_READONLY, &n) == ESP_OK) { kept = nvs_get_blob(n, "c6rec", &k, &sz) == ESP_OK && sz == sizeof k && k.ver == C6_REC_VER && k.ok; nvs_close(n); }
+        if (!kept) { ESP_LOGI(TAG, "radio report: no stage"); return; }
+        ESP_LOGI(TAG, "radio report: stage relay v%u %02x%02x%02x%02x IN THE C6 | hosted %u.%u.%u%s | relay v%u%s (the stage itself written over by an update)", k.rep.rv,
+                 k.sha[0], k.sha[1], k.sha[2], k.sha[3], k.rep.hv[0], k.rep.hv[1], k.rep.hv[2], k.rep.hv_said ? "" : " (did not say)", k.rep.rv, k.rep.heard ? "" : " (no relay)");
+        return;
+    }
     ESP_LOGI(TAG, "radio report: stage relay v%u %02x%02x%02x%02x %s | hosted %u.%u.%u%s | relay v%u%s", s_hs.rv, r->sha[0], r->sha[1], r->sha[2],
              r->sha[3], r->ok ? "IN THE C6" : r->rep.checks ? "not in the C6" : "never checked", r->rep.hv[0], r->rep.hv[1], r->rep.hv[2], r->rep.hv_said ? "" : " (did not say)", r->rep.rv, r->rep.heard ? "" : " (no relay)");
     ESP_LOGI(TAG, "radio report: last %s, %s | writes %u/%d (auto %u/%d), %d left | back %u quiet %u checks %u%s%s%s | deaf %u/%d code 0x%02x%s", r->rep.last < sizeof HO / sizeof HO[0] ? HO[r->rep.last] : "?",

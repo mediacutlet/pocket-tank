@@ -3,6 +3,11 @@
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "esp_log.h"
+#ifdef TANK_P4
+#include "backlight_map.h"
+#include "render.h"
+#include "esp_timer.h"
+#endif
 
 static const char *TAG = "brightness";
 static int s_pct = 100, s_applied = -1;
@@ -33,8 +38,29 @@ bool brightness_set_level(int pct) {
 void brightness_preview(int pct) { if (level_ok(pct)) { s_pct = pct; s_applied = -1; } }
 void brightness_restore(void) { s_pct = s_saved; s_applied = -1; }   /* a preview undone: the saved level back, nothing written */
 void brightness_cycle(void) { brightness_set_level(s_pct == 100 ? 60 : s_pct == 60 ? 30 : 100); }
+#ifdef TANK_P4
+static bl_k_settle_t s_ks;                 /* the picture's k, held still while the slider moves (backlight_map.h) */
+static bool s_raw;                         /* the director wrote the panel itself: the picture undimmed until the next level */
+void brightness_director_raw(void) { s_raw = true; }
+#endif
 void brightness_apply(bool night) {
+#ifdef TANK_P4
+    const int target = bl_level(s_pct, night);   /* (backlight_map.h: the same arithmetic as before, in one place with k's) */
+#else
     int target = s_pct * 255 / 100;
     if (night) target = target * 6 / 10;
+#endif
+#ifdef TANK_P4
+    if (target != s_applied) { display_port_set_brightness((uint8_t)target); s_applied = target; s_raw = false; }
+#else
     if (target != s_applied) { display_port_set_brightness((uint8_t)target); s_applied = target; }
+#endif
+#ifdef TANK_P4
+    /* THE LIGHT OFF ON THE BIG SCREENS (0.4.5, backlight_map.h): what the floor keeps the backlight from taking off,
+       the picture takes off (render_set_night_k: the night's palette and every glow, x k; a new k bakes the scene again).
+       The light-off share whatever the light is now: the render takes it on night frames only, so the frame the light
+       goes off in has it already (review finding 1: tank_tick flips the night after this call) */
+    render_set_night_k(s_raw ? 256 : bl_k_settle(&s_ks, (int)bl_light_off_k256(s_pct, BL_FLOOR), esp_timer_get_time(), night));
+       /* (the director's `bright` / `bldty`: the picture as the floors were measured against, undimmed - review note 7) */
+#endif
 }

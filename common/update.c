@@ -7,6 +7,7 @@
 #include "progression.h"     /* version_port_string */
 #include "touch_gate.h"
 #include "wifi_nets.h"
+#include "upd_hint.h"        /* (0.4.5) PT_UPD_HINT_SHOW: the update hint's row (off) */
 #include <stdio.h>
 #include <string.h>
 
@@ -155,6 +156,23 @@ static void page_bg(uint16_t *fb, int stride) {
 static bool in_box(float x, float y, int bx, int by, int bw, int bh, int slop) {
     return x >= bx - slop && x < bx + bw + slop && y >= by - slop && y < by + bh + slop;
 }
+#if PT_UPD_HINT_SHOW
+/* THE UPDATE HINT'S ROW (0.4.5, placement 2; prepared, not approved: upd_hint.h). Where the two quiet lines stand while a
+   hint names a newer release: the mark, the release in words, and NOT NOW at the right (it is never offered again). The
+   row itself is no button: CHECK FOR UPDATES above it is the way on, as ever. */
+#define UH_NO_W(sc) ((sc) == 3 ? 120 : 92)
+static void hint_row(uint16_t *fb, int stride, int x, int y, int w, int h, int sc) {
+    char v[20], line[40]; uh_words(net_port_hint_offer(), v, sizeof v); snprintf(line, sizeof line, UH_W_ROW, v);
+    render_button(fb, stride, x, y, w, h, C_INNER, C_EDGE, "", sc);
+    render_hint_mark(fb, stride, x + h / 2, y + h / 2, h / 2 - 6);
+    render_text(fb, stride, x + h + 4, y + (h - 14) / 2, 2, C_TEXT, line);          /* (scale 2 on both: the words fit beside NOT NOW) */
+    render_button(fb, stride, x + w - UH_NO_W(sc) - 4, y + 4, UH_NO_W(sc), h - 8, C_GO, C_GO_E, UH_W_NO, 2);
+}
+static bool hint_no_hit(float x, float y, int bx, int by, int w, int h, int sc) {   /* NOT NOW's box, 6 px out */
+    return net_port_hint_offer() && in_box(x, y, bx + w - UH_NO_W(sc) - 4, by + 4, UH_NO_W(sc), h - 8, 6);
+}
+#define UPD_TAP_HINT_NO 64                                  /* (outside UPD_TAP_FORGET .. _3) */
+#endif
 
 /* ====================================================================
  * 1. THE UPDATES PAGE in the tank (no radio)
@@ -284,6 +302,9 @@ static uint32_t wu_key(void) {
     char code[NET_CODE_LEN + 1]; if (net_port_board_code(code)) { WU_STR(code); WU_MIX(net_port_crew()); }
     const wifi_nets_t *w = net_port_nets(); WU_MIX(w->n); WU_MIX(updates_forget_row());
     for (int i = 0; i < w->n && i < WIFI_NETS_MAX; i++) { WU_STR(w->net[i].ssid); WU_MIX(w->net[i].joined); }
+#if PT_UPD_HINT_SHOW
+    WU_MIX(net_port_hint_offer());
+#endif
     return h;
 }
 static void render_updates_wide(uint16_t *fb, int stride) {
@@ -300,8 +321,13 @@ static void render_updates_wide(uint16_t *fb, int stride) {
     char code[NET_CODE_LEN + 1];
     if (net_port_board_code(code)) wu_info(fb, stride, 2, net_port_crew() ? "HATCHERY CREW" : "BOARD CODE", code);
     render_button(fb, stride, WU_FX(WU_LX), WU_FY(WU_CHECK_Y), WU_W, WU_BTN_H, C_GO, C_GO_E, "CHECK FOR UPDATES", 3);
+#if PT_UPD_HINT_SHOW
+    if (net_port_hint_offer()) hint_row(fb, stride, WU_FX(WU_LX), WU_FY(WU_TEXT_Y - 6), WU_W, WU_BTN_H, 3); else
+#endif
+    {
     render_text(fb, stride, WU_FX(WU_LX), WU_FY(WU_TEXT_Y), 2, C_QUIET, "WHILE UPDATING, THE BOARD");
     render_text(fb, stride, WU_FX(WU_LX), WU_FY(WU_TEXT_Y + 22), 2, C_QUIET, "PAUSES AND REBOOTS ITSELF");
+    }
     render_button(fb, stride, WU_FX(WU_LX), WU_FY(WU_BACK_Y), WU_BACK_W, WU_BACK_H, C_INNER, C_EDGE, "BACK", 3);
     /* WI-FI */
     render_big_pane(fb, stride, BIG_WD_X, BIG_WD_W, true);
@@ -334,6 +360,9 @@ static int updates_wide_tap(float x, float y) {                  /* frame px */
     if (render_big_rail_hit(x, y) == BIG_RAIL_SETTINGS) return UPD_TAP_CLOSE;
     if (in_box(x, y, WU_LX, WU_BACK_Y, WU_BACK_W, WU_BACK_H, 12)) return UPD_TAP_CLOSE;
     if (in_box(x, y, WU_LX, WU_CHECK_Y, WU_W, WU_BTN_H, 8)) return UPD_TAP_CHECK;
+#if PT_UPD_HINT_SHOW
+    if (hint_no_hit(x, y, WU_LX, WU_TEXT_Y - 6, WU_W, WU_BTN_H, 3)) return UPD_TAP_HINT_NO;
+#endif
     if (in_box(x, y, WU_RX, WU_ADD_Y, WU_RW, WU_BTN_H, 8)) return UPD_TAP_ADD;
     if (x >= WU_FORGET_X - 10 && x < WU_FORGET_X + WU_FORGET_W + 10 && y >= WU_NET_Y0 - 6 && y < WU_NET_Y0 + WIFI_NETS_MAX * WU_NET_DY) {
         const int r = (int)(y - (WU_NET_Y0 - 6)) / WU_NET_DY;                           /* a saved network's FORGET, its own row's */
@@ -364,8 +393,13 @@ void render_updates_page(uint16_t *fb, int stride) {
     char code[NET_CODE_LEN + 1];
     if (net_port_board_code(code)) info_row(fb, stride, 2, net_port_crew() ? "HATCHERY CREW" : "BOARD CODE", code);
     render_button(fb, stride, UPD_CHECK_X, UPD_CHECK_Y, UPD_CHECK_W, UPD_CHECK_H, C_GO, C_GO_E, "CHECK FOR UPDATES", 2);
+#if PT_UPD_HINT_SHOW
+    if (net_port_hint_offer()) hint_row(fb, stride, UPD_X, UPD_TEXT_Y - 4, UPD_W, UPD_BTN40, 2); else   /* (0.4.5, placement 2) */
+#endif
+    {
     render_text(fb, stride, UPD_X, UPD_TEXT_Y, 2, C_QUIET, "WHILE UPDATING, THE BOARD");      /* Strato's words, 2026-11-04 */
     render_text(fb, stride, UPD_X, UPD_TEXT_Y + 20, 2, C_QUIET, "PAUSES AND REBOOTS ITSELF");
+    }
     {   /* THE WI-FI DOOR: a settings tile across the page - the picture, a small name over what is saved, the arrow that says it opens */
         const int nets = net_port_creds_count(), y = UPD_DOOR_Y;
         render_button(fb, stride, UPD_X, y, UPD_W, UPD_DOOR_H, C_INNER, C_DIM, "", 2);
@@ -378,6 +412,15 @@ void render_updates_page(uint16_t *fb, int stride) {
     }
     page_back(fb, stride);
 }
+#if PT_UPD_HINT_SHOW
+void updates_hint_no_where(int *x, int *y);
+void updates_hint_no_where(int *x, int *y) {                /* NOT NOW's middle in frame px (the sim's pictures press it) */
+#ifdef TANK_P4
+    if (!render_big_pocket()) { *x = WU_LX + WU_W - UH_NO_W(3) - 4 + UH_NO_W(3) / 2; *y = WU_TEXT_Y - 6 + WU_BTN_H / 2; return; }
+#endif
+    *x = PAGE_X + UPD_X + UPD_W - UH_NO_W(2) - 4 + UH_NO_W(2) / 2; *y = PAGE_Y + UPD_TEXT_Y - 4 + UPD_BTN40 / 2;
+}
+#endif
 /* the taps. BACK: the settings foot's band (no reach above it, 14 under, 12 to each side - the GRAPHICS page's BACK);
    the wide buttons 8 px out; a FORGET 8 to the sides and 3 up and down (half the gap to the next row's) */
 int updates_page_tap(float x, float y) {
@@ -389,6 +432,9 @@ int updates_page_tap(float x, float y) {
         return s_nets ? UPD_TAP_NETS_BACK : UPD_TAP_CLOSE;
     if (!s_nets) {
         if (in_box(x, y, UPD_CHECK_X, UPD_CHECK_Y, UPD_CHECK_W, UPD_CHECK_H, 8)) return UPD_TAP_CHECK;
+#if PT_UPD_HINT_SHOW
+        if (hint_no_hit(x, y, UPD_X, UPD_TEXT_Y - 4, UPD_W, UPD_BTN40, 2)) return UPD_TAP_HINT_NO;
+#endif
         if (in_box(x, y, UPD_X, UPD_DOOR_Y, UPD_W, UPD_DOOR_H, 8)) return UPD_TAP_NETS;
         return UPD_TAP_NONE;
     }
@@ -415,6 +461,9 @@ int updates_page_touch(float x, float y, bool down, int64_t now_us) {
         int h = updates_page_tap(x, y);
         float dx = x - s_px, dy = y - s_py;
         const bool tap = h && h == s_hit && dx * dx + dy * dy < 24 * 24;
+#if PT_UPD_HINT_SHOW
+        if (tap && h == UPD_TAP_HINT_NO) { net_port_hint_decline(0); h = UPD_TAP_NONE; }   /* NOT NOW: the row goes, the release is not offered again */
+#endif
         if (tap && h >= UPD_TAP_FORGET) {
             const int row = h - UPD_TAP_FORGET;
             if (updates_forget_row() != row) {                                        /* SURE? - on this row's network (another's goes out) */
@@ -462,8 +511,9 @@ static struct {
     char title[24], line1[40], line2[40]; bool line1_ascii;
 #ifdef TANK_P4
     char line3[40], line4[40];                              /* (0.4.4) a third and fourth line, the big screens' message pane only */
-    bool wait;                                              /* (0.4.4) the busy page while update mode lets go of the Wi-Fi: no CANCEL */
 #endif
+    bool wait;                                              /* (0.4.4) the busy page while update mode lets go of the Wi-Fi: no CANCEL
+                                                               (0.4.5 audit: the pocket boards too, a settled CANCEL's worker) */
     const char *primary, *secondary, *tertiary; int act_primary, act_secondary, act_tertiary;
     /* the keyboard */
     int  kb_mode, kb_page; bool kb_caps;
@@ -471,6 +521,9 @@ static struct {
        reports no position on the device, the tank's touch port does the same */
     bool down; float px, py, lx, ly; int hit;
     float hold_t0; bool holding;             /* the OFFER's UPDATE held (Strato 11-06: an install has no way back - a 1 s hold, not a tap) */
+    bool left_back;                          /* (0.4.5) BACK TO TANK was let go on: drawn pressed until the tank is back */
+    bool canceling;                          /* (0.4.5) CANCEL tapped mid-download: the port's own answer decides the page (no CANCEL now) */
+    float cancel_t;                          /* (0.4.5 audit) how long ONE MOMENT has waited for that answer */
 } s;
 
 /* ---- the keyboard ----
@@ -552,7 +605,8 @@ static void draw_field(uint16_t *fb, int stride, double clock) {    /* the typed
 
 /* ---- the pages ---- */
 
-static void go(int step, int page) { s.step = step; s.page = page; s.t = 0; s.hit = HIT_NONE; s.holding = false; }
+static void go(int step, int page) { s.step = step; s.page = page; s.t = 0; s.hit = HIT_NONE; s.holding = false; s.canceling = false; }   /* (0.4.5: a page
+                                                                   change ends a CANCEL's wait - no later page loses its CANCEL) */
 /* the message page: a title, two lines, up to three actions (row A: primary
  * left, secondary right; row B: tertiary left) and BACK TO TANK (row B,
  * right when a tertiary sits beside it, else centred) */
@@ -583,18 +637,23 @@ static void busy(const char *title) {
     snprintf(s.title, sizeof s.title, "%s", title);
     s.percent = -1;
     s.page = UPD_PG_BUSY; s.t = 0; s.hit = HIT_NONE;
-#ifdef TANK_P4
     s.wait = false;
-#endif
 }
-#ifdef TANK_P4
 void update_show_wait(void) { busy("ONE MOMENT"); s.wait = true; }   /* (0.4.4, Strato's words 11-27; no CANCEL: nothing reads a tap now) */
-#endif
 static void start_scan(void)    { net_port_scan_start(); s.n_aps = 0; s.list_page = 0; go(STEP_SCANNING, UPD_PG_BUSY); busy("LOOKING FOR NETWORKS"); }
 static void start_connect(void) { net_port_connect_start(s.ssid, s.pass); go(STEP_CONNECTING, UPD_PG_BUSY); busy("CONNECTING TO"); }
 static void start_check(void)   { net_port_check_start(); s.have_m = false; go(STEP_CHECKING, UPD_PG_BUSY); busy("CHECKING FOR UPDATES"); }
-static void start_install(void) { net_port_install_start(); go(STEP_INSTALLING, UPD_PG_BUSY); busy("DOWNLOADING"); s.percent = 0; }
+static void start_install(void) { net_port_install_start(); go(STEP_INSTALLING, UPD_PG_BUSY); busy("DOWNLOADING"); s.percent = 0; s.canceling = false; }
 static void leave(int outcome)  { s.outcome = outcome; s.step = STEP_NONE; }
+/* (0.4.5, the Help forum's report; Strato 12-15 "Yes, those three") BACK TO TANK PRESSED: lit the moment a finger is down
+   on it, and kept lit once let go - the tank takes a few seconds to come back (the radio off, the tank loaded) and the
+   last frame stays on the glass all that time. The look is the HOLD fill this page already has (C_FILL, C_GO_E edge):
+   a change of fill AND of edge, never of color alone. (The review of 5d4c5ea6) THE LOOK AND THE ACTION AGREE: lit while a
+   press that began on it is on it, and a release anywhere on it leaves - however far the finger drifted inside it (kids'
+   fingers drift); kept lit only by such a release, never by the page closing itself (UP TO DATE's countdown) */
+static bool back_lit(void) { return s.left_back || (s.down && s.hit == HIT_BACK && update_hit(s.lx, s.ly) == HIT_BACK); }
+#define BACK_FILL (back_lit() ? C_FILL : C_INNER)
+#define BACK_EDGE (back_lit() ? C_GO_E : C_EDGE)
 static void type_password(bool fresh);
 /* SEVERAL SAVED NETWORKS (0.4.2, wifi_nets.h). The one used last is tried first, straight away, as when the tank
  * kept one - nothing is slower for it. Only when it is NOT IN RANGE does the tank look (one scan) and join the
@@ -634,16 +693,20 @@ static const int CAL_X[3] = { 48, TANK_W / 2, TANK_W - 48 }, CAL_Y[3] = { 40, TA
 #endif
 static int s_cal = -1;
 int update_calib_target(int *x, int *y) { if (s_cal < 0 || s_cal > 8) return -1; *x = CAL_X[s_cal % 3]; *y = CAL_Y[s_cal / 3]; return s_cal; }
-void update_debug_calib(void) {
-    if (s.step == STEP_NONE) return;
+bool update_downloading(void) { return s.step == STEP_INSTALLING || s.step == STEP_RESTART; }   /* (the blind review's 6: the
+                                     console's calibration pages and channel wait; an abort past 99% is ignored, the image lands) */
+bool update_debug_calib(void) {
+    if (s.step == STEP_NONE || update_downloading()) return false;
     net_port_abort(); s_cal = 0; s.hit = HIT_NONE;
     s.step = STEP_LIST; s.page = UPD_PG_CALIB;            /* a step the tick leaves alone: the crosshairs stay up */
+    return true;
 }
-void update_debug_keyboard(void) {
-    if (s.step == STEP_NONE) return;
+bool update_debug_keyboard(void) {
+    if (s.step == STEP_NONE || update_downloading()) return false;
     net_port_abort(); s.step = STEP_LIST;
     snprintf(s.ssid, sizeof s.ssid, "calibration"); s.secured = true; s.saved = false;
     type_password(true);
+    return true;
 }
 static void begin(int battery_pct, bool on_power, bool add) {
     memset(&s, 0, sizeof s);
@@ -681,9 +744,11 @@ static void fail(int err) {
     case NET_ERR_RADIO:     message("NO RADIO", "THE WI-FI RADIO DID NOT", false, "START. TRY AGAIN LATER", NULL, 0, NULL, 0); break;
     case NET_ERR_BOARD:     message("WRONG BOARD", "THIS UPDATE IS FOR", false, "ANOTHER BOARD. NOTHING CHANGED", NULL, 0, NULL, 0); break;
 #ifdef TANK_P4
-    case NET_ERR_LATER:     message("NETWORK SAVED", "THIS TANK CAN SAVE A NETWORK", false, "AND CHECK THE TIME.", NULL, 0, NULL, 0);   /* (0.4.4, Strato's */
-                            snprintf(s.line3, sizeof s.line3, "UPDATES OVER WIFI FOR HOME TANK");                                    /*  words 11-28, on the 10.1: */
-                            snprintf(s.line4, sizeof s.line4, "COMING SOON."); break;                                                /*  "NOT YET" read as wrong) */
+    /* (0.4.5) NETWORK SAVED / ... UPDATES OVER WIFI FOR HOME TANK / COMING SOON. (0.4.4's NET_ERR_LATER) is gone: the big
+       screens check and install over Wi-Fi (docs/home-wifi-0.4.4.md section 12) */
+    case NET_ERR_CABLE:     message("NEEDS THE CABLE", "THIS UPDATE IS INSTALLED", false, "FROM POCKETANK.COM/INSTALL", NULL, 0, NULL, 0); break;   /* (0.4.5: the C6's
+                               stage still needed and the handover will not get there by itself - the install page writes both; the
+                               words are the needs_cable offer's, approved) */
     case NET_ERR_RADIO_UPDATE: message("NOT YET", "THE RADIO CHIP NEEDS ITS UPDATE.", false, "LEAVE THE TANK SWIMMING A FEW", NULL, 0, NULL, 0);   /* (0.4.4, Strato's */
                             snprintf(s.line3, sizeof s.line3, "MINUTES, THEN TRY AGAIN."); break;                               /*  words 11-27) */
 #endif
@@ -702,6 +767,9 @@ static void act(int a) {
     default:                leave(UPD_BACK); break;
     }
 }
+#ifdef TANK_P4
+static int s_may;                                           /* (0.4.5) net_port_install_may's answer at the check */
+#endif
 static bool newer(const update_manifest_t *m) { return m->release_num > (uint32_t)PT_RELEASE_NUM; }
 /* the board whose version this tank should run (0.3.9.3): the board it IS, by
  * the boot's chip probe, else this build's own. They differ when another
@@ -753,6 +821,11 @@ void update_tick(float dt) {
             else if (!crossgrade() && !newer(m)) { message("UP TO DATE", "YOUR TANK HAS THE LATEST", false, "VERSION", NULL, 0, NULL, 0); s.step = STEP_UP_TO_DATE; }
             else if (m->needs_cable || (min_from_num(m) && min_from_num(m) > (uint32_t)PT_RELEASE_NUM))
                 message("NEEDS THE CABLE", "THIS UPDATE IS INSTALLED", false, "FROM POCKETANK.COM/INSTALL", NULL, 0, NULL, 0);
+#ifdef TANK_P4
+            /* (0.4.5) the big screens: no offer the download would refuse - the radio chip's update still waits in the slot
+               the download writes (home_net.h home_net_stage; asked again before the first byte) */
+            else if ((s_may = net_port_install_may()) != NET_ERR_NONE) fail(s_may);   /* (asked once: a flash read and a log line) */
+#endif
             else go(STEP_OFFER, UPD_PG_OFFER);
         } else if (st == NET_FAILED) fail(net_port_fail_reason());
         break; }
@@ -762,9 +835,16 @@ void update_tick(float dt) {
     case STEP_INSTALLING: {
         int pct = s.percent;
         st = net_port_install_state(&pct);
-        s.percent = pct;
+        if (!s.canceling) s.percent = pct;                   /* (a CANCEL's wait: ONE MOMENT's spinner, no bar) */
         if (st == NET_DONE) go(STEP_RESTART, UPD_PG_BUSY), busy("INSTALLED"), s.percent = 100;
         else if (st == NET_FAILED) fail(net_port_fail_reason());
+        /* (0.4.5 audit) ONE MOMENT HAS AN END. The port answers a CANCEL when its download next looks - but a dead connection
+           holds a read up to the HTTP timeout (20 s), and the TLS handshake never looks at all. Past UPD_CANCEL_WAIT_S the
+           page asks the port to settle it: true = the download had not reached the image's check, and now never will (the
+           worker stops at its next look; nothing closes its stream under it) - so CANCELED / NOTHING HAS CHANGED is true,
+           with BACK TO TANK. false = every byte is in and the slot is being armed (af9ae0be: never CANCELED then): a
+           moment's work on the board's own flash, and its answer (INSTALLED, or NOT VERIFIED) decides the page */
+        else if (s.canceling && (s.cancel_t += dt) >= UPD_CANCEL_WAIT_S && net_port_cancel_settled()) fail(NET_ERR_ABORTED);
         break; }
     case STEP_RESTART:
         if (s.t > 1.2f) leave(UPD_RESTART);
@@ -776,6 +856,7 @@ void update_tick(float dt) {
 /* ---- hits ---- */
 #ifdef TANK_P4
 static int update_hit_wide(float x, float y);
+static void wk_press(int i);                            /* (0.4.5) the big screens' keyboard (below) */
 #endif
 int update_hit(float x, float y) {
 #ifdef TANK_P4
@@ -786,7 +867,7 @@ int update_hit(float x, float y) {
     case UPD_PG_POWER:
         return in_box(x, y, UPD_BTN_MID_X, UPD_BTN_Y, UPD_BTN_W, UPD_BTN_H, 10) ? HIT_BACK : HIT_NONE;
     case UPD_PG_BUSY:
-        if (s.step == STEP_RESTART) return HIT_NONE;
+        if (s.step == STEP_RESTART || s.canceling || s.wait) return HIT_NONE;
         return in_box(x, y, UPD_BTN_MID_X, UPD_BTN_Y, UPD_BTN_W, UPD_BTN_H, 10) ? HIT_CANCEL : HIT_NONE;
     case UPD_PG_SCAN: {
         if (in_box(x, y, UPD_BTN_L_X, UPD_BTN_Y, UPD_BTN_W, UPD_BTN_H, 8)) return HIT_BACK;
@@ -836,7 +917,12 @@ static void activate(int id) {
     case UPD_PG_BUSY:
         if (id != HIT_CANCEL) break;
         net_port_abort();
-        if (s.step == STEP_INSTALLING) fail(NET_ERR_ABORTED); else leave(UPD_BACK);
+        /* (0.4.5, the safety review) mid-download the page no longer says CANCELED itself: the port answers - ABORTED before the
+           slot was armed (CANCELED / NOTHING HAS CHANGED, true), or DONE if the image was already verified and armed (INSTALLED,
+           the restart - also true). CANCEL goes from the page until then */
+        if (s.step == STEP_INSTALLING) { s.canceling = true; s.cancel_t = 0; snprintf(s.title, sizeof s.title, "ONE MOMENT"); s.percent = -1; }   /* (the blind review: at
+                                   once, ONE MOMENT - the words the big screens' wait already uses - the spinner, no button, until the answer) */
+        else leave(UPD_BACK);
         break;
     case UPD_PG_SCAN: {
         int pages = (s.n_aps + UPD_ROWS_PER - 1) / UPD_ROWS_PER;
@@ -861,12 +947,18 @@ static void activate(int id) {
         }
         break; }
     case UPD_PG_PASSWORD: {
+#ifdef TANK_P4
+        if (!render_big_pocket()) { wk_press(id - HIT_KEY0); break; }   /* (0.4.5) the big screens' own keyboard */
+#endif
         int cell = id - HIT_KEY0;
         if (cell == KB_CHARS + FK_BACK) { if (s.n_aps) go(STEP_LIST, UPD_PG_SCAN); else start_scan(); }   /* the text is kept; no list yet (a saved network's retype): scan */
         else if (cell == KB_CHARS + FK_JOIN) { if (strlen(s.pass) >= 8 || !s.secured) start_connect(); }
         else kb_key(cell);
         break; }
     case UPD_PG_OFFER:
+#if PT_UPD_HINT_SHOW
+        if (id == HIT_NO) net_port_hint_decline(s.m.release_num);   /* (0.4.5) NOT NOW to this release: no mark for it again */
+#endif
         if (id == HIT_YES) start_install(); else if (id == HIT_NO) leave(UPD_BACK);
         break;
     case UPD_PG_MESSAGE:
@@ -898,7 +990,12 @@ void update_touch(float x, float y, bool down) {
         x = s.lx; y = s.ly;                              /* where the finger was, not where "nothing" is */
         int h = update_hit(x, y);
         float dx = x - s.px, dy = y - s.py;
-        if (h && h == s.hit && dx * dx + dy * dy < 30 * 30 && !(s.page == UPD_PG_OFFER && h == HIT_YES)) activate(h);   /* (UPDATE: its hold, not a tap) */
+        if (h == HIT_BACK && s.hit == HIT_BACK) { activate(h); if (s.outcome == UPD_BACK) s.left_back = true; }   /* (BACK TO TANK: on it at both ends) */
+#ifdef TANK_P4
+        else if (!render_big_pocket() && s.page == UPD_PG_PASSWORD) { if (h && h == s.hit) activate(h); }   /* (0.4.5) a big screen's key: let go on the key
+                                                                   it pressed, however far it drifted inside it */
+#endif
+        else if (h && h == s.hit && dx * dx + dy * dy < 30 * 30 && !(s.page == UPD_PG_OFFER && h == HIT_YES)) activate(h);   /* (UPDATE: its hold, not a tap) */
         s.hit = HIT_NONE; s.holding = false;
     }
     s.down = down;
@@ -931,7 +1028,7 @@ static void wrap2(const char *src, char *l1, char *l2, size_t cap) {   /* two li
 void render_clock_sync(uint16_t *fb, int stride, double clock) {   /* the loading screen's look (10-31): the tank's WAKING THE TANK follows on the same water */
     render_loading(fb, stride, "WAKING UP", clock, "CHECKING THE TIME");
 }
-#ifdef TANK_P4
+#if defined(TANK_P4) || PT_UPD_HINT_SHOW
 void render_clock_sync_line(uint16_t *fb, int stride, double clock, const char *line) {
     render_loading(fb, stride, "WAKING UP", clock, line && *line ? line : "CHECKING THE TIME");
 }
@@ -942,9 +1039,14 @@ void render_clock_sync_line(uint16_t *fb, int stride, double clock, const char *
    way out is a button on the page (BACK TO TANK, CANCEL, NOT NOW). The steps, the words, the hold on UPDATE and the
    keyboard's keys are update mode's own; only the places and the sizes are these. The crosses (UPD_PG_CALIB) are the
    whole glass already. All in FRAME px. */
-#define WM_X         (BIG_WC_X + 24)
-#define WM_W         (BIG_WC_W - 48)
-#define WM_CX        (BIG_WC_X + BIG_WC_W / 2)
+/* (0.4.5, Strato 12-15 "Yes, full width") UPDATE MODE ACROSS THE GLASS: no side menu (it answered nothing here - update mode
+   hands every touch to these pages), the panel across the whole glass with the same margin all round, centered. The tank's own
+   pages (UPDATES under SETTINGS included) keep the menu and BIG_WC_* */
+#define UM_X         BIG_WC_Y                           /* the panel: the same margin as at the top */
+#define UM_W         (TANK_W - 2 * BIG_WC_Y)
+#define WM_X         (UM_X + 24)
+#define WM_W         (UM_W - 48)
+#define WM_CX        (UM_X + UM_W / 2)
 #define WM_MY        (BIG_WC_Y + BIG_WC_H / 2)          /* the message pages hang from the pane's middle */
 #define WM_BTN_W     300
 #define WM_BTN_H     56
@@ -960,15 +1062,11 @@ void render_clock_sync_line(uint16_t *fb, int stride, double clock, const char *
 #define WM_ARROW_W   60
 #define WM_ARROW_X   (WM_X + WM_W - WM_ARROW_W)
 #define WM_LIST_Y    (BIG_WC_Y + BIG_WC_H - 24 - WM_BTN_H)   /* the list's two buttons, in the pane's foot */
-#define WM_KB_PX     134                                /* the keyboard */
-#define WM_KB_W      126
-#define WM_KB_PY     144
-#define WM_KB_H      132
-#define WM_KB_T      (BIG_WC_Y + (BIG_WC_H - 548) / 2)  /* PASSWORD FOR's line; the field and the keys under it */
+#define WM_KB_T      (BIG_WC_Y + 24)                    /* PASSWORD FOR's line; the field and the keys under it (0.4.5: at the top, for taller keys) */
 #define WM_FIELD_Y   (WM_KB_T + 44)
 #define WM_FIELD_H   60
 #define WM_KB_Y      (WM_KB_T + 128)
-#define WM_FIELD_VISIBLE 46                             /* characters that fit the field at scale 3 */
+#define WM_FIELD_VISIBLE 62                             /* characters that fit the field at scale 3 (the full-width field) */
 static void wm_text_c(uint16_t *fb, int stride, int y, int scale, uint32_t rgb, const char *s_) {
     render_text(fb, stride, WU_FX(WM_CX - render_text_w(s_, scale) / 2), WU_FY(y), scale, rgb, s_);
 }
@@ -980,27 +1078,88 @@ static void wm_btn(uint16_t *fb, int stride, int x, int y, uint32_t fill, uint32
 }
 static int wm_primary_x(void) { return s.secondary ? WM_BTN_L_X : WM_BTN_MID_X; }
 static int wm_pages(void) { return (s.n_aps + WM_ROWS - 1) / WM_ROWS; }
-static int wm_kb_hit(float x, float y) {
-    if (x < WM_X - 14 || x >= WM_X + (UPD_KB_COLS - 1) * WM_KB_PX + WM_KB_W + 14 || y < WM_KB_Y - 14 || y >= WM_KB_Y + (UPD_KB_ROWS - 1) * WM_KB_PY + WM_KB_H + 14) return HIT_NONE;
-    int col = (int)((x - WM_X + (WM_KB_PX - WM_KB_W) / 2) / WM_KB_PX), row = (int)((y - WM_KB_Y + (WM_KB_PY - WM_KB_H) / 2) / WM_KB_PY);
-    if (col < 0) col = 0;
-    if (col >= UPD_KB_COLS) col = UPD_KB_COLS - 1;
-    if (row < 0) row = 0;
-    if (row >= UPD_KB_ROWS) row = UPD_KB_ROWS - 1;
-    return HIT_KEY0 + row * UPD_KB_COLS + col;
+/* THE BIG SCREENS' KEYBOARD (0.4.5; Strato 12-15, "the keys can be smaller", then "Yes, this layout"). The pocket boards'
+ * 7 x 3 keyboard grown to the big glass was borrowed; this is the big screens' own, on their Wi-Fi password page only:
+ *   letters: 1 .. 0 / q .. p / a .. l / CAPS z .. m DEL / !?# SPACE BACK JOIN
+ *   symbols: the 32 symbols in four rows (the digits stay on the letters page) / ABC SPACE BACK JOIN
+ * The keys' width is the panel's (WK_X, WK_W): a wider panel widens the keys and nothing else. THE PRESS RULES (approved
+ * with it): a key lights while a finger that pressed it is on it; it types when that finger lifts still on it, however
+ * far it drifted inside; slid off, nothing; a tap in a gap between keys is no key (a key answers only inside its own
+ * drawn square). CAPS stays on until tapped again. The typed text is never logged (update_mode.c) */
+#define WK_X   WM_X                                     /* the keyboard's band: the panel's */
+#define WK_W   WM_W
+#define WK_G   10                                       /* the gap */
+#define WK_H   (TANK_H >= 800 ? 100 : 90)               /* a key's height, as the glass allows (the 10.1 and 8 inch 100, the Tab5 and 7 inch 90);
+                                                           its width is the band's tenth, less the gap (107 at full width) */
+#define WK_MAX 48
+enum { WK_CHAR, WK_CAPS, WK_DEL, WK_MODE, WK_SPACE, WK_BACK, WK_JOIN };
+typedef struct { int16_t x, y, w, h; uint8_t kind; char ch; } wk_key_t;
+static const char *const WK_ROWS[2][4] = { { "1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm" },
+                                           { "!@#$%^&*()", "-_=+[]{}\\|", ";:'\",.<>/?", "`~" } };   /* the 95 printable, with SPACE */
+static int wk_layout(wk_key_t *k) {                     /* the page as it is now (s.kb_mode, s.kb_caps): the keys, in order */
+    const int pg = s.kb_mode ? 1 : 0, P = (WK_W + WK_G) / 10, K = P - WK_G, PY = WK_H + WK_G, x0 = WK_X + (WK_W - (10 * P - WK_G)) / 2;
+    int n = 0, y = WM_KB_Y;
+    for (int r = 0; r < 4; r++, y += PY) {
+        const char *row = WK_ROWS[pg][r]; const int len = (int)strlen(row); int xs = x0;
+        if (r == 3 && pg == 0) { k[n++] = (wk_key_t){ (int16_t)xs, (int16_t)y, (int16_t)(P + P / 2 - WK_G), WK_H, WK_CAPS, 0 }; xs += P + P / 2; }
+        else if (len == 9) xs += P / 2;
+        for (int i = 0; i < len; i++) {
+            char c = row[i]; if (s.kb_caps && c >= 'a' && c <= 'z') c = (char)(c - 32);
+            k[n++] = (wk_key_t){ (int16_t)(xs + i * P), (int16_t)y, (int16_t)K, WK_H, WK_CHAR, c };
+        }
+        if (r == 3) k[n++] = (wk_key_t){ (int16_t)(x0 + 10 * P - (P + P / 2)), (int16_t)y, (int16_t)(P + P / 2 - WK_G), WK_H, WK_DEL, 0 };
+    }
+    int xb = x0;
+    k[n++] = (wk_key_t){ (int16_t)xb, (int16_t)y, (int16_t)((3 * P) / 2 - WK_G), WK_H, WK_MODE, 0 }; xb += (3 * P) / 2;
+    k[n++] = (wk_key_t){ (int16_t)xb, (int16_t)y, (int16_t)((9 * P) / 2 - WK_G), WK_H, WK_SPACE, ' ' }; xb += (9 * P) / 2;
+    k[n++] = (wk_key_t){ (int16_t)xb, (int16_t)y, (int16_t)(2 * P - WK_G), WK_H, WK_BACK, 0 }; xb += 2 * P;
+    k[n++] = (wk_key_t){ (int16_t)xb, (int16_t)y, (int16_t)(2 * P - WK_G), WK_H, WK_JOIN, 0 };
+    return n;
+}
+static int wm_kb_hit(float x, float y) {                /* a key only inside its own square: a gap is no key */
+    wk_key_t k[WK_MAX]; const int n = wk_layout(k);
+    for (int i = 0; i < n; i++) if (x >= k[i].x && x < k[i].x + k[i].w && y >= k[i].y && y < k[i].y + k[i].h) return HIT_KEY0 + i;
+    return HIT_NONE;
+}
+static void wk_press(int i) {                           /* a key let go on (update_touch): what it does */
+    wk_key_t k[WK_MAX]; const int n = wk_layout(k);
+    if (i < 0 || i >= n) return;
+    const size_t len = strlen(s.pass);
+    switch (k[i].kind) {
+    case WK_CHAR: case WK_SPACE: if (len < NET_PASS_MAX) { s.pass[len] = k[i].ch; s.pass[len + 1] = 0; } break;
+    case WK_DEL:  if (len) s.pass[len - 1] = 0; break;
+    case WK_CAPS: s.kb_caps = !s.kb_caps; break;
+    case WK_MODE: s.kb_mode ^= 1; break;
+    case WK_BACK: if (s.n_aps) go(STEP_LIST, UPD_PG_SCAN); else start_scan(); break;   /* the text is kept */
+    case WK_JOIN: if (strlen(s.pass) >= 8 || !s.secured) start_connect(); break;
+    default: break;
+    }
+}
+/* (the sim's tests) the keys on the page now: how many, one's centre, and the key for a character or a function */
+int update_big_kb_count(void) { wk_key_t k[WK_MAX]; return wk_layout(k); }
+bool update_big_kb_key(int kind, char ch, int *x, int *y) {
+    wk_key_t k[WK_MAX]; const int n = wk_layout(k);
+    for (int i = 0; i < n; i++) if (k[i].kind == kind && (kind != WK_CHAR || k[i].ch == ch)) { *x = k[i].x + k[i].w / 2; *y = k[i].y + k[i].h / 2; return true; }
+    return false;
 }
 static int update_hit_wide(float x, float y) {                    /* frame px */
     switch (s.page) {
     case UPD_PG_POWER:
         return in_box(x, y, WM_BTN_MID_X, WM_BTN_Y, WM_BTN_W, WM_BTN_H, 10) ? HIT_BACK : HIT_NONE;
     case UPD_PG_BUSY:
-        if (s.step == STEP_RESTART) return HIT_NONE;
+        if (s.step == STEP_RESTART || s.canceling || s.wait) return HIT_NONE;   /* (ONE MOMENT draws no CANCEL) */
         return in_box(x, y, WM_BTN_MID_X, WM_BTN_Y, WM_BTN_W, WM_BTN_H, 10) ? HIT_CANCEL : HIT_NONE;
     case UPD_PG_SCAN: {
         if (in_box(x, y, WM_BTN_L_X, WM_LIST_Y, WM_BTN_W, WM_BTN_H, 8)) return HIT_BACK;
         if (in_box(x, y, WM_BTN_R_X, WM_LIST_Y, WM_BTN_W, WM_BTN_H, 8)) return HIT_RESCAN;
         if (y < WM_ROW_Y0 - 6 || y >= WM_ROW_Y0 + WM_ROWS * WM_ROW_DY) return HIT_NONE;
-        if (wm_pages() > 1 && x >= WM_ARROW_X - 8) return y < WM_ROW_Y0 + WM_ROWS * WM_ROW_DY / 2 ? HIT_PG_UP : HIT_PG_DOWN;
+        if (wm_pages() > 1 && x >= WM_ARROW_X - 8) {          /* (0.4.5) the two arrows answer where they are drawn, the column between them nothing */
+            const int y1 = WM_ROW_Y0 + (WM_ROWS - 1) * WM_ROW_DY;
+            if (x >= WM_ARROW_X + WM_ARROW_W + 8) return HIT_NONE;
+            if (y >= WM_ROW_Y0 - 8 && y < WM_ROW_Y0 + WM_ROW_H + 8) return HIT_PG_UP;
+            if (y >= y1 - 8 && y < y1 + WM_ROW_H + 8) return HIT_PG_DOWN;
+            return HIT_NONE;
+        }
         if (x < WM_X - 8 || x >= WM_X + WM_W + 8) return HIT_NONE;
         int r = (int)((y - WM_ROW_Y0 + 6) / WM_ROW_DY); if (r < 0) r = 0; if (r >= WM_ROWS) r = WM_ROWS - 1;
         const int i = s.list_page * WM_ROWS + r;
@@ -1031,7 +1190,8 @@ void update_big_where(int what, int *x, int *y) {
     else if (what == BIGUM_LIST_R) { *x = WM_BTN_R_X + WM_BTN_W / 2; *y = WM_LIST_Y + WM_BTN_H / 2; }
     else if (what == BIGUM_PG_UP) { *x = WM_ARROW_X + WM_ARROW_W / 2; *y = WM_ROW_Y0 + WM_ROW_H / 2; }
     else if (what == BIGUM_PG_DOWN) { *x = WM_ARROW_X + WM_ARROW_W / 2; *y = WM_ROW_Y0 + (WM_ROWS - 1) * WM_ROW_DY + WM_ROW_H / 2; }
-    else if (what >= BIGUM_KEY0) { const int c = what - BIGUM_KEY0; *x = WM_X + (c % UPD_KB_COLS) * WM_KB_PX + WM_KB_W / 2; *y = WM_KB_Y + (c / UPD_KB_COLS) * WM_KB_PY + WM_KB_H / 2; }
+    else if (what >= BIGUM_KEY0) { wk_key_t k[WK_MAX]; const int n = wk_layout(k), c = what - BIGUM_KEY0;
+        if (c < n) { *x = k[c].x + k[c].w / 2; *y = k[c].y + k[c].h / 2; } }
     else if (what >= BIGUM_ROW0) { *x = WM_X + 200; *y = WM_ROW_Y0 + (what - BIGUM_ROW0) * WM_ROW_DY + WM_ROW_H / 2; }
 }
 int update_big_rows(void) { return WM_ROWS; }
@@ -1042,8 +1202,8 @@ static void wm_chevron(uint16_t *fb, int stride, int cx, int y, bool up, uint32_
     }
 }
 static void render_update_wide(uint16_t *fb, int stride, double clock) {
-    render_big_frame_sub(fb, stride, -1);
-    render_big_pane(fb, stride, BIG_WC_X, BIG_WC_W, false);
+    render_rect(fb, stride, -PAGE_X, -PAGE_Y, TANK_W, TANK_H, C_INK);   /* (0.4.5) no side menu in update mode */
+    render_big_pane(fb, stride, UM_X, UM_W, false);
     char line[80];
     switch (s.page) {
     case UPD_PG_POWER:
@@ -1051,12 +1211,12 @@ static void render_update_wide(uint16_t *fb, int stride, double clock) {
         snprintf(line, sizeof line, "THE BATTERY IS AT %d%%", s.battery_pct);
         wm_text_c(fb, stride, WM_MY - 136, 3, C_CAPT, line);
         wm_text_c(fb, stride, WM_MY - 100, 3, C_QUIET, update_power_line());
-        wm_btn(fb, stride, WM_BTN_MID_X, WM_BTN_Y, C_INNER, C_EDGE, "BACK TO TANK");
+        wm_btn(fb, stride, WM_BTN_MID_X, WM_BTN_Y, BACK_FILL, BACK_EDGE, "BACK TO TANK");
         break;
     case UPD_PG_BUSY:
         wm_text_c(fb, stride, WM_MY - 200, 4, C_TEXT, s.title);
         if (s.step == STEP_CONNECTING) wm_atext_c(fb, stride, WM_MY - 136, 3, C_CAPT, s.ssid);
-        else if (s.step == STEP_INSTALLING || s.step == STEP_RESTART) {
+        else if ((s.step == STEP_INSTALLING && !s.canceling) || s.step == STEP_RESTART) {
             snprintf(line, sizeof line, "VERSION %s", s.m.release); wm_text_c(fb, stride, WM_MY - 136, 3, C_CAPT, line);
         }
         if (s.percent >= 0) {                                 /* the bar */
@@ -1071,7 +1231,7 @@ static void render_update_wide(uint16_t *fb, int stride, double clock) {
             static const int DX[8] = { 0, 26, 36, 26, 0, -26, -36, -26 }, DY[8] = { -36, -26, 0, 26, 36, 26, 0, -26 };
             for (int i = 0; i < 8; i++) render_rect(fb, stride, WU_FX(WM_CX + DX[i] - 6), WU_FY(WM_MY + DY[i] - 6), 12, 12, i == lit ? C_EDGE : (i + 7) % 8 == lit ? 0x5a8a94 : C_DIM);
         }
-        if (s.step != STEP_RESTART && !s.wait) wm_btn(fb, stride, WM_BTN_MID_X, WM_BTN_Y, C_INNER, C_EDGE, "CANCEL");
+        if (s.step != STEP_RESTART && !s.wait && !s.canceling) wm_btn(fb, stride, WM_BTN_MID_X, WM_BTN_Y, C_INNER, C_EDGE, "CANCEL");
         break;
     case UPD_PG_SCAN: {
         wm_text_c(fb, stride, BIG_WC_Y + 22, 4, C_TEXT, "CHOOSE YOUR NETWORK");
@@ -1094,7 +1254,7 @@ static void render_update_wide(uint16_t *fb, int stride, double clock) {
             wm_chevron(fb, stride, cx, y1 + 14, false, s.list_page < pages - 1 ? C_EDGE : C_DIM);
             for (int i = 0; i < pages; i++) render_rect(fb, stride, WU_FX(cx - 4), WU_FY((WM_ROW_Y0 + y1 + WM_ROW_H) / 2 - pages * 8 + i * 16), 8, 8, i == s.list_page ? C_EDGE : C_DIM);
         }
-        wm_btn(fb, stride, WM_BTN_L_X, WM_LIST_Y, C_INNER, C_EDGE, "BACK TO TANK");
+        wm_btn(fb, stride, WM_BTN_L_X, WM_LIST_Y, BACK_FILL, BACK_EDGE, "BACK TO TANK");
         wm_btn(fb, stride, WM_BTN_R_X, WM_LIST_Y, C_INNER, C_EDGE, "SCAN AGAIN");
         break; }
     case UPD_PG_PASSWORD: {
@@ -1110,27 +1270,23 @@ static void render_update_wide(uint16_t *fb, int stride, double clock) {
         if ((int)(clock * 2) & 1) render_rect(fb, stride, WU_FX(fx + update_text_w(p, 3) + (*p ? 6 : 0)), WU_FY(fy), 3, 21, C_EDGE);
         char count[12]; snprintf(count, sizeof count, "%d", (int)n);
         render_text(fb, stride, WU_FX(WM_X + WM_W - render_text_w(count, 2) - 4), WU_FY(WM_KB_T + 4), 2, C_QUIET, count);
-        /* the keys */
-        static const char *const FK_LABEL[7] = { "MORE", "DEL", "", "CAPS", "123", "BACK", "JOIN" };
-        for (int cell = 0; cell < UPD_KB_COLS * UPD_KB_ROWS; cell++) {
-            const int x = WU_FX(WM_X + (cell % UPD_KB_COLS) * WM_KB_PX), y = WU_FY(WM_KB_Y + (cell / UPD_KB_COLS) * WM_KB_PY);
-            if (cell < KB_CHARS) {
-                char lbl[2] = { kb_char(cell), 0 };
-                render_rect(fb, stride, x, y, WM_KB_W, WM_KB_H, C_KEY); render_rect_edge(fb, stride, x, y, WM_KB_W, WM_KB_H, C_DIM);
-                update_text(fb, stride, x + (WM_KB_W - update_text_w(lbl, 6)) / 2, y + (WM_KB_H - 42) / 2, 6, C_TEXT, lbl);
-            } else {
-                const int fk = cell - KB_CHARS;
-                const char *lbl = fk == FK_MODE ? (s.kb_mode ? "ABC" : "123") : FK_LABEL[fk];
-                const bool lit = (fk == FK_SHIFT && s.kb_caps && !s.kb_mode) || fk == FK_JOIN;
-                const bool dim = (fk == FK_SHIFT && s.kb_mode) || fk == FK_BACK;
-                render_button(fb, stride, x, y, WM_KB_W, WM_KB_H, lit ? C_GO : dim ? C_KEY : C_INNER, dim ? C_DIM : lit ? C_GO_E : C_EDGE, lbl, 3);
-                if (fk == FK_SPACE) render_rect(fb, stride, x + 24, y + WM_KB_H / 2 + 8, WM_KB_W - 48, 5, C_TEXT);
-                if (fk == FK_MORE) {
-                    const int np = kb_pages(), px0 = x + WM_KB_W / 2 - (np * 16 - 8) / 2;
-                    for (int i = 0; i < np; i++) render_rect(fb, stride, px0 + i * 16, y + WM_KB_H - 22, 8, 8, i == s.kb_page ? C_EDGE : C_DIM);
-                }
-            }
-        }
+        /* the keys (wk_layout): a pressed key's fill and edge change (never a color alone); CAPS on, as JOIN, is the green */
+        { wk_key_t k[WK_MAX]; const int n = wk_layout(k);
+          const int held = s.down && s.hit >= HIT_KEY0 && s.hit < HIT_ROW0 && wm_kb_hit(s.lx, s.ly) == s.hit ? s.hit - HIT_KEY0 : -1;
+          for (int i = 0; i < n; i++) {
+              const int x = WU_FX(k[i].x), y = WU_FY(k[i].y), w = k[i].w, h = k[i].h;
+              uint32_t fill = k[i].kind == WK_CHAR ? C_KEY : k[i].kind == WK_BACK ? C_KEY : C_INNER, edge = k[i].kind == WK_CHAR || k[i].kind == WK_BACK ? C_DIM : C_EDGE;
+              if (k[i].kind == WK_JOIN || (k[i].kind == WK_CAPS && s.kb_caps)) { fill = C_GO; edge = C_GO_E; }
+              if (i == held) { fill = C_FILL; edge = C_GO_E; }
+              render_rect(fb, stride, x, y, w, h, fill); render_rect_edge(fb, stride, x, y, w, h, edge);
+              char lbl[2] = { k[i].ch, 0 };
+              const char *t = k[i].kind == WK_CHAR ? lbl : k[i].kind == WK_CAPS ? "CAPS" : k[i].kind == WK_DEL ? "DEL" : k[i].kind == WK_MODE ? (s.kb_mode ? "ABC" : "!?#")
+                            : k[i].kind == WK_BACK ? "BACK" : k[i].kind == WK_JOIN ? "JOIN" : "";
+              const int sc = k[i].kind == WK_CHAR ? 4 : 3;
+              if (k[i].kind == WK_SPACE) render_rect(fb, stride, x + 30, y + h / 2 + 6, w - 60, 4, C_TEXT);
+              else if (k[i].kind == WK_CHAR || k[i].kind == WK_MODE) update_text(fb, stride, x + (w - update_text_w(t, sc)) / 2, y + (h - 7 * sc) / 2, sc, C_TEXT, t);
+              else render_text(fb, stride, x + (w - render_text_w(t, sc)) / 2, y + (h - 7 * sc) / 2, sc, C_TEXT, t);
+          } }
         break; }
     case UPD_PG_OFFER: {
         const char *own = crossgrade() ? pt_board_words(update_target_board()) : NULL;
@@ -1168,12 +1324,12 @@ static void render_update_wide(uint16_t *fb, int stride, double clock) {
         if (s.step == STEP_UP_TO_DATE) {
             snprintf(line, sizeof line, "VERSION %s %s", PT_RELEASE, PT_RELEASE_STAGE); wm_text_c(fb, stride, WM_MY - 40, 3, C_QUIET, line);
             float left = 1.0f - s.t / UPD_UP_TO_DATE_S; if (left < 0) left = 0;
-            render_rect(fb, stride, WU_FX(WM_CX - 320), WU_FY(WM_MY + 20), (int)(640 * left), 3, C_INNER);
+            render_rect(fb, stride, WU_FX(WM_CX - (int)(320 * left)), WU_FY(WM_MY + 20), (int)(640 * left), 3, C_INNER);   /* (0.4.5) shrinks to the centre */
         }
         if (s.primary)   wm_btn(fb, stride, wm_primary_x(), WM_BTN_A_Y, C_GO, C_GO_E, s.primary);
         if (s.secondary) wm_btn(fb, stride, WM_BTN_R_X, WM_BTN_A_Y, C_INNER, C_EDGE, s.secondary);
         if (s.tertiary)  wm_btn(fb, stride, WM_BTN_L_X, WM_BTN_Y, C_INNER, C_EDGE, s.tertiary);
-        wm_btn(fb, stride, s.tertiary ? WM_BTN_R_X : WM_BTN_MID_X, WM_BTN_Y, C_INNER, C_EDGE, "BACK TO TANK");
+        wm_btn(fb, stride, s.tertiary ? WM_BTN_R_X : WM_BTN_MID_X, WM_BTN_Y, BACK_FILL, BACK_EDGE, "BACK TO TANK");
         break; }
     default: break;
     }
@@ -1191,12 +1347,12 @@ void render_update(uint16_t *fb, int stride, double clock) {
         snprintf(line, sizeof line, "THE BATTERY IS AT %d%%", s.battery_pct);
         text_c(fb, stride, 150, 2, C_CAPT, line);
         text_c(fb, stride, 176, 2, C_QUIET, update_power_line());
-        render_button(fb, stride, UPD_BTN_MID_X, UPD_BTN_Y, UPD_BTN_W, UPD_BTN_H, C_INNER, C_EDGE, "BACK TO TANK", 2);
+        render_button(fb, stride, UPD_BTN_MID_X, UPD_BTN_Y, UPD_BTN_W, UPD_BTN_H, BACK_FILL, BACK_EDGE, "BACK TO TANK", 2);
         break;
     case UPD_PG_BUSY:
         text_c(fb, stride, 96, 3, C_TEXT, s.title);
         if (s.step == STEP_CONNECTING) atext_c(fb, stride, 134, 2, C_CAPT, s.ssid);
-        else if (s.step == STEP_INSTALLING || s.step == STEP_RESTART) {
+        else if ((s.step == STEP_INSTALLING && !s.canceling) || s.step == STEP_RESTART) {
             snprintf(line, sizeof line, "VERSION %s", s.m.release); text_c(fb, stride, 134, 2, C_CAPT, line);
         }
         if (s.percent >= 0) {                                 /* the bar */
@@ -1207,7 +1363,7 @@ void render_update(uint16_t *fb, int stride, double clock) {
             if (s.step == STEP_RESTART) text_c(fb, stride, 252, 2, C_CAPT, "RESTARTING");
             else text_c(fb, stride, 252, 2, C_QUIET, "KEEP THE TANK ON");
         } else spinner(fb, stride, CX, 214, clock);
-        if (s.step != STEP_RESTART) render_button(fb, stride, UPD_BTN_MID_X, UPD_BTN_Y, UPD_BTN_W, UPD_BTN_H, C_INNER, C_EDGE, "CANCEL", 2);
+        if (s.step != STEP_RESTART && !s.canceling && !s.wait) render_button(fb, stride, UPD_BTN_MID_X, UPD_BTN_Y, UPD_BTN_W, UPD_BTN_H, C_INNER, C_EDGE, "CANCEL", 2);
         break;
     case UPD_PG_SCAN: {
         text_c(fb, stride, 22, 2, C_CAPT, "CHOOSE YOUR NETWORK");
@@ -1227,7 +1383,7 @@ void render_update(uint16_t *fb, int stride, double clock) {
             for (int i = 0; i < 4; i++) { render_rect(fb, stride, cx - 3 - i * 3, UPD_ROW_Y0 + UPD_ROWS_PER * UPD_ROW_H - 30 - i * 3, 3, 3, s.list_page < pages - 1 ? C_EDGE : C_DIM); render_rect(fb, stride, cx + i * 3, UPD_ROW_Y0 + UPD_ROWS_PER * UPD_ROW_H - 30 - i * 3, 3, 3, s.list_page < pages - 1 ? C_EDGE : C_DIM); }
             for (int i = 0; i < pages; i++) render_rect(fb, stride, cx - 1, UPD_ROW_Y0 + UPD_ROWS_PER * UPD_ROW_H / 2 - pages * 4 + i * 8, 4, 4, i == s.list_page ? C_EDGE : C_DIM);
         }
-        render_button(fb, stride, UPD_BTN_L_X, UPD_BTN_Y, UPD_BTN_W, UPD_BTN_H, C_INNER, C_EDGE, "BACK TO TANK", 2);
+        render_button(fb, stride, UPD_BTN_L_X, UPD_BTN_Y, UPD_BTN_W, UPD_BTN_H, BACK_FILL, BACK_EDGE, "BACK TO TANK", 2);
         render_button(fb, stride, UPD_BTN_R_X, UPD_BTN_Y, UPD_BTN_W, UPD_BTN_H, C_INNER, C_EDGE, "SCAN AGAIN", 2);
         break; }
     case UPD_PG_PASSWORD:
@@ -1288,7 +1444,7 @@ void render_update(uint16_t *fb, int stride, double clock) {
         if (s.primary)   render_button(fb, stride, primary_x(), by, UPD_BTN_W, UPD_BTN_H, C_GO, C_GO_E, s.primary, 2);
         if (s.secondary) render_button(fb, stride, UPD_BTN_R_X, by, UPD_BTN_W, UPD_BTN_H, C_INNER, C_EDGE, s.secondary, 2);
         if (s.tertiary)  render_button(fb, stride, UPD_BTN_L_X, UPD_BTN_Y, UPD_BTN_W, UPD_BTN_H, C_INNER, C_EDGE, s.tertiary, 2);
-        render_button(fb, stride, s.tertiary ? UPD_BTN_R_X : UPD_BTN_MID_X, UPD_BTN_Y, UPD_BTN_W, UPD_BTN_H, C_INNER, C_EDGE, "BACK TO TANK", 2);
+        render_button(fb, stride, s.tertiary ? UPD_BTN_R_X : UPD_BTN_MID_X, UPD_BTN_Y, UPD_BTN_W, UPD_BTN_H, BACK_FILL, BACK_EDGE, "BACK TO TANK", 2);
         break; }
     default: break;
     }

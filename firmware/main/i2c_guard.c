@@ -7,6 +7,7 @@
 #include "esp_log.h"
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
+#include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include <string.h>
@@ -44,6 +45,12 @@ static struct { i2c_master_dev_handle_t h; uint8_t addr; } s_map[MAP_N];
 #define ST_N 12
 static struct { uint8_t addr; uint16_t fail, tmo; } s_st[ST_N];
 static uint32_t s_fails, s_recov, s_rests, s_refused, s_tmo; static uint8_t s_last;
+#if I2C_GUARD_HOLDER
+static int s_hold_pin = -1;   /* (0.4.5) a bus chip's reset pin, the last clear (i2c_guard_set_holder_reset): the watch's touch chip */
+static bool s_parked;         /* ... its owner holds the chip in reset on purpose (the drowse, a deep sleep's hold): never pulsed then */
+static uint32_t s_hold_pulses, s_hold_credits, s_hold_selfs;   /* pulses; those that freed the line with the chip in reset; lines that let go by themselves */
+static uint8_t s_boot_touch;  /* the boot's part in it: I2C_GUARD_BT_* (the black box keeps it) */
+#endif
 static bool s_stuck;   /* the last recovery left a line held (neither clear freed it): until a line reads free again, no
                           transaction is started into it */
 static i2c_guard_rule_t s_rule = { 0, I2C_GUARD_GAP_US, -I2C_GUARD_GAP_MAX_US, -I2C_GUARD_GAP_MAX_US };   /* (= i2c_guard_rule_init) */
@@ -95,12 +102,90 @@ static int pmic_read(void) {
     return s_bus && __real_i2c_master_probe(s_bus, 0x34, 20) == ESP_OK;   /* (before the PMIC's own device is made: boot) */
 }
 
+#if I2C_GUARD_HOLDER
+/* (0.4.5) the bus chip's reset pin, asserted or let go (i2c_guard_rule.h THE CLEARS: when, and who is credited). The pin
+   is made an output here: at boot the touch chip's own setup has not run yet (a deep sleep's hold let go first - but a
+   chip held in reset on purpose is never pulsed: s_parked) */
+static void c_holder_set(void *c, bool in_reset) {
+    (void)c;
+    gpio_hold_dis(s_hold_pin);
+    gpio_set_direction(s_hold_pin, GPIO_MODE_OUTPUT);
+    gpio_set_level(s_hold_pin, in_reset ? 0 : 1);
+    if (in_reset) s_hold_pulses++;
+}
+void i2c_guard_set_holder_reset(int pin) {
+    s_hold_pin = pin;
+    s_parked = esp_reset_reason() == ESP_RST_DEEPSLEEP;   /* a deep sleep's hold kept the chip in reset (display_port_deep_sleep_pins) until its setup */
+}
+void i2c_guard_holder_parked(bool in_reset) { i2c_guard_lock(); s_parked = in_reset; i2c_guard_unlock(); }
+/* the clears' steps (i2c_guard_rule.h i2c_guard_clears_run) */
+static esp_err_t s_reset_e;
+static void c_bus_reset(void *c) { (void)c; s_reset_e = s_bus ? i2c_master_bus_reset(s_bus) : ESP_ERR_INVALID_STATE; }
+#if PT_I2C_PATCHED
+static void c_soft(void *c) { (void)c; i2c_master_bus_pt_soft_clear(s_bus); }
+#endif
+static void c_sleep(void *c, int us) { (void)c; vTaskDelay(pdMS_TO_TICKS((us + 999) / 1000) + 1); }   /* (not a busy wait: the lock is held, the other core runs) */
+static bool c_low(void *c) { (void)c; return lines_low(); }
+static bool c_free(void *c, int us) {
+    (void)c;
+    if (us <= 20000) return free_within(us);
+    for (int64_t t0 = esp_timer_get_time(); lines_low(); ) {   /* (the boot's long wait: polled a tick at a time) */
+        if (esp_timer_get_time() - t0 >= us) return false;
+        vTaskDelay(1);
+    }
+    return true;
+}
+static const char *smp(int8_t v) { return v < 0 ? "-" : v ? "LOW" : "free"; }
+static void log_holder(const char *where, i2c_guard_clears_res_t r) {
+    if (!(r.flags & (I2C_CLEAR_HOLDER | I2C_CLEAR_SELF))) return;
+    if (!(r.flags & I2C_CLEAR_HOLDER)) { ESP_LOGW(TAG, "%s: let go by itself before the touch reset: not pulsed", where); return; }
+    ESP_LOGW(TAG, "%s: touch reset (GPIO %d): lines before %s, in reset %s, after %s: %s", where, s_hold_pin, smp(r.before), smp(r.in_reset), smp(r.after),
+             r.flags & I2C_CLEAR_CREDIT ? "THE TOUCH CHIP HELD THE BUS" : r.flags & I2C_CLEAR_SELF ? "let go by itself, not credited" : "held in reset too: not the touch chip");
+}
+static void count_holder(i2c_guard_clears_res_t r, bool boot) {
+    if (r.flags & I2C_CLEAR_CREDIT) s_hold_credits++;
+    if (r.flags & I2C_CLEAR_SELF) s_hold_selfs++;
+    if (boot) s_boot_touch |= (r.flags & I2C_CLEAR_HOLDER ? I2C_GUARD_BT_FIRED : 0) | (r.flags & I2C_CLEAR_CREDIT ? I2C_GUARD_BT_CREDIT : 0)
+                            | (r.flags & I2C_CLEAR_SELF ? I2C_GUARD_BT_SELF : 0);
+}
+#endif
+
 /* THE RECOVERY: the controller's bus reset (its clear: 9 SCL pulses), then - a line still held - the software clear
    (the same pulses from the pins themselves, as the boot clear frees a stuck bus), then the PMIC read. Every wait in it
-   is bounded: the driver's clear 50 ms at most, 1 ms each for the lines, the read 20 ms - well inside the 20 s task
+   is bounded: the driver's clear 50 ms at most, 1 ms each for the lines, (0.4.5) the touch chip's reset ~11 ms (a task
+   wait, not a busy one) and 5 ms for the line after it, the read 20 ms - well inside the 20 s task
    watchdog (0.4.3's stall was the driver's own unbounded wait after a NACK, fixed in the driver). by_hand: asked for
    (director, a board not found), outside the back-off */
+#if I2C_GUARD_HOLDER
 static bool recover_locked(const char *why, bool held, bool by_hand) {
+    const int sda0 = line(s_sda), scl0 = line(s_scl);
+    s_recov++;
+    const bool may = i2c_guard_holder_may_pulse(s_hold_pin >= 0, s_parked, s_stuck);   /* (s_stuck: the recovery before this one left it held) */
+    i2c_guard_clears_t ops = { .bus_reset = c_bus_reset, .soft_clear = NULL, .holder_set = may ? c_holder_set : NULL, .sleep_us = c_sleep,
+                               .low = c_low, .free_within = c_free, .hold_wait_us = 0, .c = NULL };
+#if PT_I2C_PATCHED
+    if (s_bus) ops.soft_clear = c_soft;
+#endif
+    const i2c_guard_clears_res_t r = i2c_guard_clears_run(&ops);
+    const esp_err_t e = s_reset_e;
+    const bool freed = r.flags & I2C_CLEAR_FREED, soft = r.flags & I2C_CLEAR_SOFT;
+    count_holder(r, false);
+    if ((r.flags & I2C_CLEAR_HOLDER) && freed && s_bus) i2c_master_bus_reset(s_bus);   /* the controller set straight after a long hold, before the PMIC read */
+    log_holder("I2C bus recovery", r);
+    const int sda1 = line(s_sda), scl1 = line(s_scl);
+    const int pmic = freed ? pmic_read() : -1;
+    s_stuck = !freed;
+    if (!by_hand) i2c_guard_rule_recovered(&s_rule, esp_timer_get_time(), held, freed);
+    ESP_LOGW(TAG, "I2C BUS RECOVERY %lu (%s): before SDA %s SCL %s | the bus reset %s%s%s | after SDA %s SCL %s | the PMIC read %s | the next no sooner than %lu s"
+                  " | %lu failures so far (%lu touch rests, %lu refused with a line held), the last at 0x%02x",
+             (unsigned long)s_recov, why, sda0 ? "high" : "LOW", scl0 ? "high" : "LOW", e == ESP_OK ? "ran" : esp_err_to_name(e),
+             soft ? ", then the software clear" : "", r.flags & I2C_CLEAR_HOLDER ? ", then the touch reset (its line above)" : "", sda1 ? "high" : "LOW", scl1 ? "high" : "LOW",
+             pmic > 0 ? "answered" : pmic == 0 ? "FAILED" : "not tried (a line still held)", (unsigned long)(s_rule.gap_us / 1000000),
+             (unsigned long)s_fails, (unsigned long)s_rests, (unsigned long)s_refused, s_last);
+    return pmic > 0;
+}
+#else
+static bool recover_locked(const char *why, bool held, bool by_hand) {   /* (every image but the watch's: 0.4.4's, line for line) */
     const int sda0 = line(s_sda), scl0 = line(s_scl);
     s_recov++;
     esp_err_t e = s_bus ? i2c_master_bus_reset(s_bus) : ESP_ERR_INVALID_STATE;
@@ -120,6 +205,7 @@ static bool recover_locked(const char *why, bool held, bool by_hand) {
              (unsigned long)s_fails, (unsigned long)s_rests, (unsigned long)s_refused, s_last);
     return pmic > 0;
 }
+#endif
 bool i2c_guard_recover(const char *why) {
     i2c_guard_lock();
     bool ok = recover_locked(why, lines_low(), true);
@@ -139,7 +225,8 @@ static esp_err_t end(uint8_t a, esp_err_t e, bool probe, bool refused) {
     else if (tmo) s_tmo++;            /* a timeout the driver ran out (0.4.4: the heartbeat keeps the count) */
     int k = 0;
     while (k < ST_N && s_st[k].addr != a && (s_st[k].fail || s_st[k].tmo)) k++;
-    if (k < ST_N) { s_st[k].addr = a; if (tmo) s_st[k].tmo++; else s_st[k].fail++; }
+    if (k < ST_N) { s_st[k].addr = a; uint16_t *n = tmo ? &s_st[k].tmo : &s_st[k].fail; if (*n < 0xFFFF) (*n)++; }   /* (0.4.5: held at 65535 - a count
+                                                 that wrapped to 0 left its slot to the next address: the watch's table of 12-15 named 0x34 three times) */
     rtc_put(0);
     const bool low = lines_low();   /* (the lock is held and the transaction is over: the bus is idle) */
     const bool rest = i2c_guard_is_touch_rest(a, tmo, low);
@@ -301,9 +388,31 @@ void i2c_guard_boot_clear(int sda, int scl) {
     gpio_set_level(sda, 1); esp_rom_delay_us(10);
     s_boot_stuck = sda_low || scl_low;
     s_boot_freed = s_boot_stuck && gpio_get_level(sda) && gpio_get_level(scl);
+#if I2C_GUARD_HOLDER
+    if (s_boot_stuck && !s_boot_freed && s_hold_pin >= 0) {   /* (0.4.5) the clocks did not free it: the touch chip's reset, after the hold's wait */
+        if (!i2c_guard_boot_may_pulse(true, s_parked, true)) s_boot_touch |= I2C_GUARD_BT_PARKED;   /* (a deep sleep held the chip in reset: it holds nothing, and is not pulsed) */
+        else {
+            const i2c_guard_clears_t ops = { .bus_reset = NULL, .soft_clear = NULL, .holder_set = c_holder_set, .sleep_us = c_sleep, .low = c_low,
+                                             .free_within = c_free, .hold_wait_us = I2C_GUARD_BOOT_HOLD_US, .c = NULL };
+            const i2c_guard_clears_res_t r = i2c_guard_clears_run(&ops);
+            s_boot_freed = r.flags & I2C_CLEAR_FREED;
+            count_holder(r, true);
+            log_holder("the boot's I2C clear", r);
+        }
+    }
+    if (i2c_guard_boot_leaves_stuck(s_hold_pin >= 0, s_boot_stuck && !s_boot_freed)) s_stuck = true;   /* (0.4.5) the watch: held past every clear -
+                                                            refused until it reads free (as after a recovery), and the next recovery may pulse the
+                                                            chip. A board with no pin keeps 0.4.4's boot (i2c_guard_rule.h THE BOOT) */
     if (s_boot_stuck)
+        ESP_LOGW(TAG, "the bus was STUCK at boot (SDA %s, SCL %s): clocked and stopped%s - %s", sda_low ? "LOW" : "high", scl_low ? "LOW" : "high",
+                 s_boot_touch & I2C_GUARD_BT_FIRED ? ", then the touch reset" : s_boot_touch & I2C_GUARD_BT_PARKED ? " (touch in reset since a deep sleep)" : "",
+                 s_boot_touch & I2C_GUARD_BT_CREDIT ? "free now: THE TOUCH CHIP HELD IT" : s_boot_freed ? "both lines free now"
+                 : s_hold_pin < 0 ? "STILL HELD (a chip holds a line: only a power cut frees it)" : "STILL HELD after every clear");
+#else
+    if (s_boot_stuck)   /* (every image but the watch's: 0.4.4's, line for line) */
         ESP_LOGW(TAG, "the bus was STUCK at boot (SDA %s, SCL %s): clocked and stopped - %s", sda_low ? "LOW" : "high", scl_low ? "LOW" : "high",
                  s_boot_freed ? "both lines free now" : "STILL HELD (a chip holds a line: only a power cut frees it)");
+#endif
 }
 bool     i2c_guard_boot_stuck(void)    { return s_boot_stuck; }
 bool     i2c_guard_boot_freed(void)    { return s_boot_freed; }
@@ -311,6 +420,11 @@ uint8_t  i2c_guard_prev_inflight(void) { return s_prev_inflight; }
 uint16_t i2c_guard_prev_fails(void)    { return s_prev_fails; }
 uint32_t i2c_guard_fails(void)         { return s_fails; }
 uint32_t i2c_guard_recoveries(void)    { return s_recov; }
+#if I2C_GUARD_HOLDER
+uint32_t i2c_guard_holder_pulses(void)  { return s_hold_pulses; }
+uint32_t i2c_guard_holder_credits(void) { return s_hold_credits; }
+uint8_t  i2c_guard_boot_touch(void)     { return s_boot_touch; }
+#endif
 uint32_t i2c_guard_timeouts(void)      { return s_tmo; }
 uint8_t  i2c_guard_last_addr(void)     { return s_last; }
 
@@ -326,6 +440,11 @@ void i2c_guard_report(void) {
              (unsigned long)s_fails, (unsigned long)s_tmo, (unsigned long)s_rests, (unsigned long)s_refused, (unsigned long)s_recov, (unsigned long)(s_rule.gap_us / 1000000),
              s_boot_stuck ? (s_boot_freed ? " | the bus was STUCK at boot and freed" : " | the bus was STUCK at boot and NOT freed") : "",
              s_prev_inflight ? " | the run before stopped INSIDE a transaction" : "");
+#if I2C_GUARD_HOLDER
+    if (s_hold_pulses || s_hold_selfs || s_boot_touch)
+        ESP_LOGW(TAG, "  touch reset (GPIO %d): %lu pulses, THE TOUCH CHIP HELD THE BUS %lu, let go by itself %lu | boot bits %x (1 pulsed, 2 the touch chip, 4 itself, 8 deep sleep)",
+                 s_hold_pin, (unsigned long)s_hold_pulses, (unsigned long)s_hold_credits, (unsigned long)s_hold_selfs, s_boot_touch);
+#endif
     if (s_prev_inflight) ESP_LOGW(TAG, "  the run before stopped inside a transaction to 0x%02x (%s), after %u failures", s_prev_inflight, chip(s_prev_inflight), s_prev_fails);
     for (int k = 0; k < ST_N; k++)
         if (s_st[k].fail || s_st[k].tmo) ESP_LOGI(TAG, "  0x%02x %-22s %u failed, %u of them timeouts", s_st[k].addr, chip(s_st[k].addr), s_st[k].fail + s_st[k].tmo, s_st[k].tmo);

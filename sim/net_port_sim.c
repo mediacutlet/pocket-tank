@@ -22,9 +22,14 @@
  *                   not among them is out of range on connect too
  *   the check       POCKET_TANK_FAKE_UPDATE: "0.9.9" (default: an update is
  *                   offered), "none" (up to date), "cable" (needs the cable),
- *                   "fail" (no answer), "later" (a big screen's 0.4.4 port: NOT YET), or any release number
+ *                   "fail" (no answer), "odd" (a manifest it cannot read), or any release number
  *   the install     6 s of progress; POCKET_TANK_FAKE_UPDATE=downloadfail
- *                   stops it at 40% */
+ *                   stops it at 40% (the Wi-Fi lost, a server gone quiet, a short file), "boardimage" at 2% (another
+ *                   board's image), "plainimage" at 2% (a big screen's build without the radio), "badsig" at the end
+ *                   (NOT VERIFIED), "toobig" before the first byte, "stagelate" before the first byte (the C6's stage,
+ *                   asked again: NOT YET)
+ *   the stage       (0.4.5, the big screens) POCKET_TANK_FAKE_STAGE: "wait" / "cable" - net_port_install_may's answer
+ *                   at the check (home_net.h home_net_stage); unset: free */
 #include "update.h"
 #include "wifi_nets.h"
 #include "version.h"
@@ -114,6 +119,7 @@ bool net_port_creds_forget(void) {                    /* every one. 0.4.1's file
  * it, unset = no clear answer (the last one stands, as on the board) */
 static int s_crew;
 bool net_port_board_code(char out[NET_CODE_LEN + 1]) {
+    if (getenv("POCKET_TANK_NO_BOARD_CODE")) { out[0] = 0; return false; }   /* (0.4.5) a big screen's board: no crew code (net_port_esp.c NET_CREW 0) */
     const char *e = getenv("POCKET_TANK_BOARD_CODE");
     if (e && strlen(e) == NET_CODE_LEN) { snprintf(out, NET_CODE_LEN + 1, "%s", e); return true; }
     char p[512];
@@ -132,6 +138,16 @@ bool net_port_board_code(char out[NET_CODE_LEN + 1]) {
     fprintf(f, "%s\n", out); fclose(f); return true;
 }
 int net_port_crew(void) { const char *e = getenv("POCKET_TANK_CREW"); return e ? e[0] == '1' : s_crew; }
+/* the update hint (0.4.5): POCKET_TANK_HINT="0.4.6" (pictures) is a release the hint named; NOT NOW keeps it declined */
+#include "upd_hint.h"
+static uh_store_t s_hint; static bool s_hint_read;
+static uh_store_t *hint(void) {
+    if (!s_hint_read) { s_hint_read = true; const char *e = getenv("POCKET_TANK_HINT"); if (e) s_hint.rel = uh_version(e, strlen(e)); }
+    uh_settle(&s_hint, PT_RELEASE_NUM); return &s_hint;
+}
+uint32_t net_port_hint_offer(void) { return uh_offer(hint(), PT_RELEASE_NUM); }
+void net_port_hint_decline(uint32_t rel) { uh_decline_to(hint(), rel); }
+bool net_port_hint_boot_line(void) { return uh_boot_line(hint(), PT_RELEASE_NUM); }
 
 /* ---- the radio ---- */
 enum { OP_NONE, OP_SCAN, OP_CONNECT, OP_CHECK, OP_INSTALL };
@@ -174,6 +190,7 @@ void net_sim_advance(float dt) {                     /* the sim's clock */
         }
         break;
     case OP_CONNECT:
+        if (fake && !strcmp(fake, "radioupdate")) { s_state = NET_FAILED; s_err = NET_ERR_RADIO_UPDATE; break; }   /* (0.4.5: radio_up refuses every op, as the boards' worker) */
         if (s_t >= 1.5f) {
             if (s_cold > 0) { s_cold--; s_state = NET_FAILED; s_err = NET_ERR_NO_SIGNAL; }
             else if (!strcmp(s_ssid, "Ghost") || !in_range(s_ssid)) { s_state = NET_FAILED; s_err = NET_ERR_NO_SIGNAL; }
@@ -192,10 +209,11 @@ void net_sim_advance(float dt) {                     /* the sim's clock */
             const char *rel = fake && *fake ? fake : "0.9.9";
             if (!strcmp(rel, "fail")) { s_state = NET_FAILED; s_err = NET_ERR_NO_NET; break; }
             if (!strcmp(rel, "radio")) { s_state = NET_FAILED; s_err = NET_ERR_RADIO; break; }   /* (the radio refused: NO RADIO) */
-            if (!strcmp(rel, "later")) { s_state = NET_FAILED; s_err = NET_ERR_LATER; break; }   /* (0.4.4) a big screen's port before its update check */
+            if (!strcmp(rel, "odd")) { s_state = NET_FAILED; s_err = NET_ERR_BAD_MANIFEST; break; }
             if (!strcmp(rel, "none")) rel = PT_RELEASE;
             if (!strcmp(rel, "cable")) { rel = "0.9.9"; s_m.needs_cable = true; }
-            if (!strcmp(rel, "downloadfail") || !strcmp(rel, "boardimage")) rel = "0.9.9";
+            if (!strcmp(rel, "downloadfail") || !strcmp(rel, "boardimage") || !strcmp(rel, "plainimage") || !strcmp(rel, "badsig")
+                || !strcmp(rel, "toobig") || !strcmp(rel, "stagelate") || !strcmp(rel, "hang") || !strcmp(rel, "slowfinish")) rel = "0.9.9";
             snprintf(s_m.board, sizeof s_m.board, "%s", update_target_board());   /* the URL names the board (0.3.9.3: the one it IS) */
             if (!strcmp(rel, "otherboard")) { rel = "0.9.9"; snprintf(s_m.board, sizeof s_m.board, "%s", strcmp(update_target_board(), "amoled18") ? "amoled18" : "round175c"); }
             int a = 0, b = 0, c = 0, d = 0; sscanf(rel, "%d.%d.%d.%d", &a, &b, &c, &d);
@@ -212,6 +230,14 @@ void net_sim_advance(float dt) {                     /* the sim's clock */
         s_percent = (int)(s_t / 6.0f * 100); if (s_percent > 100) s_percent = 100;
         if (fake && !strcmp(fake, "downloadfail") && s_percent >= 40) { s_state = NET_FAILED; s_err = NET_ERR_DOWNLOAD; }
         else if (fake && !strcmp(fake, "boardimage") && s_percent >= 2) { s_state = NET_FAILED; s_err = NET_ERR_BOARD; }   /* the image's marker, read at its first sector */
+        else if (fake && !strcmp(fake, "plainimage") && s_percent >= 2) { s_state = NET_FAILED; s_err = NET_ERR_BOARD; }   /* (0.4.5) this board's, no radio tag */
+        else if (fake && !strcmp(fake, "badsig") && s_t >= 6.0f) { s_state = NET_FAILED; s_err = NET_ERR_VERIFY; }      /* esp_https_ota_finish: the signature */
+        else if (fake && !strcmp(fake, "toobig")) { s_state = NET_FAILED; s_err = NET_ERR_SPACE; }
+        else if (fake && !strcmp(fake, "stagelate")) { s_state = NET_FAILED; s_err = NET_ERR_RADIO_UPDATE; }             /* (0.4.5) do_install's own stage ask */
+        else if (fake && !strcmp(fake, "hang") && s_percent >= 40) s_percent = 40;   /* (0.4.5 audit) a dead connection: a read that never returns -
+                                                                   BUSY at 40% for good, an abort never seen (net_port_abort below) */
+        else if (fake && !strcmp(fake, "slowfinish") && s_percent >= 99) { s_percent = 99; if (s_t >= 12.0f) s_state = NET_DONE; }   /* (the image's
+                                                                   check and the slot armed: 6 s of it here, past CANCEL's wait) */
         else if (s_t >= 6.0f) s_state = NET_DONE;
         break;
     default: break;
@@ -243,8 +269,27 @@ void net_port_check_start(void) { begin(OP_CHECK); }
 int  net_port_check_state(const update_manifest_t **m) { if (s_op != OP_CHECK) return NET_IDLE; if (s_state == NET_DONE) *m = &s_m; return s_state; }
 void net_port_install_start(void) { s_percent = 0; begin(OP_INSTALL); }
 int  net_port_install_state(int *percent) { if (s_op != OP_INSTALL) return NET_IDLE; *percent = s_percent; return s_state; }
-void net_port_abort(void) { if (s_state == NET_BUSY) { s_state = NET_FAILED; s_err = NET_ERR_ABORTED; } }
+/* (0.4.5) as the boards' port: an abort is honored while bytes still come; once they are all in (the last 1%, the image being
+   verified and its slot armed: esp_https_ota_finish) it is too late - the install ends as it ends */
+void net_port_abort(void) {
+    const char *fake = getenv("POCKET_TANK_FAKE_UPDATE");
+    if (s_op == OP_INSTALL && fake && !strcmp(fake, "hang")) return;   /* (0.4.5 audit) the worker stuck in its read sees no abort */
+    if (s_state == NET_BUSY && !(s_op == OP_INSTALL && s_percent >= 99)) { s_state = NET_FAILED; s_err = NET_ERR_ABORTED; } }
+static int s_settled;                               /* (0.4.5 audit) how many times the page settled a CANCEL (net_sim_settled) */
+bool net_port_cancel_settled(void) {                /* as the boards': too late once every byte is in (the last 1%) */
+    const bool late = s_op == OP_INSTALL && s_state == NET_BUSY && s_percent >= 99;
+    if (!late) s_settled++;
+    return !late;
+}
+int net_sim_settled(void) { return s_settled; }
 void net_port_off(void) { s_op = OP_NONE; s_state = NET_IDLE; s_radio = false; }
 int  net_port_fail_reason(void) { return s_err; }
+bool net_port_busy(void) { return s_state == NET_BUSY; }
+#ifdef TANK_P4
+int  net_port_install_may(void) {                   /* (0.4.5) the C6's stage, as the test sets it */
+    const char *st = getenv("POCKET_TANK_FAKE_STAGE");
+    return st && !strcmp(st, "wait") ? NET_ERR_RADIO_UPDATE : st && !strcmp(st, "cable") ? NET_ERR_CABLE : NET_ERR_NONE;
+}
+#endif
 bool net_sim_radio_on(void) { return s_radio; }
 static bool joined_now(const char *ssid) { return s_op == OP_CONNECT && s_state == NET_DONE && !strcmp(s_ssid, ssid); }

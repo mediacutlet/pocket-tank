@@ -62,7 +62,8 @@ enum { NET_ERR_NONE = 0, NET_ERR_NO_SIGNAL, NET_ERR_PASSWORD, NET_ERR_NO_NET, NE
        NET_ERR_DOWNLOAD, NET_ERR_VERIFY, NET_ERR_SPACE, NET_ERR_ABORTED, NET_ERR_RADIO,
        NET_ERR_BOARD,              /* the image's board marker named another board (2026-10-02): refused, nothing written past its first sector */
        NET_ERR_LATER,              /* (0.4.4, the big screens) no update check over Wi-Fi on this board yet: NOT YET (only a big screen's port says it) */
-       NET_ERR_RADIO_UPDATE };     /* (0.4.4, the big screens) the radio chip's own update is still to come: no Wi-Fi until it is in */
+       NET_ERR_RADIO_UPDATE,       /* (0.4.4, the big screens) the radio chip's own update is still to come: no Wi-Fi until it is in */
+       NET_ERR_CABLE };            /* (0.4.5, the big screens) the download would erase the radio chip's update it still needs: the cable */
 
 /* THE SAVED NETWORKS (0.4.2: up to three, wifi_nets.h - kept in the order the tank tries them, the one used last
  * first). _get is that first one, as it was when the tank kept one. _set ADDS (a name already saved takes the new
@@ -86,6 +87,12 @@ bool net_port_creds_forget(void);                            /* EVERY saved netw
 #define NET_CODE_ALPHABET  "ACDEFGHJKMNPQRTUVWXY34679"      /* no 0/O, 1/I/L, 2/Z, 5/S, 8/B */
 bool net_port_board_code(char out[NET_CODE_LEN + 1]);       /* false only if the store can't be written */
 int  net_port_crew(void);
+/* THE UPDATE HINT (0.4.5, common/upd_hint.h): the release a DNS hint at the boot's time check named, newer than this one and
+ * not declined (0 = none; the keeping is the platform's). _decline: the keeper said NOT NOW to it - never offered again.
+ * _boot_line: true once per release, for the time check's page. Only the look behind PT_UPD_HINT_SHOW asks these. */
+uint32_t net_port_hint_offer(void);
+void     net_port_hint_decline(uint32_t rel);                /* rel 0: the hint's own release */
+bool     net_port_hint_boot_line(void);
 /* the radio. Every call returns at once; the flow polls the *_state calls
  * each frame (NET_BUSY / NET_DONE / NET_FAILED, the reason in
  * net_port_fail_reason). One operation at a time. */
@@ -99,15 +106,23 @@ void net_port_check_start(void);                            /* fetch the manifes
 int  net_port_check_state(const update_manifest_t **m);     /* NET_DONE: *m valid until the next call */
 void net_port_install_start(void);                          /* download, verify, arm the other slot */
 int  net_port_install_state(int *percent);                  /* NET_BUSY with the percent; NET_DONE = ready to restart */
+#ifdef TANK_P4
+int  update_big_kb_count(void);                             /* (0.4.5, the sim's tests) the big screens' keyboard: keys on the page now */
+bool update_big_kb_key(int kind, char ch, int *x, int *y);  /* ... the centre of the key for kind 0 + ch (a character), 1 CAPS, 2 DEL, 3 !?#/ABC, 4 SPACE, 5 BACK, 6 JOIN */
+int  net_port_install_may(void);                            /* (0.4.5, the big screens) the download let through? NET_ERR_NONE, _RADIO_UPDATE, _CABLE */
+#endif
 void net_port_abort(void);                                  /* stop a download (the flow reports NET_ERR_ABORTED) */
+bool net_port_busy(void);                                   /* (0.4.5 audit) the network's worker is still in an op (a settled CANCEL's read) */
+bool net_port_cancel_settled(void);                         /* (0.4.5 audit) a CANCEL that has waited UPD_CANCEL_WAIT_S: true = this download
+                                                               will never arm the slot (it had not reached the image's check; its worker stops
+                                                               at its next look), false = the image is being checked and armed: wait for it */
 void net_port_off(void);                                    /* the radio off, the driver gone: the platform's way out */
 int  net_port_fail_reason(void);
 /* the message page's title (tests ask which message is up) */
 const char *update_message_title(void);
 const char *update_message_line1(void);
-#ifdef TANK_P4
-void update_show_wait(void);                                /* (0.4.4) a busy page while update mode lets go of the Wi-Fi (BACK TO TANK) */
-#endif                     /* ... and its first line (a network's name, on the pages that name one) */
+void update_show_wait(void);                                /* (0.4.4) a busy page while update mode lets go of the Wi-Fi (BACK TO TANK);
+                                                               (0.4.5 audit) the pocket boards too: a settled CANCEL's worker still in a read */                     /* ... and its first line (a network's name, on the pages that name one) */
 const char *update_ssid(void);                              /* the network update mode is working with (tests) */
 
 /* ---- the UPDATES page in the tank ---- */
@@ -220,11 +235,10 @@ void render_update(uint16_t *fb, int stride, double clock);
  * internet for the time - a few seconds that would otherwise be dark, and a
  * dark glass after a press gets pressed again. Nothing to tap. */
 void render_clock_sync(uint16_t *fb, int stride, double clock);
-#ifdef TANK_P4
 /* (0.4.4, the big screens; common/home_net.h) the same page, its small line saying what the check does: LOOKING FOR
-   <NETWORK> / CHECKING THE TIME while it runs, NO NETWORK FOUND (or another ending) for its hold */
+   <NETWORK> / CHECKING THE TIME while it runs, NO NETWORK FOUND (or another ending) for its hold. (0.4.5: the pocket
+   boards' too, built only with PT_UPD_HINT_SHOW - the update hint's line) */
 void render_clock_sync_line(uint16_t *fb, int stride, double clock, const char *line);
-#endif
 int  update_outcome(void);
 bool update_active(void);
 int  update_page(void);                                     /* UPD_PG_* (tests) */
@@ -233,11 +247,13 @@ const char *update_hit_name(int id);
 const char *update_typed(void);                             /* the password field (tests) */
 const char *update_power_title(void);                       /* the PLUG IN page's words: PLUG IN TO UPDATE / AN UPDATE NEEDS THE CABLE IN, or */
 const char *update_power_line(void);                        /* for ADD A NETWORK (0.4.2) PLUG IN FIRST / THIS NEEDS THE CABLE IN */
-void update_debug_keyboard(void);                           /* the keyboard page for a pretend network, the store untouched (touch calibration) */
-void update_debug_calib(void);                              /* nine crosshairs, a press each: the platform logs where the panel says the finger was */
+bool update_debug_keyboard(void);                           /* the keyboard page for a pretend network, the store untouched (touch calibration) */
+bool update_debug_calib(void);                              /* nine crosshairs, a press each: the platform logs where the panel says the finger was */
+bool update_downloading(void);                              /* a download or its restart runs: the console's ota kbd / calib / url wait */
 int  update_calib_target(int *x, int *y);                   /* the crosshair up (0..8, -1 = none), its centre */
 #define UPD_BATTERY_MIN_PCT 20                              /* below this on battery: PLUG IN first */
 #define UPD_UP_TO_DATE_S    8.0f                            /* the up-to-date page goes back by itself */
+#define UPD_CANCEL_WAIT_S   3.0f                            /* (0.4.5 audit) CANCEL's ONE MOMENT: the port's own answer this long, then settled */
 
 /* the case-sensitive 5x7 text (SSIDs and passwords are not upper case):
  * every printable ASCII character; the tank's own font stays as it is */

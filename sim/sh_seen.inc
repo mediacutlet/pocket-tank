@@ -1,0 +1,287 @@
+/* sh_seen.inc - THE SEAHORSE IN SIGHT (0.4.5 release audit, reviewer E: the pieces' share sent it to holds a piece drawn nearer
+ * covers - the coral and the castle's towers behind the volcano, the reef cluster behind the castle -, off the glass 9 to 22% of the
+ * time on the 1.8 with several pieces, a minute or three at a time, and no way to tap it).
+ *
+ *   --sh-tops                  (a tool) every piece's top outline, as render.c draws it: per 2 px column from its centre, how far
+ *                              above its floor line its silhouette reaches. Prints common/piece_tops.h. Run it again if a piece's
+ *                              drawing changes; --selftest-sh-seen fails while the table and the drawing disagree
+ *   --selftest-sh-seen [hours] A  the table is the drawing (every piece, every castle stage)
+ *                              B  every depth mix of the castle, coral, reef cluster, volcano and tree, and the sword plant, in a
+ *                                 grown tank (hours each, 2): sampled every 10 s, the seahorse never holds a post or a sword leaf
+ *                                 with its body under a piece (removing it changes under 20 px of the glass), and is off the glass under SHS_HID_MAX
+ *                                 of the time, never for 30 s or more (a swim past a piece only)
+ *                              C  a piece bought over the post it holds: it lets go and swims clear, no pop (the glass never
+ *                                 loses it from one frame to the next while it is out in the open)
+ *                              D  every post covered: it holds the grass
+ *                              E  a volcano put over the sword leaf it holds: it lets go, as C
+ *                              PT_SH_SEEN_WHY=1 prints each moment it is off the glass and not on a piece (state, lanes, stacks);
+ *                              PT_SH_SEEN_DBG=1 the staging of D and E
+ *   --sh-seen-shot <prefix> <mix> [1]  (a picture) below
+ *                              PT_SH_SEEN_OLD=1 (tank_debug_sh_seen_old: every post offered, as 8e03d6fd had it) is its control:
+ *                              B, C, D and E must FAIL */
+bool render_piece_mask(int item, int x, int y);
+void tank_debug_sh_seen_old(bool on);
+void tank_debug_sh_share_old(bool on);
+bool tank_debug_sh_post_seen(const tank_t *t, int item, float x, float y);
+bool tank_debug_sh_leaf_seen(const tank_t *t, int b, int i);
+float tank_debug_piece_top(const tank_t *t, int item, float x);
+
+static const struct { int item, stage; const char *name; } SHT[] = {
+    { 2, 1, "castle_1" }, { 2, 2, "castle_2" }, { 2, 3, "castle_3" }, { 3, 0, "coral" }, { 4, 0, "reef" }, { 8, 0, "pumpkin" },
+    { 9, 0, "volcano" }, { 12, 0, "tree" } };
+#define SHT_N ((int)(sizeof SHT / sizeof SHT[0]))
+static void sht_stage_one(int s) {                    /* that piece alone, IN FRONT, in the middle, grown */
+    char sv[500]; snprintf(sv, sizeof sv, "%s-shtops.sav", sim_shelf_dir()); setenv("POCKET_TANK_SAVE", sv, 1); remove(sv);
+    tank_init(&tank, 5); progression_boot(&tank); progression_setup_done(&tank);
+    tank.sd_balance = 100000; tank.sd_unlocks &= ~(uint32_t)SD_ITEM_SEAHORSE;
+    const int it = SHT[s].item;
+    if (it == 8) { tank.sd_unlocks |= SD_ITEM_PUMPKIN; tank_pumpkin_place(&tank); } else progression_buy(&tank, it);
+    if (it == 2) tank.castle_stage = (uint8_t)SHT[s].stage;
+    tank.coral_growth = CORAL_FULL; tank.cluster_growth = 1;
+    tank_decor_set(&tank, it, (TANK_FX0 + TANK_FX1) / 2, DECOR_Z_FRONT);
+    for (int b = 0; b < tank_veg_beds(&tank); b++) tank_veg_set(&tank, b, 0.0f);
+    static uint16_t fb[TANK_W * TANK_H], scene[TANK_W * TANK_H];
+    render_set_scene_cache(scene); render_set_vignette_cache(vig_buf); render_set_card_cache(card_buf); render_set_modal_cache(give_buf, gift_buf); render_set_dirty_mask(dirty_buf);
+    for (int k = 0; k < 3; k++) render_tank(&tank, fb, TANK_W);
+}
+/* the outline of piece s, in 2 px columns from x0 (px from its centre, even): heights above its floor line, rounded up */
+static int sht_outline(int s, int *x0, uint8_t h[256]) {
+    sht_stage_one(s);
+    const int it = SHT[s].item, cx = (int)lroundf(tank_decor_x(&tank, it)), fy = (int)lroundf(tank_decor_fy(&tank, it));
+    int lo = 9999, hi = -9999; int top[512];
+    for (int dx = -255; dx < 256; dx++) {
+        top[dx + 255] = 0;
+        for (int y = 0; y < TANK_H; y++) if (render_piece_mask(it, cx + dx, y)) { top[dx + 255] = fy - y + 1; break; }
+        if (top[dx + 255] > 0) { if (dx < lo) lo = dx; if (dx > hi) hi = dx; }
+    }
+    if (lo > hi) return 0;
+    lo -= (lo & 1); *x0 = lo; int n = 0;
+    for (int dx = lo; dx <= hi && n < 256; dx += 2, n++) {
+        int a = top[dx + 255], b = dx + 1 <= 255 ? top[dx + 256] : 0, m = a > b ? a : b;
+        h[n] = (uint8_t)(m > 255 ? 255 : m < 0 ? 0 : m);
+    }
+    return n;
+}
+static int sh_tops(void) {
+    printf("/* piece_tops.h - GENERATED by the sim's --sh-tops (sim/sh_seen.inc) from render.c's drawings: each piece's top outline,\n"
+           " * per 2 px column from x0 px left of its centre (tank_decor_x), the height above its floor line (tank_decor_fy) its silhouette\n"
+           " * reaches (0: nothing there). tank.c sh_post_seen asks it what stands before a hold. --selftest-sh-seen A checks it is the\n"
+           " * drawing: regenerate when a piece's drawing changes. The same on every board (the pieces are drawn at one size) */\n");
+    for (int s = 0; s < SHT_N; s++) {
+        int x0 = 0; uint8_t h[256]; const int n = sht_outline(s, &x0, h);
+        printf("static const uint8_t PT_%s[%d] = {", SHT[s].name, n > 0 ? n : 1);
+        for (int i = 0; i < n; i++) printf("%s%d", i ? (i % 24 ? "," : ",\n    ") : "\n    ", h[i]);
+        if (n == 0) printf("0");
+        printf(" };\n#define PT_%s_X0 (%d)\n", SHT[s].name, x0);
+    }
+    return 0;
+}
+
+#define SHS_HID_MAX 0.015f    /* B: off the glass at most this share of the time in all - swims behind a piece on the way to a post (1.8 0.6%, P4 0.9%) */
+#define SHS_RUN_MAX 2         /* B: ... and never three samples running (10 s apart): no spell of 30 s or more (a long swim behind the volcano: two) */
+static long sh_seen_glass(uint16_t *A, uint16_t *B) {   /* how many px of the glass the seahorse is, this moment */
+    static tank_t g; g = tank; g.sd_unlocks &= ~(uint32_t)SD_ITEM_SEAHORSE;
+    render_tank(&g, B, TANK_W); render_tank(&g, B, TANK_W);
+    render_tank(&tank, A, TANK_W); render_tank(&tank, A, TANK_W);
+    long d = 0; for (int i = 0; i < TANK_W * TANK_H; i++) d += A[i] != B[i];
+    return d;
+}
+/* A POP: from one frame to the next (40 ms) the seahorse goes from plainly there to gone, or back. Measured on every frame: 5 frames
+   apart (200 ms, as 54522aa2 had it) a swim behind a piece's edge from a sliver of it (72, 60, 45, 37, 25, 17 px a frame) read as one.
+   PT_SH_SEEN_EVERY=5 brings that measure back (it fails C on the Mac too) */
+static int g_shs_every = 1;
+static bool sh_pop(long prev, long d) { return (prev >= 60 && d < 20) || (prev < 20 && d >= 60); }
+static void sh_seen_tank(uint32_t seed, int mixz, float grass, bool plant) {
+    char sv[500]; snprintf(sv, sizeof sv, "%s-shseen.sav", sim_shelf_dir()); setenv("POCKET_TANK_SAVE", sv, 1); remove(sv);
+    tank_init(&tank, seed); progression_boot(&tank); progression_setup_done(&tank);
+    for (int i = 0; i < MAX_FOOD; i++) tank.food[i].alive = false;
+    tank.sd_balance = 100000;
+    progression_buy(&tank, 7); progression_buy(&tank, 2); tank.castle_stage = 3; progression_buy(&tank, 3); tank.coral_growth = CORAL_FULL;
+    progression_buy(&tank, 4); tank.cluster_growth = 1; progression_buy(&tank, 9); progression_buy(&tank, 12);
+    if (plant) progression_buy(&tank, 0);                       /* (the sword plant: its leaves are a piece in the share) */
+    memset(tank.algae, 0, sizeof tank.algae);
+    static const int IT[5] = { 2, 3, 4, 9, 12 };
+    for (int k = 0; k < 5; k++) tank_decor_set(&tank, IT[k], tank_decor_x(&tank, IT[k]), (mixz >> k & 1) ? DECOR_Z_FRONT : DECOR_Z_BACK);
+    for (int b = 0; b < tank_veg_beds(&tank); b++) tank_veg_set(&tank, b, grass);
+    if (!tank_crit_in(&tank, SD_ITEM_SEAHORSE)) tank.sd_unlocks |= SD_ITEM_SEAHORSE;
+    tank_seahorse_place(&tank);
+}
+static int selftest_sh_seen(int hours) {
+    static uint16_t A[TANK_W * TANK_H], B[TANK_W * TANK_H], scene[TANK_W * TANK_H];
+    render_set_scene_cache(scene); render_set_vignette_cache(vig_buf); render_set_card_cache(card_buf); render_set_modal_cache(give_buf, gift_buf); render_set_dirty_mask(dirty_buf);
+    const bool old = getenv("PT_SH_SEEN_OLD") != NULL;
+    g_shs_every = getenv("PT_SH_SEEN_EVERY") ? atoi(getenv("PT_SH_SEEN_EVERY")) : 1; if (g_shs_every < 1) g_shs_every = 1;
+    tank_debug_sh_seen_old(old);
+    int nfail = 0;
+    #define SSF(...) do { printf("FAIL: sh-seen: "); printf(__VA_ARGS__); printf("\n"); nfail++; } while (0)
+    {   /* A: the table is the drawing - for every piece, every column's top as tank.c reads it against render.c's silhouette */
+        int bad = 0;
+        for (int s = 0; s < SHT_N; s++) {
+            int x0 = 0; uint8_t h[256]; const int n = sht_outline(s, &x0, h);
+            const int it = SHT[s].item; const float cx = tank_decor_x(&tank, it), fy = tank_decor_fy(&tank, it);
+            for (int i = 0; i < n; i++) {
+                const float t = tank_debug_piece_top(&tank, it, cx + x0 + 2 * i + 0.5f), want = fy - h[i];
+                if (h[i] ? fabsf(t - want) > 0.6f : t < fy - 0.5f) { if (bad++ < 4) SSF("A: %s at %+d px: tank.c's top %.1f, the drawing's %.1f - run --sh-tops into common/piece_tops.h", SHT[s].name, x0 + 2 * i, t, h[i] ? want : fy); }
+            }
+        }
+        printf("sh-seen A: %d pieces' outlines, %d columns off\n", SHT_N, bad);
+    }
+    {   /* B: every depth mix, grown grass */
+        long rule_bad = 0; int worst_m = -1, longest = 0, longest_m = -1; float worst = 0; long samples = 0, hidden = 0, on_post = 0, hid_post = 0;
+        for (int m = 0; m < 32; m++) {
+            sh_seen_tank(777 + m, m, 0.6f, true);
+            long s = 0, h = 0, hp = 0; int run = 0;
+            for (long n = 0; n < (long)hours * 3600 * 25; n++) {
+                tank_tick(&tank, 0.04f, advisor_rules); tank.light_override = true; tank.light_on = true; tank.night = false;
+                if (n % 1500 == 0) for (int b = 0; b < tank_veg_beds(&tank); b++) tank_veg_set(&tank, b, 0.6f);
+                if (n % 250) continue;
+                const long d = sh_seen_glass(A, B);
+                const bool leaf = tank.sh_akind == SH_ANCHOR_BLADE;           /* (a frond: a sword leaf or a seagrass blade) */
+                const bool held = tank.sh_mode == SH_PERCH && (tank.sh_akind == SH_ANCHOR_POST || leaf);
+                const bool post = held && (tank.sh_akind == SH_ANCHOR_POST || tank_veg_kind(&tank, tank.sh_bed) == VEG_KIND_SWORD);   /* (a piece:
+                                                                         a post or a sword leaf. A seagrass blade beside the sword plant goes
+                                                                         under a swaying leaf of it now and then, a sample at a time - the
+                                                                         spell limit below holds the blades) */
+                if (held && !(leaf ? tank_debug_sh_leaf_seen(&tank, tank.sh_bed, tank.sh_frond) : tank_debug_sh_post_seen(&tank, tank.sh_aitem, tank.sh_ax, tank.sh_ay))) rule_bad++;   /* (the rule
+                                                                         itself, on every hold: its tap point under a piece with the rest showing too) */
+                s++; if (d < 20) h++;
+                run = d < 20 ? run + 1 : 0; if (run > longest) { longest = run; longest_m = m; }
+                if (d < 20 && getenv("PT_SH_SEEN_WHY") && !(tank.sh_mode == SH_PERCH && tank.sh_akind == SH_ANCHOR_POST))
+                    printf("why n%ld m%d mode %d akind %d bed %d frond %d item %d at %.0f,%.0f front %d gdepth %d obed %d opost %d\n", n, m, tank.sh_mode, tank.sh_akind, tank.sh_bed, tank.sh_frond, tank.sh_aitem, tank.sh_x, tank.sh_y, tank.sh_front, tank.sh_gdepth, tank.sh_obed, tank.sh_opost);
+                if (post) { on_post++; if (d < 20) { hp++; if (hp <= 2) printf("sh-seen B: mix %d: on %s at %.0f,%.0f, off the glass\n", m, tank_seahorse_holding(&tank), tank.sh_ax, tank.sh_ay); } }
+            }
+            samples += s; hidden += h; hid_post += hp;
+            if ((float)h / s > worst) { worst = (float)h / s; worst_m = m; }
+        }
+        if (rule_bad) SSF("B: %ld samples holding a post or a frond the rule says a piece covers", rule_bad);
+        if (hid_post) SSF("B: %ld of %ld samples holding a post or a sword leaf with the seahorse under a piece", hid_post, on_post);
+        if ((float)hidden / samples > SHS_HID_MAX) SSF("B: the seahorse off the glass %.2f%% of the time (want %.1f%% at most)", 100.0 * hidden / samples, SHS_HID_MAX * 100);
+        if (longest > SHS_RUN_MAX) SSF("B: mix %d: off the glass %d samples running (%d s or more; want a swim past a piece, under 30 s)", longest_m, longest, (longest - 1) * 10);
+        printf("sh-seen B: 32 mixes x %d h: off the glass %.2f%% of %ld samples (worst mix %d, %.1f%%; longest spell %d samples, mix %d); holding %ld, hidden there %ld\n",
+               hours, 100.0 * hidden / samples, samples, worst_m, worst * 100, longest, longest_m, on_post, hid_post);
+    }
+    {   /* C: a volcano bought over the post it holds - it lets go and swims clear, never popping in or out on the way. Several tanks and
+           pieces (the coral, the castle, the reef cluster; the volcano on top of the post and beside it), so the walk out crosses other
+           pieces' edges too: a pop is ONE frame that takes it out of sight or puts it back (sh_pop), never a swim behind an edge */
+        static const uint32_t SEED[2] = { 91, 8010 };
+        static const int ITEM[3] = { 3, 2, 4 }, DX[2] = { 60, 0 };
+        int runs = 0, staged = 0, never = 0, unseen = 0, pops = 0; long near_out = 9999, near_in = 0;   /* (the closest any frame came: from
+                                                                         60 px or more, the fewest px the next frame; under 20, the most before it) */
+        for (int si = 0; si < 2; si++) for (int ii = 0; ii < 3; ii++) for (int xi = 0; xi < 2; xi++) {
+            sh_seen_tank(SEED[si], 0, 0.6f, false);                             /* (every piece BEHIND) */
+            tank.sd_unlocks &= ~(uint32_t)SD_ITEM_VOLCANO;               /* (no volcano yet) */
+            if (!tank_seahorse_post(&tank, ITEM[ii], 0)) continue;
+            for (int k = 0; k < 25; k++) tank_tick(&tank, 0.04f, advisor_rules);
+            tank.sd_unlocks |= SD_ITEM_VOLCANO; tank_decor_set(&tank, 9, tank_decor_x(&tank, ITEM[ii]) + DX[xi], DECOR_Z_BACK); tank_decor_raise(&tank, 9);   /* (bought: on top) */
+            if (tank_debug_sh_post_seen(&tank, ITEM[ii], tank.sh_ax, tank.sh_ay)) continue;   /* (its post still in sight: not this case) */
+            runs++;
+            long prev = sh_seen_glass(A, B); int p = 0, left_at = -1;
+            for (int n = 0; n < 25 * 40; n++) {
+                tank_tick(&tank, 0.04f, advisor_rules); tank.light_override = true; tank.light_on = true; tank.night = false;
+                if (n % g_shs_every) continue;
+                const long d = sh_seen_glass(A, B);
+                if (left_at < 0 && !(tank.sh_akind == SH_ANCHOR_POST && tank.sh_aitem == ITEM[ii])) left_at = n;
+                if (prev >= 60 && d < near_out) near_out = d;
+                if (d < 20 && prev > near_in) near_in = prev;
+                if (sh_pop(prev, d)) { p++; printf("sh-seen C: seed %u item %d volcano %+d: a pop at %.2f s, %ld px -> %ld px\n", SEED[si], ITEM[ii], DX[xi], n * 0.04, prev, d); }
+                prev = d;
+            }
+            if (getenv("PT_SH_SEEN_DBG")) printf("C dbg: seed %u item %d volcano %+d: let go %d, at %.3f,%.3f %ld px\n", SEED[si], ITEM[ii], DX[xi], left_at, tank.sh_x, tank.sh_y, sh_seen_glass(A, B));
+            if (left_at < 0) never++;
+            if (sh_seen_glass(A, B) < 20) unseen++;
+            pops += p;
+        }
+        staged = runs;
+        if (staged < 8) SSF("C: staging: only %d of 12 tanks with the volcano over the post it holds (want 8 or more)", staged);
+        if (never) SSF("C: a volcano bought over the post it holds: %d of %d never let go (40 s)", never, runs);
+        if (unseen) SSF("C: 40 s after the volcano came: %d of %d still off the glass", unseen, runs);
+        if (pops) SSF("C: %d pops on its way out", pops);
+        printf("sh-seen C: %d tanks with a volcano bought over the post it holds: %d never let go, %d off the glass 40 s on, %d pops (every %d frame%s;"
+               " the closest: %ld px the frame after one of 60+, %ld px the frame before one under 20)\n", runs, never, unseen, pops, g_shs_every, g_shs_every > 1 ? "s" : "", near_out, near_in);
+    }
+    {   /* D: every post covered - the coral and the reef cluster BEHIND, the pumpkin (no post of its own) IN FRONT over them, the rest
+           shelved: the grass */
+        sh_seen_tank(92, 0, 0.6f, false);
+        tank.sd_unlocks &= ~(uint32_t)(SD_ITEM_CASTLE | SD_ITEM_TREE | SD_ITEM_VOLCANO);
+        tank.sd_unlocks |= SD_ITEM_PUMPKIN; tank_pumpkin_place(&tank);
+        const float vx = (TANK_FX0 + TANK_FX1) / 2;
+        tank_decor_set(&tank, 3, vx, DECOR_Z_BACK); tank_decor_set(&tank, 4, vx - 36, DECOR_Z_BACK); tank_decor_set(&tank, 8, vx, DECOR_Z_FRONT);
+        {   static tank_t keep; keep = tank; int open_posts = 0;           /* (staging: every post the coral and the cluster have, covered) */
+            for (int it = 3; it <= 4; it++) for (int k = 0; k < 4; k++) {
+                tank = keep; if (!tank_seahorse_post(&tank, it, k)) continue;
+                if (tank_debug_sh_post_seen(&tank, it, tank.sh_ax, tank.sh_ay)) { open_posts++; printf("sh-seen D: staging: item %d post %d at %.0f,%.0f in sight\n", it, k, tank.sh_ax, tank.sh_ay); }
+            }
+            tank = keep; tank_seahorse_place(&tank);
+            if (open_posts) SSF("D: staging: %d posts in sight", open_posts); }
+        int post_holds = 0, holds = 0, grass = 0; float lx = -1, ly = -1;
+        for (long n = 0; n < 2L * 3600 * 25; n++) {
+            tank_tick(&tank, 0.04f, advisor_rules); tank.light_override = true; tank.light_on = true; tank.night = false;
+            if (n % 1500 == 0) for (int b = 0; b < tank_veg_beds(&tank); b++) tank_veg_set(&tank, b, 0.6f);
+            if (tank.sh_mode == SH_PERCH && (tank.sh_ax != lx || tank.sh_ay != ly)) {
+                lx = tank.sh_ax; ly = tank.sh_ay; holds++;
+                if (tank.sh_akind == SH_ANCHOR_POST && !tank_debug_sh_post_seen(&tank, tank.sh_aitem, tank.sh_ax, tank.sh_ay)) post_holds++;
+                if (tank.sh_akind == SH_ANCHOR_BLADE) grass++;
+                else if (getenv("PT_SH_SEEN_DBG")) printf("D dbg: hold akind %d item %d at %.0f,%.0f mode %d\n", tank.sh_akind, tank.sh_aitem, tank.sh_ax, tank.sh_ay, tank.sh_mode);
+            }
+        }
+        if (post_holds || holds < 20 || grass != holds) SSF("D: every post covered: %d of %d holds on a covered post, %d on the grass (want 0 of 20+, all the grass)", post_holds, holds, grass);
+        printf("sh-seen D: every post behind the pumpkin, 2 h: %d holds, %d on a covered post, %d on the grass\n", holds, post_holds, grass);
+    }
+    {   /* E: the sword plant BEHIND, coiled on one of its leaves; a volcano put IN FRONT over that leaf - it lets go and swims clear, no pop */
+        sh_seen_tank(93, 0, 0.6f, true);
+        tank.sd_unlocks &= ~(uint32_t)(SD_ITEM_VOLCANO | SD_ITEM_CASTLE | SD_ITEM_CORAL | SD_ITEM_CLUSTER | SD_ITEM_TREE);
+        tank_veg_set(&tank, 3, 0.3f);                                  /* (its leaves' grips low, inside the volcano's cone on every glass) */
+        int bf = -1;
+        for (int i = VEG_FRONDS_MAX - 1; i >= 0 && bf < 0; i--) if (tank_seahorse_hold(&tank, 3, i)) bf = i;
+        for (int k = 0; k < 25; k++) tank_tick(&tank, 0.04f, advisor_rules);
+        const long d0 = sh_seen_glass(A, B); const float lx = tank.sh_x;
+        tank.sd_unlocks |= SD_ITEM_VOLCANO; tank_decor_set(&tank, 9, lx, DECOR_Z_FRONT); tank_decor_raise(&tank, 9);
+        const bool covered = bf >= 0 && !tank_debug_sh_leaf_seen(&tank, 3, bf);
+        if (getenv("PT_SH_SEEN_DBG")) printf("E dbg: bed z %d, volcano z %d, above plant %d, sh %.0f,%.0f ax %.0f,%.0f, volcano top over it %.0f (fy %.0f)\n", tank_bed_z(&tank, 3), tank_decor_z(&tank, 9), tank_decor_above(&tank, 9, 0), tank.sh_x, tank.sh_y, tank.sh_ax, tank.sh_ay, tank_debug_piece_top(&tank, 9, tank.sh_ax), tank_decor_fy(&tank, 9));
+        long prev = sh_seen_glass(A, B); int pops = 0, left_at = -1;
+        for (int n = 0; n < 25 * 40; n++) {
+            tank_tick(&tank, 0.04f, advisor_rules); tank.light_override = true; tank.light_on = true; tank.night = false;
+            if (n % g_shs_every) continue;
+            const long d = sh_seen_glass(A, B);
+            if (left_at < 0 && !(tank.sh_akind == SH_ANCHOR_BLADE && tank.sh_bed == 3 && tank.sh_frond == bf)) left_at = n;
+            if (sh_pop(prev, d)) pops++;
+            if (getenv("PT_SH_SEEN_DBG") && n % 25 == 0) printf("E dbg t %.1f: mode %d akind %d bed %d frond %d at %.0f,%.0f -> %.0f,%.0f front %d gdepth %d obed %d: %ld px\n", n * 0.04, tank.sh_mode, tank.sh_akind, tank.sh_bed, tank.sh_frond, tank.sh_x, tank.sh_y, tank.sh_ax, tank.sh_ay, tank.sh_front, tank.sh_gdepth, tank.sh_obed, d);
+            prev = d;
+        }
+        if (!covered) SSF("E: staging: no leaf held (%d) or the volcano does not cover it", bf);
+        if (left_at < 0) SSF("E: a volcano put over the leaf it holds: it never let go (40 s)");
+        if (sh_seen_glass(A, B) < 20) SSF("E: 40 s after the volcano came: still off the glass");
+        if (pops) SSF("E: %d pops on its way out", pops);
+        printf("sh-seen E: on leaf %d %ld px; a volcano over it: let go after %.1f s, %ld px 40 s on, %d pops\n", bf, d0, left_at * 0.04, sh_seen_glass(A, B), pops);
+    }
+    tank_debug_sh_seen_old(false);
+    printf("selftest-sh-seen: %s\n", nfail ? "FAIL" : "PASS");
+    return nfail ? 1 : 0;
+}
+/* --sh-seen-shot <prefix> <mix> [plant]   (a picture) the tank of B's mix, with every post offered (as 8e03d6fd had it) until the first
+   time it holds a piece off the glass - that frame <prefix>_before.ppm - and with THE SEAHORSE IN SIGHT at the same moment,
+   <prefix>_after.ppm; where it is printed for both */
+static int sh_seen_shot(const char *prefix, int mixz, bool plant) {
+    static uint16_t A[TANK_W * TANK_H], B[TANK_W * TANK_H], scene[TANK_W * TANK_H];
+    render_set_scene_cache(scene); render_set_vignette_cache(vig_buf); render_set_card_cache(card_buf); render_set_modal_cache(give_buf, gift_buf); render_set_dirty_mask(dirty_buf);
+    long at = -1; char p[600];
+    for (int r = 0; r < 2; r++) {
+        tank_debug_sh_seen_old(r == 0);
+        sh_seen_tank(777 + mixz, mixz, 0.6f, plant);
+        for (long n = 0; n < 6L * 3600 * 25; n++) {
+            tank_tick(&tank, 0.04f, advisor_rules); tank.light_override = true; tank.light_on = true; tank.night = false;
+            if (n % 1500 == 0) for (int b = 0; b < tank_veg_beds(&tank); b++) tank_veg_set(&tank, b, 0.6f);
+            if (r == 1 && n < at) continue;
+            if (r == 0 && (n % 250 || tank.sh_mode != SH_PERCH)) continue;
+            const long d = sh_seen_glass(A, B);
+            if (r == 0 && d >= 20) continue;
+            snprintf(p, sizeof p, "%s_%s.ppm", prefix, r ? "after" : "before"); write_ppm(p, A);
+            printf("sh-seen-shot %s: t %.0f s, holding %s at %.0f,%.0f, %ld px of it on the glass\n", r ? "after " : "before", n * 0.04, tank_seahorse_holding(&tank), tank.sh_x, tank.sh_y, d);
+            if (r == 0) at = n;
+            break;
+        }
+        if (at < 0) { printf("sh-seen-shot: mix %d: never off the glass on a piece\n", mixz); break; }
+    }
+    tank_debug_sh_seen_old(false);
+    return 0;
+}

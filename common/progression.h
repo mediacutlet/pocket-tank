@@ -20,7 +20,8 @@
  *    near the surface (at your usual feeding spot) until the first feeding.
  *    Nothing else is simulated for time away; nothing ever dies.
  *  - Saves: on events (arrival, stage, milestone, light change), coalesced to
- *    >= 30 s apart, plus a 10-minute heartbeat - NVS-friendly. */
+ *    >= 30 s apart, plus a 10-minute heartbeat - NVS-friendly (120 s on a Tab5
+ *    on battery, 0.4.5: progression_heartbeat_short). */
 #ifndef PROGRESSION_H
 #define PROGRESSION_H
 #include "tank.h"
@@ -72,6 +73,11 @@ float progression_boot(tank_t *t);
 /* the tank has changed since its last save: one is due at the next window
    (30 s), not the 10-min heartbeat (the selftests read it) */
 bool  progression_dirty(void);
+/* (0.4.5) the heartbeat 120 s instead of 10 min, while `on`. Only the Tab5's firmware sets it, while its gauge says ON
+   BATTERY: its key is a power cut with no save first (release-0.4.5.md, "Save every 120 s on a Tab5 on battery", Strato
+   12-15), so a press loses at most two minutes. Event saves (30 s window) are unchanged; every other board keeps 10 min */
+void  progression_heartbeat_short(bool on);
+float progression_heartbeat_s(void);      /* the heartbeat now, seconds (the selftest reads it) */
 /* the device waking from DEEP sleep (2026-09-14): restore the save, then live
  * through the dark stretch since it was written - tank_tick_sleep for
  * (now_unix - saved_unix), capped at PROGRESSION_SLEEP_CAP_S. Hunger, energy,

@@ -379,6 +379,13 @@ static unsigned g_ab_gen, g_b_gen;                   /* the animal's generation 
 static int g_ab_moving;                               /* (tests: pictures sent to core 1 while it moved) */
 static int g_ab_n;                                    /* (tests: pictures taken up from core 1) */
 static int g_port_growth = -1;
+static float g_b_t, g_b_x, g_b_y;                     /* the picture core 1 builds: its clock and where (octopus_async_prep) */
+#ifndef ESP_PLATFORM
+static int g_wrap_off;                                /* (the sim's control, PT_CLOCK_WRAP_OFF: its clock never turned back, as 0.4.4 - the boards have no switch) */
+void octopus_debug_wrap_off(int off) { g_wrap_off = off; }
+#else
+#define g_wrap_off 0
+#endif
 void octopus_proto_set(int on, int growth, float x, float floor, float xlo, float xhi) {
     memset(&O, 0, sizeof O); g_port_growth = -1; g_ab_ready = 0; g_ab_want = 0; g_ab_gen++;   /* (a picture in flight on core 1 is the old animal's: its generation no longer matches) */                       /* (the grids are the body's again: a kept portrait is gone) */
     O.on = on; if (!on) return;
@@ -424,6 +431,12 @@ void octopus_backoff(int dir, float far) {
 }
 void octopus_rival(float x, float gap, int visiting) { if (O.on) { O.rival_x = x; O.rival_gap = gap; O.visiting = visiting; } }   /* the tank, each tick */
 void octopus_front_shelter(int any, float x, float half, float clear_x) { if (O.on) { O.front_shelter = any; O.fs_x = x; O.fs_half = half; O.fs_clear = clear_x; } }   /* the tank, each tick: a castle or a volcano stands IN FRONT */
+#ifndef ESP_PLATFORM
+static int g_denmove_old;                             /* (the sim's control, PT_OCTO_DENMOVE_OLD: its picture left at the old door, as 0.4.4 - the boards have no switch) */
+void octopus_debug_denmove_old(int on) { g_denmove_old = on; }
+#else
+#define g_denmove_old 0
+#endif
 void octopus_den(int item, float x, float floor_y, int front, float half, int floor_clear) {
     if (!O.on) return;
     if (O.leaving) { if (O.inn < 0.01f) O.leaving = 0; else { O.home = 0; O.going_home = 0; O.detour = 0; } }   /* (out of the piece it is in first: never back in) */
@@ -436,8 +449,18 @@ void octopus_den(int item, float x, float floor_y, int front, float half, int fl
                                                                        it moves with the piece, still in it - never left behind at the old door, cut to the new one */
         const float dx = clampf(x, O.xlo, O.xhi) - O.den_x;
         if (fabsf(dx) > 0.001f) {
+            const int n = (int)floorf(O.x + dx) - (int)floorf(O.x);
             O.x += dx; O.goal_x += dx;
             for (int i = 0; i < 8; i++) { arm_t *a = &O.arm[i]; a->tip[0] += dx; a->mp0[0] += dx; a->mp1[0] += dx; }
+            /* ... AND ITS PICTURE WITH IT, THIS FRAME (0.4.5, Strato 12-15): at rest a picture is laid out 6 a second and only a
+               moving one is carried along between layouts, so it stood at the old door for up to 1/6 s, cut by the new opening.
+               Carried by the whole pixels the body moved, as octopus_grid carries a moving one; the pose its coin reads moves too.
+               A picture core 1 laid out at the old door is not taken up (the generation's turn) */
+            if (!g_denmove_old) {
+                O.g.x0 += n; O.base_x0 += n; O.built_x += (float)n;
+                O.pose.x += dx; for (int i = 0; i < 8; i++) for (int j = 0; j < O.lk.N; j++) O.pose.arm[i].P[2 * j] += dx;
+                g_ab_gen++; g_ab_ready = 0;
+            }
         }
     }
     O.den_item = item; O.clear = floor_clear;
@@ -533,6 +556,8 @@ float octopus_mlen(void) { return O.lk.m_len; }
 float octopus_floor(void) { return O.floor; }
 int octopus_from_behind(void) { return O.on && O.behind; }           /* it went into a den IN FRONT from behind the piece: inside, it comes forward out of the dark */
 void octopus_hide(int hide) { O.hide = hide; }                      /* (a test's: not drawn, living on) */
+void octopus_debug_clock(float t) { if (O.on) { O.t = t; O.built_t = -1; } }   /* (tests: its own clock set as after so long in the water - the picture laid out afresh) */
+float octopus_debug_clock_now(void) { return O.t; }
 float octopus_x(void) { return O.x; }
 float octopus_size(void) { return O.lk.sz; }
 int octopus_builds(void) { return O.builds; }
@@ -561,6 +586,18 @@ void octopus_tick(float dt) {
 }
 static void step(float dt) {
     O.t += dt; O.mode_t += dt;
+    /* ITS CLOCK KEPT SHORT (0.4.5, keepers on the Home Tank and the Tab5: "I can't click the octopus", its card's ring elsewhere, a
+       restart cured it). O.t is a float and only grew by a step's 0.01 s: from 2^16 s (18 h) that rounded to 1/128 s (the clock 22%
+       slow), from 2^17 s (36 h) to 1/64 s (56% fast), and from 2^18 s (3.03 days since it was placed) to nothing - its clock stopped,
+       octopus_grid never laid a picture out again, and the picture stood where it last was while the body walked, was tapped and found
+       (and the coin followed the body's last jet: arms_pose lays O.pose from the live arms). It is turned back by OCTO_T_WRAP, a whole number of 20 pi s turns:
+       every sway and breath it drives is a multiple of 0.1 rad/s, so each is where it was and nothing shows. The picture's stamps
+       turn with it, so "how old is the picture" reads the same */
+    if (!g_wrap_off && O.t >= OCTO_T_WRAP) {
+        const float k = floorf(O.t / OCTO_T_WRAP) * OCTO_T_WRAP;     /* (one turn, as it lives; more only for a test's clock set far on) */
+        O.t -= k; if (O.built_t >= 0) O.built_t -= k; g_b_t -= k;     /* (a stamp turned below 0 reads "never built": laid out afresh, once) */
+    }
+    if (O.mode_t > 1e4f) O.mode_t = 1e4f;                             /* (the same float, held in one mode for hours: read only against a second or two) */
     /* the brain: sit, walk somewhere, now and then jet back the long way */
     if (O.mode == M_REST) {
         O.think -= dt;
@@ -716,7 +753,6 @@ static void step(float dt) {
     arms_state(dt);
 }
 /* the grid as it stands: rebuilt 12 times a second while it moves, 4 while it only breathes (a held frame is a blit) */
-static float g_b_t, g_b_x, g_b_y;
 void octopus_set_async(int on) { g_async = on; g_ab_ready = 0; g_ab_owed = 0; g_ab_want = 0; }
 static void octopus_async_take(void) {                /* (core 0, in the draw) the picture core 1 finished becomes the one drawn */
     __sync_synchronize();                                             /* (its bytes after the flag: the other side of core 1's barrier) */
@@ -749,6 +785,11 @@ int octopus_debug_sack_check(void) {
 }
 int octopus_debug_async_moving(void) { const int n = g_ab_moving; g_ab_moving = 0; return n; }
 int octopus_debug_async_takes(void) { const int n = g_ab_n; g_ab_n = 0; return n; }
+int octopus_debug_async_ready(void) { return g_ab_ready; }        /* (tests: core 1's picture finished, not yet taken up) */
+void octopus_debug_clock_on(float to) {                             /* (tests: the same animal, later - its clock and its pictures' stamps moved on together) */
+    if (!O.on) return;
+    const float d = to - O.t; O.t += d; if (O.built_t >= 0) O.built_t += d; g_b_t += d;
+}
 /* (core 0, after this frame's draw, before the frame is sent) the next picture's pose, laid out here - cheap; its raster asked of
    core 1. 1: a build is owed (call octopus_async_build there, then wait for it before the next tick) */
 int octopus_async_prep(void) {
@@ -778,8 +819,15 @@ void octopus_async_build(void) {                      /* (core 1) the raster, in
     __sync_synchronize();                                             /* (the picture's bytes out before the flag that says so: the other core reads the flag) */
     g_ab_owed = 0; g_ab_ready = 1;
 }
+#ifndef ESP_PLATFORM
+static int g_hold_pic;                                /* (a test's reference frame, drawn a second time in one tick: the picture this tick's frame drew, never a newer one) */
+void octopus_debug_hold_picture(int on) { g_hold_pic = on; }
+#else
+#define g_hold_pic 0
+#endif
 const octo_grid_t *octopus_grid(void) {
     if (!O.on || O.hide) return NULL;
+    if (g_hold_pic && O.built_t >= 0) return &O.g;
     int moving = O.mode != M_REST || fabsf(O.vy) > 1.0f || O.blink > 0;
     for (int i = 0; i < 8 && !moving; i++) moving = O.arm[i].mv || O.arm[i].freev > 0;
     for (int i = 0; i < 8 && !moving; i++) moving = O.arm[i].sw;

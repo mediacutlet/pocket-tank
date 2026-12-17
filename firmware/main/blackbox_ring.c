@@ -97,7 +97,8 @@ const char *bb_phase_name(int ph) {
 }
 const char *bb_event_name(int ev) {
     static const char *const N[BB_EV_COUNT] = { "tick", "booted", "grace in", "grace out (woken)", "power-off", "deep sleep", "light off",
-                                                "light on", "link up", "link down", "PANEL RAIL HEALED", "I2C FAILURES", "I2C BUS RECOVERY", "restart" };
+                                                "light on", "link up", "link down", "PANEL RAIL HEALED", "I2C FAILURES", "I2C BUS RECOVERY", "restart",
+                                                "I2C: THE TOUCH CHIP HELD THE BUS", "I2C: touch reset, not it" };
     return ev >= 0 && ev < BB_EV_COUNT ? N[ev] : "?";
 }
 static const char *bits(uint8_t v, const char *const name[8], char *buf, size_t n) {

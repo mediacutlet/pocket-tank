@@ -181,6 +181,23 @@ static inline bool c6_ho_gate(const c6_ho_state_t *s, bool keeper) {
     if (!c6_tries_left(r)) return false;
     return keeper || (!r->cut && r->quiet < C6_QUIET_BOOTS && !r->backs && r->auto_n < C6_TRIES_AUTO);
 }
+/* (0.4.5, home_net.h home_net_stage) would the handover still check THIS record's stage by itself, at some boot? The gate as
+   a new boot would see it (no keeper, nothing of this boot's RAM): read-only, for the update over Wi-Fi, which must not
+   write over a stage the handover will still need. Changes no rule */
+static inline bool c6_ho_will_check(const c6_rec_t *r, uint32_t size) {
+    c6_ho_state_t s; memset(&s, 0, sizeof s); s.r = *r; s.size = size;
+    return c6_ho_gate(&s, false);
+}
+/* (0.4.5, main.c request_update) a check of the handover is under way: a software restart now would leave it cut (rule e,
+   C6E_BOOT: "a check that crashed the tank"). CHECK FOR UPDATES and ADD A NETWORK do not restart then. Read-only */
+static inline bool c6_ho_holds_update(int ho) {
+    return ho == HO_CHECKING || ho == HO_READY || ho == HO_WRITING || ho == HO_WRITTEN || ho == HO_ESCAPE;
+}
+/* ... and the boot's greeting of a C6 just written, while it runs (C6E_BOOT saves the phase CHECK for it: a restart then is
+   a cut check too). Read-only: main.c's keeper restarts (CHECK FOR UPDATES, ADD A NETWORK, SWAP IN, ERASE EVERYTHING) wait */
+static inline bool c6_ho_holds_restart(const c6_ho_state_t *s) {
+    return c6_ho_holds_update(s->ho) || (s->greeting && s->r.phase == C6PH_CHECK);
+}
 /* (d) TAP LINK TO TRY AGAIN is true: a LINK tap would check, with a write left */
 static inline bool c6_ho_retry(const c6_ho_state_t *s) { return c6_ho_gate(s, true) && c6_tries_left(&s->r) > 0; }
 
@@ -269,7 +286,8 @@ static inline C6_HO_SMALL int c6_ho_step(c6_ho_state_t *s, const c6_ho_ev_t *e) 
         if (s->ho == HO_CHECKING || s->ho == HO_READY) { s->keeper = 1; s->wait = 1; return s->chain ? C6A_CARD_ESC : C6A_CARD_WAIT; }   /* (join it) */
         if (s->ho == HO_WRITING || s->ho == HO_WRITTEN) return C6A_CARD_UPDATING;
         if (s->ho == HO_NO_IMAGE || !c6_ho_gate(s, true)) return C6A_LINK;
-        s->ho = HO_CHECKING; s->keeper = 1; s->wait = 1; return C6A_CHECK_WAIT;
+        s->ho = HO_CHECKING; s->keeper = 1; s->wait = 1; s->chain = 0; return C6A_CHECK_WAIT;   /* (0.4.5, review 12: an ordinary check, not the
+                                                  chain's - a tap that joins it gets the plain card, never the restart one) */
 
     case C6E_LINK_FAILED:                      /* LINK's start failed: on a C6 the update could not reach, the card says so */
         if (r->ok && s->size && !s->nosave) { r->ok = 0; r->seen = 1; return C6A_SAVE; }   /* (review 7's L4) the stage was confirmed, yet LINK cannot

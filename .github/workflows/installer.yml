@@ -1,5 +1,5 @@
-# Browser installer, published to GitHub Pages on every push to main that
-# touches the firmware, the shared tank code, the model or the installer:
+# Browser installer, published to GitHub Pages when a release is published (0.4.5; before, on every push
+# to main that touched the firmware, the shared tank code, the model or the installer):
 # build the firmware for every board (docs/BOARDS.md: one manifest per board,
 # the 1.8's keeps the plain manifest.json) with the same ESP-IDF, assemble
 # installer/dist (page + manifest + binaries + vendored ESP Web Tools) and
@@ -9,16 +9,11 @@
 name: installer
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "firmware/**"
-      - "common/**"
-      - "model/out/**"
-      - "installer/**"
-      - "tools/make_installer.py"
-      - "tools/pt_boards.py"
-      - ".github/workflows/installer.yml"
+  # (0.4.5) when a release is PUBLISHED, not on every push to main: the release is a draft until all eight boards are
+  # attached and tools/check_release_assets.py passes (docs/release-0.4.5.md, step 11), and the install page must not
+  # offer a version before then. A published pre-release does not deploy (the firmware job's if: below).
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -35,6 +30,7 @@ jobs:
   # each board's sdkconfig fragment, each in its own build dir
   firmware:
     name: firmware (${{ matrix.name }})
+    if: ${{ github.event_name != 'release' || !github.event.release.prerelease }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: true

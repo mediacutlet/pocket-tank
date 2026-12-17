@@ -24,6 +24,30 @@
 #include <stdint.h>
 #include "i2c_guard_rule.h"
 
+#define I2C_GUARD_BT_FIRED  0x01                   /* (the black box keeps these: bb_boot_t.touch_rst) the boot pulsed the touch chip */
+#define I2C_GUARD_BT_CREDIT 0x02                   /* ... and the line came up with it in reset */
+#define I2C_GUARD_BT_SELF   0x04                   /* the line let go by itself, in the wait or around the pulse */
+#define I2C_GUARD_BT_PARKED 0x08                   /* a held line, the chip in reset since a deep sleep: not pulsed, not the holder */
+
+/* (0.4.5) THE HOLDER: a bus chip's reset pin as the guard's last clear - the watch's build only (its FT3168, GPIO 9). Every
+   other image keeps 0.4.4's recovery and boot clear, code and words (i2c_guard.c), and these are empty */
+#if defined(TANK_WATCH) && !defined(TANK_P4)
+#define I2C_GUARD_HOLDER 1
+void     i2c_guard_set_holder_reset(int pin);       /* (0.4.5) a bus chip's reset pin (the watch's touch chip): the last clear, before i2c_guard_boot_clear */
+void     i2c_guard_holder_parked(bool in_reset);   /* ... its owner holds it in reset on purpose (true) or lets it go: called with the pin's write, under
+                                                      i2c_guard_lock, so a recovery never pulses it mid-drowse */
+uint32_t i2c_guard_holder_pulses(void);            /* ... its pulses since boot (boot and run) */
+uint32_t i2c_guard_holder_credits(void);           /* ... those that freed the line with the chip in reset (it held the bus) */
+uint8_t  i2c_guard_boot_touch(void);               /* the boot clear's part: I2C_GUARD_BT_* */
+#else
+#define I2C_GUARD_HOLDER 0
+static inline void     i2c_guard_set_holder_reset(int pin) { (void)pin; }
+static inline void     i2c_guard_holder_parked(bool in_reset) { (void)in_reset; }
+static inline uint32_t i2c_guard_holder_pulses(void) { return 0; }
+static inline uint32_t i2c_guard_holder_credits(void) { return 0; }
+static inline uint8_t  i2c_guard_boot_touch(void) { return 0; }
+#endif
+
 #ifndef TANK_P4
 void     i2c_guard_boot_clear(int sda, int scl);   /* before i2c_new_master_bus: the lock made, the lines freed */
 bool     i2c_guard_boot_stuck(void);               /* the boot found SDA or SCL held low */

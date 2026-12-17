@@ -123,4 +123,23 @@ static inline bool hold_spent_at(double *at, double press, double now, double le
 }
 static inline bool hold_spent(double *at, double now, double len) { return hold_spent_at(at, now, now, len); }
 
+/* THE FEEDING BURST (0.4.5, Strato 12-14, option A of the #help report "a badge closed by a feeding tap"): THE TOUCH RULE lets
+ * the first tap after an announcement close it, so a keeper tapping fast to feed closed ELDER unread. If the keeper's last
+ * tap on the tank BEGAN within NOTICE_BURST_BEFORE_US before the announcement came up, then for NOTICE_BURST_HOLD_US from
+ * when it came (fixed: never pushed back by a tap) a tap OFF the card goes on to the tank as if the card were not there
+ * (it feeds) and the card stays; a tap ON the card closes it at once. A tap is judged by when its press began (a press
+ * begun inside the window and lifted after it goes to the tank). With no recent tap the card is as it was: G1 only. The
+ * lights-out notice is not held (its tap goes to the tank anyway). Nothing here waits: every tap does something at once.
+ * A press still down as the card comes counts as the burst's latest tap (it began then; it is still spent itself, G1). One
+ * judgment and one window a card, from when it FIRST came: a card that steps aside and comes back keeps them (its old guards
+ * against the double of the tap that closed a page over it, s_notice_back, are as they were). */
+#define NOTICE_BURST_BEFORE_US 600000
+#define NOTICE_BURST_HOLD_US   1500000
+/* at the moment it came up: was the keeper tapping the tank? (`last_tap` the press of the last tap the tank or a card over it took) */
+static inline bool notice_burst_on(int64_t last_tap, int64_t shown_at) { return last_tap > 0 && last_tap <= shown_at && shown_at - last_tap < NOTICE_BURST_BEFORE_US; }
+/* a tap whose press began at `press`: true = it goes past the card to the tank */
+static inline bool notice_burst_through(bool on, int64_t shown_at, int64_t press, bool on_card) {
+    return on && !on_card && press >= shown_at && press - shown_at < NOTICE_BURST_HOLD_US;
+}
+
 #endif

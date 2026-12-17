@@ -27,6 +27,9 @@ bool net_port_creds_forget_one(const char *ssid) { (void)ssid; return false; }
 int  net_port_scan_saved(const wifi_names_t *tried, char *ssid, char *pass) { (void)tried; if (ssid) ssid[0] = 0; if (pass) pass[0] = 0; return 0; }
 bool net_port_board_code(char out[NET_CODE_LEN + 1]) { out[0] = 0; return false; }
 int  net_port_crew(void) { return 0; }
+uint32_t net_port_hint_offer(void) { return 0; }
+void net_port_hint_decline(uint32_t rel) { (void)rel; }
+bool net_port_hint_boot_line(void) { return false; }
 int  net_time_missed(void) { return 0; }
 void net_port_scan_start(void) { refuse("scan"); }
 int  net_port_scan_state(void) { return s_state; }
@@ -38,8 +41,13 @@ int  net_port_check_state(const update_manifest_t **m) { if (m) *m = NULL; retur
 void net_port_install_start(void) { refuse("install"); }
 int  net_port_install_state(int *percent) { if (percent) *percent = 0; return s_state; }
 void net_port_abort(void) { }
+bool net_port_cancel_settled(void) { return true; }
+bool net_port_busy(void) { return false; }   /* (0.4.5 audit) no download here: nothing to arm */
 void net_port_off(void) { s_state = NET_IDLE; }
 int  net_port_fail_reason(void) { return NET_ERR_RADIO; }
+#ifdef TANK_P4
+int  net_port_install_may(void) { return NET_ERR_RADIO; }   /* (0.4.5: never reached - the check fails first) */
+#endif
 bool net_time_sync(int64_t *unix_out, int64_t *at_us, bool quick) { (void)unix_out; (void)at_us; (void)quick; return false; }
 /* the director's bench knobs (director.c declares them itself) */
 const char *net_port_manifest_url(void) { return "(no radio)"; }

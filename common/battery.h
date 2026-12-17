@@ -74,6 +74,9 @@ void battery_init(bat_t *b, const bat_hist_t *saved);   /* saved = NULL, or a bl
 int  battery_tick(bat_t *b, int64_t now_unix, float dt, int pct, int state);
 void battery_woke(bat_t *b);            /* back from sleep: what the gauge lost asleep is not screen-on drain */
 bool battery_take_save(bat_t *b);       /* true once when h should be written: cable edges, every 10 awake minutes */
+/* (0.4.5) the Tab5's short save heartbeat (progression_heartbeat_short): only a reading from the real gauge that says ON
+   BATTERY. The cable in (charging, full or not), no reading, or a gauge staged by the director: the 10-minute one */
+bool battery_save_short(bool reading_ok, int state, bool staged);
 /* THE CLOCK MOVED (0.4.3; C1704 on the 1.8, 11-20: UNPLUGGED 1 DAY AND 2 HOURS AGO after two hours off). since_unix is a wall
  * clock stamp, so a correction of the clock would read as time on (or off) the cable unless the stamp goes with it:
  * - battery_clock_owed: the platform says whether the clock is behind real time (it was resumed at a save; NVS "netlag"),

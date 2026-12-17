@@ -87,6 +87,16 @@ int  render_library_note_tap_small(float x, float y);
 #include "advanced.h"
 #include "icons.h"
 #include "icons4.h"
+/* THE POCKET BOARDS' PAGE ICONS (0.4.5, off by default: tankcore's PT_POCKET_ICONS_PAGED, icons_pz.c): every icon blit says
+   which icon it draws, so a page icon still packed is unpacked before its first pixel (the page's first frame) and kept while
+   drawn; icons_pg_tick (render_tank) gives the set back ~10 s after. Without the switch these are nothing */
+#ifdef PT_POCKET_ICONS_PAGED
+void icons_pg_use(const icon_t *ic);
+void icons_pg_tick(void);
+#define ICON_USE(ic) icons_pg_use(ic)
+#else
+#define ICON_USE(ic) ((void)0)
+#endif
 #include "progression.h"
 #include "collection.h"
 #include "sounds.h"
@@ -100,6 +110,7 @@ int  render_library_note_tap_small(float x, float y);
 #include "touch_gate.h"
 #include "shelf.h"
 #include "octopus.h"
+#include "upd_hint.h"        /* (0.4.5) PT_UPD_HINT_SHOW: the update hint's mark (off) */
 static bool   g_tap_press_on;      /* render_tap_press (render.h): the press this release's taps belong to */
 static double g_tap_press;
 void render_tap_press(double clock) { g_tap_press = clock; g_tap_press_on = true; }
@@ -368,11 +379,61 @@ static inline void dirty_clear_span(int x0, int x1, int y) {   /* the span's mar
     row[w1] &= ~(0xFFFFFFFFu >> (31 - (x1 & 31)));
 }
 
+/* THE LIGHT OFF ON THE BIG SCREENS (0.4.5, render.h render_set_night_k; firmware/main/backlight_map.h): the backlight's floor
+ * keeps it from taking off all that light off should, so the picture takes off the rest - this frame's g_glow, k at light
+ * off (1 with the light on). The night's palette dim carries it (render_tank: 0.45 x k), and so does every glow's own light,
+ * through GK (a level), GKC (a colour) and GK256 (a level in 256ths); on the pocket boards they are the bare value, the same
+ * code to the token. */
+#ifdef TANK_P4
+static int   g_night_k256 = 256;              /* brightness_apply's (render_set_night_k) */
+static float g_glow = 1.0f;                   /* this frame's: k at light off, 1 with the light on (render_tank_ takes it up) */
+static int   g_glow256 = 256;
+void render_set_night_k(int k256) { g_night_k256 = k256 < 1 ? 1 : k256 > 256 ? 256 : k256; }
+int  render_night_k(void) { return g_night_k256; }
+static unsigned g_scene_bakes;                /* (the tests: the tank's scene baked, every time - review finding 1 counts them at a light-off) */
+unsigned render_debug_scene_bakes(void) { return g_scene_bakes; }
+static bool g_dbg_share_trunc;                /* (the tests' control: a share frame truncates, as 88a02e47 drew it) */
+void render_debug_share_trunc(bool on) { g_dbg_share_trunc = on; g_glow256 = -1; }
+/* THE SHARE FRAME'S ROUNDING (0.4.5 review finding 3, 12-02): the night's tones are a few 565 steps a channel, and every
+   conversion truncates, so x k they lost far more than k (0.32 of the full-share frame at k 0.375, the cached path). A share
+   frame's conversions round up by (1 - k)/2 of a step: the mean of floor(k x + (1 - k)/2) is k x the mean of floor(x) - the
+   full-share frame's own truncation kept, nothing brighter than the share on average - and at k = 1 it is plain truncation
+   again (no jump at slider 100, the day untouched).
+   ONLY THE TANK'S OWN DRAWING (the second review, 12-02): the bias is set at every tank frame's start (render_tank_) and
+   cleared where its overlay begins, so a page, a card, a notice - drawn after render_tank or with no tank frame at all -
+   converts as it always did, day or night; the bakes between frames (the grass loop's slices on core 1, the boot show's
+   rebake: SHARE_ON/SHARE_OFF) set it from the last frame's k for their own drawing. All under the render lock */
+static float g_rqf;                           /* the bias in 8-bit steps: (1 - k)/2 */
+static int   g_rq5, g_rq6, g_rq8;             /* ... in the 565 conversion: 8x and 4x it, and 256x (a product's >> 8) - truncated, never past (1 - k)/2 */
+static void share_bias(int k256) {
+    g_rqf = g_dbg_share_trunc || k256 >= 256 || k256 < 1 ? 0 : 0.5f * (256 - k256) / 256.0f;
+    g_rq5 = (int)(8 * g_rqf); g_rq6 = (int)(4 * g_rqf); g_rq8 = (int)(256 * g_rqf);
+}
+#define SHARE_ON()  share_bias(g_glow256)
+#define SHARE_OFF() share_bias(256)
+#define RQF    + g_rqf
+#define Q5(v)  ((((v) + g_rq5) >> 3) - (((v) + g_rq5) >> 8))   /* (255 + a bias: 31, not 32 - no compare) */
+#define Q6(v)  ((((v) + g_rq6) >> 2) - (((v) + g_rq6) >> 8))
+#define M8(v)  (((v) + g_rq8) >> 8)                              /* (a channel x a 0..256 weight: never past 255 + 1 - its users clamp) */
+#define GK(v)  ((v) * g_glow)
+#define GKC(c) rgb_scale(c, g_glow)
+#define GK256  g_glow256
+#else
+#define GK(v)  v
+#define RQF
+#define Q5(v)  ((v) >> 3)
+#define Q6(v)  ((v) >> 2)
+#define M8(v)  ((v) >> 8)
+#define GKC(c) c
+#define GK256  256
+#define SHARE_ON()
+#define SHARE_OFF()
+#endif
 static uint16_t rgb565(uint32_t rgb, float dim) {
-    uint32_t r = (uint32_t)(((rgb >> 16) & 255) * dim);
-    uint32_t g = (uint32_t)(((rgb >> 8) & 255) * dim);
-    uint32_t b = (uint32_t)((rgb & 255) * dim);
-    return (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+    uint32_t r = (uint32_t)(((rgb >> 16) & 255) * dim RQF);
+    uint32_t g = (uint32_t)(((rgb >> 8) & 255) * dim RQF);
+    uint32_t b = (uint32_t)((rgb & 255) * dim RQF);
+    return (uint16_t)((Q5(r) << 11) | (Q6(g) << 5) | Q5(b));
 }
 
 /* bounding box of everything drawn while g_bb_on (render_tank wraps each
@@ -959,16 +1020,23 @@ static void px(ctx_t *c, int x, int y, uint16_t col) {
  * cost (vegetation, algae film, light shafts, the stats card backdrop). */
 typedef struct { int r, g, b; uint16_t v; } src_t;
 static uint32_t g_mv_l;                           /* THE MOVERS' TOUCH (0.4.4): the night light on the mover being drawn, 565 increments, 0 = none (dep_draw sets it) */
-static inline src_t src_color(uint32_t rgb, float dim) {
+#ifdef TANK_P4
+/* (the big screens: one copy, not inlined at its ~120 calls - the share frame's rounding made each copy ~80 B longer, 9.8 KB
+   in all, and the 10.1's image had 3 KB of room; it is made once per shape or per one-off pixel, never per pixel of a span) */
+#define SRC_COLOR_FN static __attribute__((noinline))
+#else
+#define SRC_COLOR_FN static inline
+#endif
+SRC_COLOR_FN src_t src_color(uint32_t rgb, float dim) {
     src_t s;
-    s.r = (int)(((rgb >> 16) & 255) * dim);
-    s.g = (int)(((rgb >> 8) & 255) * dim);
-    s.b = (int)((rgb & 255) * dim);
+    s.r = (int)(((rgb >> 16) & 255) * dim RQF);
+    s.g = (int)(((rgb >> 8) & 255) * dim RQF);
+    s.b = (int)((rgb & 255) * dim RQF);
     if (g_mv_l) {
         s.r += (int)(g_mv_l >> 11) << 3; s.g += (int)((g_mv_l >> 5) & 63) << 2; s.b += (int)(g_mv_l & 31) << 3;
         s.r = s.r > 255 ? 255 : s.r; s.g = s.g > 255 ? 255 : s.g; s.b = s.b > 255 ? 255 : s.b;
     }
-    s.v = (uint16_t)(((s.r >> 3) << 11) | ((s.g >> 2) << 5) | (s.b >> 3));
+    s.v = (uint16_t)((Q5(s.r) << 11) | (Q6(s.g) << 5) | Q5(s.b));
     return s;
 }
 /* alpha 0..255 blend of a pre-dimmed source onto one framebuffer pixel */
@@ -1438,7 +1506,7 @@ static void evo_draw(ctx_t *c, const fish_xf_t *x, const fish_form_t *fm, const 
     const uint32_t head = mask ? mix(body, accent, 235 / 256.0f) : body;
     const bool pale = evo_lum(body) > 165;
     float px, py;
-    ctx_t cg = *c; if (g_evo_dark) cg.dim = 1.0f;         /* what glows is not dimmed with the fish when the light is off */
+    ctx_t cg = *c; if (g_evo_dark) cg.dim = GK(1.0f);         /* what glows is not dimmed with the fish when the light is off */
 #define TOP(lx) form_edge(fm, lx, true)
 #define BOT(lx) form_edge(fm, lx, false)
     /* the tail's own points: the rearmost x, the highest and the lowest point behind the root */
@@ -2294,13 +2362,15 @@ static bool pc_covered_above(int k, int x, int y);
  * blades), and never on the lantern's own patch of sand */
 #define PK_FLOOR_Y (TANK_BOT - 18)            /* below this the sand begins (its top varies by a few px) */
 static int  pk_shade(int x, int y);           /* 0 = lit, 1 = half, 2 = the spill, 3 = dark */
+static int  pk_shade_sand(int x, int y);      /* (its sand part: y below PK_FLOOR_Y) */
+static int  pk_shade_castle(int x, int y);    /* (its whole answer with the castle before the light) */
 static void pk_rgb8(int i, int *r, int *g, int *b) {
     float d = sqrtf((i + 0.5f) / 128.0f), a = 0.88f * powf(1 - d, 1.7f);   /* a long soft tail: the neighbours catch it */
     if (g_lt_item == 12) {                                /* the tree's (0.4.4): softer and whiter than the candle - small warm bulbs */
         a = 0.50f * powf(1 - d, 2.0f);
-        *r = (int)(a * (176 - 60 * d)); *g = (int)(a * (138 - 10 * d)); *b = (int)(a * (78 + 20 * d)); return;
+        *r = (int)(GK(a) * (176 - 60 * d)); *g = (int)(GK(a) * (138 - 10 * d)); *b = (int)(GK(a) * (78 + 20 * d)); return;
     }
-    *r = (int)(a * (196 - 84 * d)); *g = (int)(a * (116 - 4 * d)); *b = (int)(a * (34 + 22 * d));
+    *r = (int)(GK(a) * (196 - 84 * d)); *g = (int)(GK(a) * (116 - 4 * d)); *b = (int)(GK(a) * (34 + 22 * d));
 }
 static void pk_lut_fill(void) {
     const int k_ = lt_slot(g_L->item);
@@ -2327,7 +2397,12 @@ static inline int pk_light_i(int x, int y) {      /* the table step at (x, y), -
 static inline uint32_t pk_light_at1(int x, int y) {
     int i = pk_light_i(x, y);
     if (i < 0) return 0;
-    int sh = g_pk_shadows ? pk_shade(x, y) : 0;
+    int sh = 0;
+    if (g_pk_shadows) {                           /* (0.4.5: with no castle before the light, above the sand pk_shade's answer is 0 - not asked: a frond
+                                                     span's usual case; the castle's case asks it as before) */
+        if (g_pk_under_castle) sh = pk_shade_castle(x, y);
+        else if (y > PK_FLOOR_Y) sh = pk_shade_sand(x, y);
+    }
     if (g_pk_shade_all && sh < 2) sh = 2;
     return sh == 0 ? g_pk_lut[i] : sh == 1 ? g_pk_lut_half[i] : sh == 2 ? g_pk_lut_shade[i] : 0;
 }
@@ -3082,6 +3157,18 @@ void render_debug_den_lit(float g) { g_den_lit_gain = g; }
 static bool g_castle_042;                            /* (the audit's: with it, no lights and no torches either - the castle as 0.4.2 drew it, PT_CASTLE_042) */
 static bool g_sig_ok;                                /* (below: the baked scene) */
 void render_debug_den_open(bool on) { g_den_open = on; g_castle_dim = -1; g_sig_ok = false; }
+static bool g_dbg_airstone_old;                   /* (tests: --selftest-den I's control - the airstone drawn over a castle IN FRONT's den, as before 0.4.5) */
+void render_debug_airstone_old(bool on) { g_dbg_airstone_old = on; }
+static bool g_dbg_airstone_front;                 /* (tests: --selftest-den I's second control - the stone behind the pieces IN FRONT only, 91512a5b's rule) */
+void render_debug_airstone_front_only(bool on) { g_dbg_airstone_front = on; }
+static bool g_dbg_mound_in;                       /* (tests: --selftest-den I's mound control - the stone cut by the whole mask, mound and all, as 9b014919) */
+void render_debug_airstone_mound_in(bool on) { g_dbg_mound_in = on; }
+#ifdef PT_SIM_SWITCHES
+static bool g_dbg_as_freeze, g_as_frozen_ok; static uint32_t g_as_frozen[15], g_as_frozen_cut;   /* (tests: (e)'s control, below) */
+void render_debug_airstone_freeze(bool on) { g_dbg_as_freeze = on; g_as_frozen_ok = false; }
+#endif
+static bool g_dbg_mound_norec;                    /* (tests: the floor mound laid but not recorded into its piece's mask - the body alone, the reference) */
+void render_debug_mound_norec(bool on) { g_dbg_mound_norec = on; g_sig_ok = false; }
 void render_debug_castle_042(bool on) { g_castle_042 = on; render_debug_den_open(on); }
 static int  g_castle_hw = CASTLE_HALF_W, g_castle_off;   /* its footing on the sand this frame: half its width, and its middle off the piece's centre (stage 2 leans left) */
 /* THE DEN'S FLOOR: a castle IN FRONT stands on the front line, 8 px lower than the back one, and its den has a floor. The crab
@@ -3221,14 +3308,14 @@ static void castle_span(const cst_t *k, int lx0, int lx1, int y, int mode, float
         const int tone = castle_tone(mode, lx, y, (lx - ux0) / uw);
         if (glow && mode == 4) {                                   /* a window: lit from inside, brightest in its middle (by brightness, not hue) */
             const float u = (lx - ux0) / uw;
-            castle_put(k, k->cx + lx, y, rgb565(mix(0xb8822e, 0xfff0b8, u > 0.2f && u < 0.8f ? 1.0f : 0.35f), 1.0f));
+            castle_put(k, k->cx + lx, y, rgb565(mix(0xb8822e, 0xfff0b8, u > 0.2f && u < 0.8f ? 1.0f : 0.35f), GK(1.0f)));
             continue;
         }
         if (glow) {
             const float g = castle_wall_glow(lx, y);
             if (g > 0.02f) {
                 const uint32_t base = castle_base_rgb(k->layer, tone, r);
-                castle_put(k, k->cx + lx, y, rgb565(mix(rgb_scale(base, g_castle_dim), mix(base, CASTLE_GLOW_RGB, 0.45f), g), 1.0f));
+                castle_put(k, k->cx + lx, y, rgb565(mix(rgb_scale(base, g_castle_dim), GKC(mix(base, CASTLE_GLOW_RGB, 0.45f)), g), 1.0f));
                 continue;
             }
         }
@@ -3254,7 +3341,7 @@ static void castle_torch(const cst_t *k, int lxc) {
         for (int lx = lxc - h; lx <= lxc + h; lx++) {
             const bool rim = lx == lxc - h || lx == lxc + h || y == yc + 5, hi = lx == lxc - 1 && t > 0.45f && t < 0.75f;
             uint32_t c = night ? (rim ? 0xffb347 : hi ? 0xffffff : 0xffe9a8) : (rim ? 0xb86a2a : hi ? 0xffe2a0 : 0xe8973f);
-            castle_put(k, k->cx + lx, y, rgb565(c, night ? 1.0f : dim));
+            castle_put(k, k->cx + lx, y, rgb565(c, night ? GK(1.0f) : dim));
         }
     }
 }
@@ -3354,7 +3441,7 @@ static void castle_back_wall(const cst_t *k) {
                 uint32_t c = mix(CASTLE_RGB[CT_INSIDE], base, sh < 0.12f ? 0.12f : sh);
                 if (!night) { castle_put(k, k->cx + lx, y, rgb565(c, g_castle_dim)); continue; }
                 const float g = glow_at(lx, (y - (ys - 6)) * 0.8f, R + 14) * g_den_glow_k + 0.05f;
-                castle_put(k, k->cx + lx, y, rgb565(mix(rgb_scale(c, g_castle_dim), mix(base, CASTLE_GLOW_RGB, 0.55f), g), 1.0f));
+                castle_put(k, k->cx + lx, y, rgb565(mix(rgb_scale(c, g_castle_dim), GKC(mix(base, CASTLE_GLOW_RGB, 0.55f)), g), 1.0f));
             }
         }
     }
@@ -3787,7 +3874,7 @@ static void draw_floor_mound(ctx_t *c, int cx, int half_w, int rise, int dz, boo
             if (up > 0.15f && (chash(x, y) & 15) == 0) col = 0x6e7f66;   /* a few lit grains */
             uint16_t *p = &CTX_PX(c, x, y);
             *p = FB_SWAP16(rgb565(col, c->dim)); TOUCH_PX(c, x, y);
-            rec_px(x, y);
+            if (!g_dbg_mound_norec) rec_px(x, y);   /* (the sim's switch: render_debug_mound_norec) */
             if (final) {
                 PK_LIGHT_PX(p, x, y);
                 int a = g_vig ? g_vig[vig_q(x, y)] : vig_alpha(x, y);
@@ -3975,7 +4062,7 @@ static void pk_tint_fill(float dim) {
     if (g_pk_dim == dim && g_pk_dzk == g_dz_pk) return;
     bool night = dim < 1.0f;
     float haze = decor_haze(0.90f, g_dz_pk);
-    float rd = night ? 0.62f : 1.0f;
+    float rd = night ? GK(0.62f) : 1.0f;
     for (int r = 0; r < PK_H; r++) {
         int y = PK_FY - PK_H + r;
         uint32_t w = water_rgb(y < 0 ? 0 : y >= TANK_H ? TANK_H - 1 : y);
@@ -4154,14 +4241,20 @@ static inline bool den_meets(int cx, int x0, int y0, int x1, int y1) {
  * the gate threw a pool of it on the sand) - and below its base line the SAND in front of it is dark (10-17: "light
  * would never reach the sand below / in front of the castle"): its footing, by its stage, plus a 3 px step of spill at
  * either edge */
-static int pk_shade(int x, int y) {
-    if (g_pk_under_castle) {
-        if (y > CASTLE_FY) {
-            int alx = x - g_castle_cx - g_castle_off; if (alx < 0) alx = -alx;   /* (the footing by the stage - stage 2's leans left) */
-            if (alx <= g_castle_hw + 3) return alx > g_castle_hw ? 2 : 3;
-        } else if (castle_covers(x, y)) return 2;
-    }
+static int pk_shade_castle(int x, int y) {       /* pk_shade with the castle before the light (g_pk_under_castle) */
+    if (y > CASTLE_FY) {
+        int alx = x - g_castle_cx - g_castle_off; if (alx < 0) alx = -alx;   /* (the footing by the stage - stage 2's leans left) */
+        if (alx <= g_castle_hw + 3) return alx > g_castle_hw ? 2 : 3;
+    } else if (castle_covers(x, y)) return 2;
     if (y <= PK_FLOOR_Y) return 0;
+    return pk_shade_sand(x, y);
+}
+static int pk_shade(int x, int y) {
+    if (g_pk_under_castle) return pk_shade_castle(x, y);
+    if (y <= PK_FLOOR_Y) return 0;
+    return pk_shade_sand(x, y);
+}
+static int pk_shade_sand(int x, int y) {          /* (pk_shade's sand, below PK_FLOOR_Y: the casts of what stands in front of the light) */
     int lvl = 0;                                                  /* the sand: under what stands in front of the lantern */
     for (int k = 0; k < g_pk_cast_n && lvl < 3; k++) {
         if (x < g_pk_cast[k].x0 - 3 || x > g_pk_cast[k].x1 + 3) continue;
@@ -4487,11 +4580,11 @@ static void draw_tree_lights(ctx_t *c, int cx, float clock, bool night, bool ste
             uint32_t col = TR_BALL_RGB[TR_LIGHTS[b].gold][s];
             float l = s == 3 ? 0.55f + 0.45f * lv[b] : lv[b];                  /* the gleam dims least */
             if (!night) col = mix(w, col, haze);
-            bv[b][s] = rgb565(col, l);
+            bv[b][s] = rgb565(col, GK(l));
         }
     }
     uint16_t sv[5];
-    for (int s = 0; s < 5; s++) sv[s] = night ? rgb565(TR_STAR_NIGHT[s], 1.0f) : rgb565(mix(w, TR_STAR_RGB[s], haze), 1.0f);
+    for (int s = 0; s < 5; s++) sv[s] = night ? rgb565(TR_STAR_NIGHT[s], GK(1.0f)) : rgb565(mix(w, TR_STAR_RGB[s], haze), GK(1.0f));
     const int x0 = cx - TR_W / 2, y0 = TR_FY - TR_H;
     const uint32_t *gl = ds()->tr_glow;
     int drawn = 0;
@@ -4499,7 +4592,7 @@ static void draw_tree_lights(ctx_t *c, int cx, float clock, bool night, bool ste
        the pieces above it asked for each took ~1.5 ms of a frame): a critter whose box misses the tree's, or no piece ranked above it
        that reaches it, can cover none of its pixels - their tests answer false outside those boxes - so they are left out for this
        pass, the same pixels drawn. (+4 px: the star's glint) */
-    const tank_t *const guard0 = g_guard; const unsigned who0 = g_guard_who;
+    const tank_t *const guard0 = g_guard; const unsigned who0 = g_guard_who; const bool none0 = g_pks_none_above; const tank_t *const pin0 = g_crg_pin;
     const int bx0 = x0 - 4, by0 = y0 - 4, bx1 = x0 + TR_W + 3, by1 = TR_FY + 3;
     if (g_guard) { g_guard_who = guard_box_who(g_guard, who0, bx0, by0, bx1, by1); if (!g_guard_who) g_guard = NULL; }
     g_pks_none_above = g_st_k >= 0 && !pc_box_above(g_st_k, bx0, by0, bx1, by1);
@@ -4509,8 +4602,8 @@ static void draw_tree_lights(ctx_t *c, int cx, float clock, bool night, bool ste
         if (k & 0x80) {                                                     /* a glow cell: the bough's own tone, lit toward the light */
             if (!night) continue;
             float p = (k & 3) * 0.11f * lv[b];
-            uint16_t v0 = px565_mix(ds()->tr_row[ds()->tr_sprite[j][i]][j * TR_CELL], TR_GLOW_RGB[TR_LIGHTS[b].gold], p);
-            uint16_t v1 = px565_mix(ds()->tr_row[ds()->tr_sprite[j][i]][j * TR_CELL + 1], TR_GLOW_RGB[TR_LIGHTS[b].gold], p);
+            uint16_t v0 = px565_mix(ds()->tr_row[ds()->tr_sprite[j][i]][j * TR_CELL], GKC(TR_GLOW_RGB[TR_LIGHTS[b].gold]), p);
+            uint16_t v1 = px565_mix(ds()->tr_row[ds()->tr_sprite[j][i]][j * TR_CELL + 1], GKC(TR_GLOW_RGB[TR_LIGHTS[b].gold]), p);
             pk_store2(c, x, y, v0, final); pk_store2(c, x, y + 1, v1, final);
         } else {
             uint16_t v = k >= TR_BALL ? bv[(k - TR_BALL) >> 2][(k - TR_BALL) & 3] : sv[k - TR_STAR_O];
@@ -4525,7 +4618,7 @@ static void draw_tree_lights(ctx_t *c, int cx, float clock, bool night, bool ste
             float a = fast_sin(g / 0.065f * 3.14159f + 8 * TAU);
             int gx = x0 + (int)((TR_AX - 2.6f) * TR_CELL), gy = TR_FY - (int)(40.6f * TR_CELL);
             int arm = a > 0.7f ? 3 : a > 0.3f ? 2 : 1;
-            uint16_t hi = rgb565(0xffffff, 1.0f), mid = rgb565(0xfff2c0, 1.0f);
+            uint16_t hi = rgb565(0xffffff, GK(1.0f)), mid = rgb565(0xfff2c0, GK(1.0f));
             pk_store(c, gx, gy, hi, final); drawn++;
             for (int r = 1; r <= arm; r++) {
                 uint16_t v = r == 1 ? hi : mid;
@@ -4534,7 +4627,7 @@ static void draw_tree_lights(ctx_t *c, int cx, float clock, bool night, bool ste
             }
         }
     }
-    g_guard = guard0; g_guard_who = who0; g_pks_none_above = false; g_crg_pin = NULL;
+    g_guard = guard0; g_guard_who = who0; g_pks_none_above = none0; g_crg_pin = pin0;   /* (as on entry, 0.4.5: as the pumpkin's) */
     g_tr_px_frame = drawn;
 }
 /* the whole tree: the body (boughs, trunk, pot) from its tinted rows, the lights, and a low mound of stones round the pot */
@@ -4574,20 +4667,35 @@ static void draw_pumpkin_glow(ctx_t *c, int cx, float clock, bool night, bool st
         uint32_t col = night ? PK_RGB_NIGHT[k] : PK_RGB[k];
         float lv = f * (k == PK_IN3 ? 1.04f : 1.0f);
         if (!night && k == PK_CUT) lv = 1.0f;                     /* by day the lip is mostly daylight */
-        v[k] = rgb565(col, lv > 1 ? 1 : lv);
+        v[k] = rgb565(col, GK(lv > 1 ? 1 : lv));
     }
     int x0 = cx - PK_W / 2, y0 = PK_FY - PK_H;
-    for (int j = PK_CH - (int)(22 * PK_S); j < PK_CH; j++)       /* the face's rows only: the stem and the crown carry none */
-        for (int i = (int)(6 * PK_S); i < PK_CW - (int)(6 * PK_S); i++) {
+    int fx = x0 + (int)((PK_FLAME_X + 0.33f) * PK_S * PK_CELL), fy = PK_FY - (int)(PK_FLAME_Y * PK_S * PK_CELL);
+    /* ONCE FOR THE FACE'S BOX, NOT A PIXEL AT A TIME (0.4.5, the cheaper night light - the tree's way since 0.4.4, draw_tree_lights):
+       a critter whose box misses the face's and the flame's, or no piece ranked above the lantern that reaches them, can cover none of
+       their pixels - their tests answer false outside those boxes - so they are left out for this pass, and a cell's two pixels of a
+       row go through pk_store2 (exactly pk_store twice): the same pixels drawn. The box: the face's cells and the flame's reach
+       (fx - 2..fx + 1, fy - 8..fy + 2), a px over */
+    const int fi0 = (int)(6 * PK_S), fi1 = PK_CW - (int)(6 * PK_S), fj0 = PK_CH - (int)(22 * PK_S);
+    const int bx0 = (x0 + fi0 * PK_CELL < fx - 2 ? x0 + fi0 * PK_CELL : fx - 2) - 1, bx1 = (x0 + fi1 * PK_CELL - 1 > fx + 1 ? x0 + fi1 * PK_CELL - 1 : fx + 1) + 1;
+    const int by0 = (y0 + fj0 * PK_CELL < fy - 8 ? y0 + fj0 * PK_CELL : fy - 8) - 1, by1 = (y0 + PK_H - 1 > fy + 2 ? y0 + PK_H - 1 : fy + 2) + 1;
+    const tank_t *const guard0 = g_guard; const unsigned who0 = g_guard_who; const bool none0 = g_pks_none_above; const tank_t *const pin0 = g_crg_pin;
+    if (g_guard) { g_guard_who = guard_box_who(g_guard, who0, bx0, by0, bx1, by1); if (!g_guard_who) g_guard = NULL; }
+    g_pks_none_above = g_st_k >= 0 && !pc_box_above(g_st_k, bx0, by0, bx1, by1);
+    for (int j = fj0; j < PK_CH; j++)                            /* the face's rows only: the stem and the crown carry none */
+        for (int i = fi0; i < fi1; i++) {
             uint8_t t = ds()->pk_sprite[j][i];
             if (t < PK_EMIT) continue;
+#if PK_CELL == 2
+            pk_store2(c, x0 + i * PK_CELL, y0 + j * PK_CELL, v[t], final); pk_store2(c, x0 + i * PK_CELL, y0 + j * PK_CELL + 1, v[t], final);
+#else
             for (int dy = 0; dy < PK_CELL; dy++)
                 for (int dx = 0; dx < PK_CELL; dx++) pk_store(c, x0 + i * PK_CELL + dx, y0 + j * PK_CELL + dy, v[t], final);
+#endif
         }
     /* the flame: a small teardrop on a stub of candle, leaning with the flicker */
-    int fx = x0 + (int)((PK_FLAME_X + 0.33f) * PK_S * PK_CELL), fy = PK_FY - (int)(PK_FLAME_Y * PK_S * PK_CELL);
-    uint16_t wax = rgb565(night ? 0xf8e2b0 : 0xe8d4a8, f), core = rgb565(0xfffbe8, 1.0f),
-             mid = rgb565(0xffd860, f > 0.95f ? 1.0f : f + 0.05f), tip = rgb565(0xff9a28, f);
+    uint16_t wax = rgb565(night ? 0xf8e2b0 : 0xe8d4a8, GK(f)), core = rgb565(0xfffbe8, GK(1.0f)),
+             mid = rgb565(0xffd860, GK(f > 0.95f ? 1.0f : f + 0.05f)), tip = rgb565(0xff9a28, GK(f));
     for (int y = fy - 1; y <= fy + 2; y++) for (int x = fx - 2; x <= fx + 1; x++) pk_store(c, x, y, wax, final);
     int h = steady ? 6 : 5 + (f > 0.93f) + (f > 0.86f);
     int lean = steady ? 0 : (int)floorf(1.4f * fast_sin(clock * 6.1f + 8 * TAU) + 0.5f);
@@ -4597,6 +4705,7 @@ static void draw_pumpkin_glow(ctx_t *c, int cx, float clock, bool night, bool st
         pk_store(c, x, y, a, final);
         if (k <= h - 2) pk_store(c, x + 1, y, k <= 2 ? mid : tip, final);
     }
+    g_guard = guard0; g_guard_who = who0; g_pks_none_above = none0; g_crg_pin = pin0;
 }
 /* the light over the water and the floor, in the bake: the pixels already
  * carry the porthole vignette, so the light is darkened by it too, and it
@@ -4900,7 +5009,7 @@ static void draw_volcano_glow(ctx_t *c, int cx, float clock, bool night, bool st
     uint16_t v[VO_N];
     for (int k = VO_EMIT; k < VO_N; k++) {
         float lv = f * (k == VO_LAVA_CORE ? 1.04f : k == VO_CAVE_LIT ? 0.92f : 1.0f);
-        v[k] = rgb565(night ? VO_RGB_NIGHT[k] : VO_RGB[k], lv > 1 ? 1 : lv);
+        v[k] = rgb565(night ? VO_RGB_NIGHT[k] : VO_RGB[k], GK(lv > 1 ? 1 : lv));
     }
     int x0 = cx - VO_W / 2, y0 = VO_FY - VO_H;
     const uint16_t *g = ds()->vo_glow;
@@ -4934,7 +5043,7 @@ static void draw_volcano(ctx_t *c, int cx, bool night, bool final) {
  * with a soft ring. Returns their box for the vignette sweep. */
 static void draw_volcano_bubbles(ctx_t *c, int cx, double clock, bool night, int *bx0, int *by0, int *bx1, int *by1) {
     ctx_t ce = *c;
-    if (night) ce.dim = 1.0f;
+    if (night) ce.dim = GK(1.0f);
     float py = VO_FY - VO_H + (VO_CH - VO_POOL_Y) * VO_CELL;
     const float an = tank_anim(clock);
     for (int k = 0; k < VO_NB; k++) {
@@ -4970,7 +5079,7 @@ static void vo_halo_src(uint16_t *sc, float lx, float ly, float rx, float ry_up,
             if (d >= 1) continue;
             float f = (1 - d) * (1 - d) * sqrtf(1 - d);
             int inv = 256 - (g_vig ? g_vig[vig_q(x, y)] : vig_alpha(x, y));
-            int ar = (int)(lr * f) * inv >> 8, ag = (int)(lg * f) * inv >> 8, ab = (int)(lb * f) * inv >> 8;
+            int ar = (int)(lr * GK(f)) * inv >> 8, ag = (int)(lg * GK(f)) * inv >> 8, ab = (int)(lb * GK(f)) * inv >> 8;
             uint16_t *p = &sc[y * TANK_W + x];
             int dd = bayer[y & 3][x & 3];
             uint16_t cur = FB_SWAP16(*p);
@@ -6983,6 +7092,10 @@ bool render_piece_covers(int item, int x, int y) {   /* (the sim's --selftest-de
     for (int k = 0; k < g_npc; k++) if (g_pc[k].item == item) return pc_body_covers(k, x, y);
     return false;
 }
+bool render_piece_mask(int item, int x, int y) {     /* (the sim's --sh-tops: a piece's whole silhouette, the castle's keep and towers too) */
+    for (int k = 0; k < g_npc; k++) if (g_pc[k].item == item) return pc_covers(k, x, y);
+    return false;
+}
 static bool pc_in_box_rim(int k, int x0, int x1, int y) {   /* the span meets piece k's box, with its contact shadow's rim down and to the right */
     const piece_t *p = &g_pc[k];
     return y >= p->y0 && y < p->y0 + p->rows + PC_SHADOW_FAR && x1 >= p->x0 && x0 < p->x0 + p->w + PC_SHADOW_FAR;
@@ -7004,6 +7117,52 @@ static uint32_t pc_row_bits(int k, int x0, int n, int y) {
     if ((unsigned)r >= (unsigned)p->rows) return 0;
     const uint32_t *row = p->item == 2 ? g_castle_mask[r] : p->baked ? ds()->pm[pc_mslot(p->item)][r] : p->masked ? ds()->pm_live[r] : NULL;   /* (live: its own slot, as pc_covers) */
     return row ? row_bits(row, (p->w + 31) / 32, x0 - p->x0, n) : 0;
+}
+/* THE MOUND IS NOT THE BODY (0.4.5, the review of the airstone behind every piece): a piece's recorded mask holds its floor
+   mound too (draw_floor_mound records every pixel it lays: the coral's, the cluster's, the pumpkin's, the tree's), and the
+   mask's other readers want it so. The bubble column's stone is cut by the piece's BODY only, as by the castle, whose mask
+   has no mound. No memory: inside the mound's own ellipse (draw_floor_mound's geometry, worked out again) a mask pixel is
+   body only where the pixel straight above it is body and it is above the piece's floor line - the body stands on the hump
+   and every body ends at its floor line. Walked down from the row above the crest, where the mask is the body's alone.
+   Against the mask recorded without the mound (render_debug_mound_norec, the sim's): no body pixel missed on the cluster,
+   the pumpkin, the tree, 12 at the coral's spreading foot; mound counted as body only where it hugs the body's lower edge
+   (coral 96, pumpkin 80, cluster 32, tree 0 px in the whole floor band). pc_mound: piece k's hump; false = none (the castle,
+   the volcano) */
+static bool pc_mound(int k, int *cx, int *hw, int *rise, int *fl) {
+    const piece_t *p = &g_pc[k]; int dz;
+    switch (p->item) {
+        case 3:  *hw = CORAL_HALF_W - 4;   *rise = 9; dz = g_dz_coral; break;   /* (draw_coral's call) */
+        case 4:  *hw = CLUSTER_HALF_W - 2; *rise = 6; dz = g_dz_cl;    break;   /* (draw_cluster's) */
+        case 8:  *hw = PK_W / 2 - 4;       *rise = 5; dz = g_dz_pk;    break;   /* (draw_pumpkin's: pc_draw always gives it its mound) */
+        case 12: *hw = 18;                 *rise = 3; dz = g_dz_tr;    break;   /* (draw_tree's, likewise) */
+        default: return false;
+    }
+    *cx = p->cx; *fl = TANK_BOT - 14 + dz;
+    return true;
+}
+/* piece k's BODY over the n (<= 32) pixels from x0, rows y0 .. y0 + rows - 1, OR-ed into out[] */
+static void pc_body_rows(int k, int x0, int n, int y0, int rows, uint32_t *out) {
+    int cx, hw, rise, fl;
+    const bool hump = pc_mound(k, &cx, &hw, &rise, &fl) && !g_dbg_mound_in;
+    if (!hump || y0 + rows - 1 < fl - rise || y0 > fl + 4) { for (int r = 0; r < rows; r++) out[r] |= pc_row_bits(k, x0, n, y0 + r); return; }
+    const int fy = DECOR_FY(g_pc[k].z);
+    uint32_t body = pc_row_bits(k, x0, n, fl - rise - 1);              /* (above the crest: the body's alone) */
+    const int top = y0 < fl - rise ? y0 : fl - rise, end = y0 + rows - 1;
+    for (int y = top; y <= end; y++) {
+        uint32_t m = pc_row_bits(k, x0, n, y);
+        if (y >= fl - rise && y <= fl + 4) {                           /* in the mound's rows: its ellipse, as draw_floor_mound lays it */
+            uint32_t span = 0;
+            float w = ell_half((y - (fl + 2)) / (float)(rise + 2));
+            if (w > 0) {
+                float hf = hw * w; const int half = (int)hf;
+                int a = cx - half - x0, b = cx + half - x0;
+                if (b >= 0 && a < n) { if (a < 0) a = 0; if (b > n - 1) b = n - 1; span = (b - a + 1 >= 32 ? 0xffffffffu : ((1u << (b - a + 1)) - 1u)) << a; }
+            }
+            m = (m & ~span) | (m & span & (y < fy ? body : 0u));
+        }
+        body = m;
+        if (y >= y0) out[y - y0] |= m;
+    }
 }
 static bool pc_covered_above(int k, int x, int y) {
     for (int j = k + 1; j < g_npc; j++) if ((g_pc[j].baked || g_pc[j].item == 2) && pc_covers(j, x, y)) return true;
@@ -7219,7 +7378,7 @@ static void draw_scene(const tank_t *t, uint16_t *fb, int stride, float dim) {
         const bg_glow_t *gw = bg_begin(g_bg, bs);
         for (int y = 0; y < TANK_H; y++) {
             const uint32_t *row = bg_row(g_bg, y, bs, NULL);
-            if (row) { const uint8_t *lit = bg_row_lit(bs); for (int x = 0; x < TANK_W; x++) fb[y * stride + x] = FB_SWAP16(rgb565(row[x], lit && lit[x] ? dim + (1 - dim) * lit[x] * (1 / 255.0f) : dim)); continue; }
+            if (row) { const uint8_t *lit = bg_row_lit(bs); for (int x = 0; x < TANK_W; x++) fb[y * stride + x] = FB_SWAP16(rgb565(row[x], lit && lit[x] ? dim + (GK(1) - dim) * lit[x] * (1 / 255.0f) : dim)); continue; }
             if (!gw || !gw->row[y]) continue;
             uint32_t w = water_rgb(y);
             for (int x = 0; x < TANK_W; x++) { int k = gw->row[y] * gw->col[x] >> 8; if (k) fb[y * stride + x] = FB_SWAP16(rgb565(bg_mix8(w, gw->rgb, k), dim)); }
@@ -7268,6 +7427,9 @@ static void bake_scene(const tank_t *t, uint16_t *sc, float dim) {
        table weight per row and per column - not painted again over the frame */
     void *bgs = g_bg ? bg_scratch_take() : NULL;
     g_bg_short = g_bg && !bgs;
+#ifdef TANK_P4
+    if (sc == g_scene) g_scene_bakes++;
+#endif
     if (sc == g_scene) g_sig.bgok = !g_bg_short;   /* (EVERY bake of the tank's scene says what it drew - render_boot_scene_done's too: on the square
                                                       11-05 the boot show's own rebake was refused, the scene still claimed its background, the loop
                                                       baked over the water keyed to it, and the reef's return changed nothing the loop's key could see) */
@@ -7275,13 +7437,13 @@ static void bake_scene(const tank_t *t, uint16_t *sc, float dim) {
     const int dimi = (int)(dim * 256);              /* (a background's pixels: integer light, one rule for every row it touches) */
     for (int y = 0; y < TANK_H; y++) {
         uint32_t col = water_rgb(y);
-        int r = (int)(((col >> 16) & 255) * dim), g = (int)(((col >> 8) & 255) * dim), b = (int)((col & 255) * dim);
+        int r = (int)(((col >> 16) & 255) * dim RQF), g = (int)(((col >> 8) & 255) * dim RQF), b = (int)((col & 255) * dim RQF);
         const uint8_t *blay = NULL;
         const uint32_t *brow = bgs ? bg_row(g_bg, y, bgs, &blay) : NULL;   /* the background's own row (NULL: the water, and its glow) */
         if (brow && g_bg_lay_hook) g_bg_lay_hook(y, blay);
         const uint8_t *blit = brow ? bg_row_lit(bgs) : NULL;   /* (0.4.2: pixels that light themselves, by a weight - the night dims them less) */
         const int gk = !brow && bgw ? bgw->row[y] : 0;
-        if (bgs) { r = ((col >> 16) & 255) * dimi >> 8; g = ((col >> 8) & 255) * dimi >> 8; b = (col & 255) * dimi >> 8; }
+        if (bgs) { r = M8(((col >> 16) & 255) * dimi); g = M8(((col >> 8) & 255) * dimi); b = M8((col & 255) * dimi); }
         uint32_t pc = 0xffffffffu; int pr = 0, pg = 0, pb = 0;    /* (a background's last color, lit: its rows run in spans of one color) */
         uint8_t *vrow = g_vig ? g_vig + vig_qrow(y) : NULL;   /* (the mirrored quarter's row: vrow[vig_qx(x)]) */
         const bool vwrite = vrow && !g_vig_filled && y <= TANK_H / 2;   /* (rows past the middle are the first half's) */
@@ -7292,10 +7454,10 @@ static void bake_scene(const tank_t *t, uint16_t *sc, float dim) {
             if (vwrite && x <= TANK_W / 2) vrow[x] = (uint8_t)a;
             int inv = 256 - a, d = bayer[y & 3][x & 3];
             int r0 = r, g0 = g, b0 = b;
-            if (blit && blit[x]) { const uint32_t c = brow[x]; const int di = dimi + ((256 - dimi) * blit[x] >> 8); r0 = ((c >> 16) & 255) * di >> 8; g0 = ((c >> 8) & 255) * di >> 8; b0 = (c & 255) * di >> 8; }
-            else if (brow) { uint32_t c = brow[x]; if (c != pc) { pc = c; pr = ((c >> 16) & 255) * dimi >> 8; pg = ((c >> 8) & 255) * dimi >> 8; pb = (c & 255) * dimi >> 8; } r0 = pr; g0 = pg; b0 = pb; }
-            else if (gk) { int k = gk * bgw->col[x] >> 8; if (k) { uint32_t c = bg_mix8(col, bgw->rgb, k); r0 = ((c >> 16) & 255) * dimi >> 8; g0 = ((c >> 8) & 255) * dimi >> 8; b0 = (c & 255) * dimi >> 8; } }
-            int rr = (r0 * inv) >> 8, gg = (g0 * inv) >> 8, bb = (b0 * inv) >> 8;
+            if (blit && blit[x]) { const uint32_t c = brow[x]; const int di = dimi + ((GK256 - dimi) * blit[x] >> 8); r0 = M8(((c >> 16) & 255) * di); g0 = M8(((c >> 8) & 255) * di); b0 = M8((c & 255) * di); }
+            else if (brow) { uint32_t c = brow[x]; if (c != pc) { pc = c; pr = M8(((c >> 16) & 255) * dimi); pg = M8(((c >> 8) & 255) * dimi); pb = M8((c & 255) * dimi); } r0 = pr; g0 = pg; b0 = pb; }
+            else if (gk) { int k = gk * bgw->col[x] >> 8; if (k) { uint32_t c = bg_mix8(col, bgw->rgb, k); r0 = M8(((c >> 16) & 255) * dimi); g0 = M8(((c >> 8) & 255) * dimi); b0 = M8((c & 255) * dimi); } }
+            int rr = M8(r0 * inv), gg = M8(g0 * inv), bb = M8(b0 * inv);
             int r5 = (rr + (d >> 1)) >> 3, g6 = (gg + (d >> 2)) >> 2, b5 = (bb + (d >> 1)) >> 3;
             if (r5 > 31) r5 = 31;
             if (g6 > 63) g6 = 63;
@@ -7312,10 +7474,10 @@ static void bake_scene(const tank_t *t, uint16_t *sc, float dim) {
         for (int y = top; y < TANK_H; y++) {
             uint32_t col = floor_rgb(x, y);
             int inv = 256 - (g_vig ? g_vig[vig_q(x, y)] : vig_alpha(x, y));
-            int r = (int)(((col >> 16) & 255) * dim) * inv >> 8;
-            int g = (int)(((col >> 8) & 255) * dim) * inv >> 8;
-            int b = (int)((col & 255) * dim) * inv >> 8;
-            sc[y * TANK_W + x] = FB_SWAP16((uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)));
+            int r = (int)(((col >> 16) & 255) * dim RQF) * inv >> 8;
+            int g = (int)(((col >> 8) & 255) * dim RQF) * inv >> 8;
+            int b = (int)((col & 255) * dim RQF) * inv >> 8;
+            sc[y * TANK_W + x] = FB_SWAP16((uint16_t)((Q5(r) << 11) | (Q6(g) << 5) | Q5(b)));
         }
     }
     if (g_pk_lx >= 0) pk_halo(sc, false);          /* the lantern's light on the water and the floor (the decor lights itself) */
@@ -8678,21 +8840,23 @@ int render_grass_loop_bake_slice(const tank_t *t) {       /* THE SECOND CORE: on
                                                               GL_SETTLE); 2 = a moment done with it, 1 = a slice, 0 = nothing to bake (the night, a page's live piece, whole) */
     if (!g_gl_on || g_gl_bypass || gl_pending(t) || g_gl_dark || gl_dark_now(t) || g_gl_parked || !g_scene || g_gl_still < GL_SETTLE || !gl_geometry(t)) return 0;
     gl_lights_swap();                                          /* (the last frame's lights) */
+    SHARE_ON();
     const int r = g_gl_patch ? gl_patch_step(t, g_gl_dim_last, g_gl_pkz_last) : gl_bake_step(t, g_gl_dim_last, g_gl_pkz_last);
+    SHARE_OFF();
     gl_lights_swap();
     if (g_gl_replan) { g_gl_replan = false; gl_release(); g_gl_nomem = 0; }
     return r;
 }
 int render_grass_loop_bake_more(const tank_t *t, int n) {     /* up to n whole moments (bands or fine moments), every slice of each */
     if (!g_gl_on || g_gl_bypass || gl_pending(t) || g_gl_dark || gl_dark_now(t) || !g_scene || g_gl_still < GL_SETTLE || !gl_geometry(t)) return 0;
-    gl_lights_swap();
+    gl_lights_swap(); SHARE_ON();
     int baked = 0;
     while (baked < n && !g_gl_replan) {
         const int r = g_gl_patch ? gl_patch_step(t, g_gl_dim_last, g_gl_pkz_last) : gl_bake_step(t, g_gl_dim_last, g_gl_pkz_last);
         if (!r) break;
         if (r == 2) baked++;
     }
-    gl_lights_swap();
+    SHARE_OFF(); gl_lights_swap();
     if (g_gl_replan) { g_gl_replan = false; gl_release(); g_gl_nomem = 0; }
     return baked;
 }
@@ -8789,7 +8953,9 @@ void render_boot_scene_done(const tank_t *t) {   /* (the scene baked again, as i
     gl_lights_swap();                            /* (0.4.4 audit NL-1: between frames every light is off - the frame's end - and the signature
                                                     still holds them, so a bake here with none lost the pumpkin's and the tree's glow till
                                                     morning after a start at night: the last frame's lights, as the loop's bakes take them) */
+    SHARE_ON();
     bake_scene(t, g_scene, g_scene_dim < 0 ? 1.0f : g_scene_dim);
+    SHARE_OFF();
     gl_lights_swap();
 }
 /* the grass loop's baked band nearest the clock's moment: the scene with the back grass over it, rows [*y0, TANK_H).
@@ -9226,6 +9392,13 @@ oc_coin:
     }
 }
 static void dep_octopus(ctx_t *c, const tank_t *t, int i) { (void)t; (void)i; draw_octopus(c); }
+bool render_debug_octo_drawn(int *x0, int *y0, int *x1, int *y1) {   /* (tests: the box of the octopus's picture as last drawn, tank px) */
+    const octo_grid_t *g = g_oc_g; if (!g_oc_drawn || !g) return false;
+    int a = 1 << 30, b = 1 << 30, cc = -1, d = -1;
+    for (int gy = 0; gy < g->h; gy++) for (int gx = 0; gx < g->w; gx++) if (g->tone[gy * OCTO_GW + gx]) { const int x = g->x0 + gx, y = g->y0 + gy; if (x < a) a = x; if (x > cc) cc = x; if (y < b) b = y; if (y > d) d = y; }
+    if (cc < 0) return false;
+    *x0 = a; *y0 = b; *x1 = cc; *y1 = d; return true;
+}
 static short g_obb[4]; static bool g_obb_ok;         /* its drawn box, the last frame */
 static inline bool oc_live(void) { return g_oc_t && tank_octopus_live(g_oc_t); }   /* the body is the tank's on the glass (or the sim's forced prototype) */
 static inline bool octo_in_den(void) { return oc_live() && octopus_den_item() >= 0 && octopus_inn() >= 0.5f; }   /* (octopus_grid is NULL while a test hides it: nothing is drawn) */
@@ -9744,7 +9917,7 @@ static void bg_draw_specks(uint16_t *fb, const tank_t *t, float dim) {
         g_sk[h].s[i] = *q;
         if (!q->fl) continue;
         const uint32_t c = ((uint32_t)(q->c >> 11) << 19) | ((uint32_t)((q->c >> 5) & 63) << 10) | ((uint32_t)(q->c & 31) << 3);
-        const int di = (q->fl & 4) ? 256 : dimi;
+        const int di = (q->fl & 4) ? GK256 : dimi;
         bg_speck_px(fb, q->x, q->y, q->a, di, c);
         if (q->fl & 2) { const int a3 = q->a / 3; bg_speck_px(fb, q->x - 1, q->y, a3, di, c); bg_speck_px(fb, q->x + 1, q->y, a3, di, c); bg_speck_px(fb, q->x, q->y - 1, a3, di, c); bg_speck_px(fb, q->x, q->y + 1, a3, di, c); }
     }
@@ -9766,7 +9939,7 @@ static void bg_draw_specks(uint16_t *fb, double clock, float dim) {
             foot[py][px] += wq[q];
             if (big) { foot[py][px - 1] += wq[q] / 3; foot[py][px + 1] += wq[q] / 3; foot[py - 1][px] += wq[q] / 3; foot[py + 1][px] += wq[q] / 3; }
         }
-        for (int v = 0; v < 4; v++) for (int u = 0; u < 4; u++) if (foot[v][u]) bg_speck_px(fb, ix - 1 + u, iy - 1 + v, foot[v][u], lit ? 256 : dimi, c);
+        for (int v = 0; v < 4; v++) for (int u = 0; u < 4; u++) if (foot[v][u]) bg_speck_px(fb, ix - 1 + u, iy - 1 + v, foot[v][u], lit ? GK256 : dimi, c);
     }
 }
 #endif
@@ -9824,7 +9997,7 @@ static void p4_dep_want(const tank_t *t) {         /* every animal's box, as dep
                                                                                  dep_draw had no frond to put back over it, and it stood before the grass */
 }
 #endif
-#ifdef TANK_P4
+#if defined(TANK_P4) || !defined(ESP_PLATFORM)   /* (the sim on every world: --selftest-octo-den-move a2's pocket loop too, 0.4.5; a pocket board builds none of it) */
 /* (--selftest-tiles: SWIM DEPTH keeps what is under an animal inside its LAST frame's drawn box, so a second render_tank of one
    moment - the test's reference - starts from this frame's boxes and can keep a frond the first did not. The test saves the
    boxes before the frame it checks and puts them back before its reference: both then draw from the same last frame) */
@@ -9832,7 +10005,11 @@ void render_debug_boxes(bool save) {
     static short fbb[N_FISH_SLOTS][4], cbb[4], snbb[4], ubb[4], hbb[4], sbb[SHRIMP_MAX][4], obb[4];
     static bool fok[N_FISH_SLOTS], cok, snok, uok, hok, sok[SHRIMP_MAX], ook;
     static float fc[N_FISH_SLOTS][2]; static bool fcok[N_FISH_SLOTS];
+#ifdef TANK_P4
     if (save) { memcpy(fc, g_fbb_c, sizeof fc); memcpy(fcok, g_fbb_c_ok, sizeof fcok); } else { memcpy(g_fbb_c, fc, sizeof fc); memcpy(g_fbb_c_ok, fcok, sizeof fcok); }   /* (A FRAME'S TRAVEL) */
+#else
+    (void)fc; (void)fcok;
+#endif
 #define BX(a, b) do { if (save) memcpy(&(a), &(b), sizeof(a)); else memcpy(&(b), &(a), sizeof(a)); } while (0)
     BX(fbb, g_fbb); BX(fok, g_fbb_ok); BX(cbb, g_cbb); BX(cok, g_cbb_ok); BX(snbb, g_snbb); BX(snok, g_snbb_ok);
     BX(ubb, g_ubb); BX(uok, g_ubb_ok); BX(hbb, g_hbb); BX(hok, g_hbb_ok); BX(sbb, g_sbb); BX(sok, g_sbb_ok);
@@ -9944,6 +10121,9 @@ static bool g_oc_async_emul;                     /* (the sim: core 1's raster do
 void render_debug_octo_async(bool on) { g_oc_async_emul = on; octopus_set_async(on); }
 static void render_tank_(const tank_t *t, uint16_t *fb, int stride);
 void render_tank(const tank_t *t, uint16_t *fb, int stride) {
+#ifdef PT_POCKET_ICONS_PAGED
+    icons_pg_tick();   /* (the pocket boards' page icons: given back ~10 s after a page last drew one) */
+#endif
     render_tank_(t, fb, stride);
     if (g_oc_async_emul && octopus_async_prep()) octopus_async_build();
 }
@@ -9953,7 +10133,15 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
         int bg = g_bg_force >= 0 ? g_bg_force : t->bg_now < BG_N ? t->bg_now : BG_OPEN;
         if (bg != g_bg) { g_bg = bg; g_veg_row_dim = -1; g_castle_dim = -1; g_coral_dim = -1; g_pk_dim = -1; g_vo_dim = -1; g_cl_dim = -1; g_tr_dim = -1; }
     }
-    float dim = t->night ? 0.45f : 1.0f;
+#ifdef TANK_P4
+    {   /* THE LIGHT OFF ON THE BIG SCREENS (0.4.5): this frame's share of the picture; a new one lights the lights' tables anew
+           (the rest is keyed by the dim below: the palettes, the scene's signature, the grass loop) */
+        const int k256 = t->night ? g_night_k256 : 256;
+        if (k256 != g_glow256) { g_glow256 = k256; g_glow = k256 / 256.0f; memset(g_lt_tab_ok, 0, sizeof g_lt_tab_ok); }
+        share_bias(k256);                          /* (every frame: a page or overlay since cleared it) */
+    }
+#endif
+    float dim = t->night ? GK(0.45f) : 1.0f;
     g_keep_on = false; g_fbg_on = g_fbg_used = false; g_bedm_on = false;   /* (SWIM DEPTH: set by the fish below, read through the passes after them) */
     ctx_t c = ctx_full(fb, stride, dim);
     int64_t p0 = PROF_MARK();
@@ -10402,10 +10590,48 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
     {
         float ax = t->bubble_x, ay = TANK_BOT - 17;
         lt_snap_begin(&c, (int)ax - 14, (int)ay - 7, (int)ax + 12, (int)ay + 7);   /* (a night light on it, per pixel, as 0.4.3's sweep: the re-check of tree-044) */
-        fill_ellipse(&c, ax - 6, ay + 1, 7, 4, 0x2a3634, 255);
-        fill_ellipse(&c, ax + 5, ay + 2, 6, 3.5f, 0x22302c, 255);
-        fill_ellipse(&c, ax, ay - 2, 6, 3.5f, 0x3a4a48, 255);
-        fill_ellipse(&c, ax - 1, ay - 3, 2, 1.2f, 0x5a6a68, 200);
+        /* BEHIND EVERY PIECE (0.4.5, #help "Bubble rock sitting inside castle"): the stone sits on the sand behind every piece,
+           whatever its depth (Strato 12-14: "stone behind every piece"; until then it stood before the pieces BEHIND, and a castle
+           IN FRONT was put back over it only by its front row at rank 8, so it showed in the den). Where a piece meets the stone's
+           box, each row of the stone is drawn as spans that leave out what those pieces cover (their masks' rows, pc_row_bits:
+           one read per piece a row - the castle's own, a piece BEHIND's from the scene's bake, a live one's on its page);
+           elsewhere it is drawn as it always was (--selftest-den I) */
+        uint32_t as_cut = 0;                                       /* the pieces (either depth) whose box meets the stone's */
+        for (int k = 0; k < g_npc && k < 32; k++)
+            if ((g_pc[k].z == DECOR_Z_FRONT || !g_dbg_airstone_front) && box_meets(g_pc[k].x0, g_pc[k].y0, g_pc[k].x0 + g_pc[k].w - 1, g_pc[k].y0 + g_pc[k].rows - 1, (int)ax - 14, (int)ay - 7, (int)ax + 12, (int)ay + 7)) as_cut |= 1u << k;
+        if (g_dbg_airstone_old) as_cut = 0;
+        static const float AS[4][6] = { { -6, 1, 7, 4, 0x2a3634, 255 }, { 5, 2, 6, 3.5f, 0x22302c, 255 }, { 0, -2, 6, 3.5f, 0x3a4a48, 255 }, { -1, -3, 2, 1.2f, 0x5a6a68, 200 } };
+        enum { AS_X0 = -14, AS_N = 27, AS_Y0 = -7, AS_H = 15 };     /* the stone's box: 27 px (one pc_row_bits read), 15 rows */
+        uint32_t as_cov[AS_H];                                     /* those pieces' BODIES over each row of the box (bit i = x bx0 + i): THE MOUND IS NOT THE BODY */
+        const int bx0 = (int)ax + AS_X0, by0 = (int)ay + AS_Y0;
+        if (as_cut) { memset(as_cov, 0, sizeof as_cov); for (int k = 0; k < g_npc && k < 32; k++) if (as_cut >> k & 1) pc_body_rows(k, bx0, AS_N, by0, AS_H, as_cov); }
+#ifdef PT_SIM_SWITCHES
+        if (g_dbg_as_freeze) {                                     /* (tests: --selftest-den I's (e) control - the cut as the first frame after the
+                                                                      switch saw it, whatever moved since: a stale mask) */
+            if (!g_as_frozen_ok) { memcpy(g_as_frozen, as_cov, sizeof as_cov); g_as_frozen_cut = as_cut; g_as_frozen_ok = true; }
+            else { memcpy(as_cov, g_as_frozen, sizeof as_cov); as_cut = g_as_frozen_cut; }
+        }
+#endif
+        for (int e = 0; e < 4; e++) {
+            const float ex = ax + AS[e][0], ey = ay + AS[e][1], rx = AS[e][2], ry = AS[e][3];
+            if (!as_cut) { fill_ellipse(&c, ex, ey, rx, ry, (uint32_t)AS[e][4], (int)AS[e][5]); continue; }
+            const src_t s = src_color((uint32_t)AS[e][4], c.dim);   /* (fill_ellipse's rows, in its own form: half, then the ends) */
+            for (int y = (int)(ey - ry); y <= (int)(ey + ry); y++) {
+                float w = ell_half((y - ey) / ry);
+                if (w <= 0) continue;
+                float half = rx * w;
+                const int x0 = (int)(ex - half), x1 = (int)(ex + half), r = y - by0;
+                const uint32_t cov = (unsigned)r < AS_H ? as_cov[r] : 0;
+                for (int x = x0; x <= x1; ) {                          /* the runs the pieces leave open */
+                    const int i = x - bx0;
+                    if ((unsigned)i < AS_N && (cov >> i & 1)) { x++; continue; }
+                    int xe = x;
+                    while (xe < x1 && !((unsigned)(xe + 1 - bx0) < AS_N && (cov >> (xe + 1 - bx0) & 1))) xe++;
+                    span(&c, x, xe, y, &s, (int)AS[e][5]);
+                    x = xe + 1;
+                }
+            }
+        }
         lt_snap_end(&c);
         DYN_RECT((int)ax - 14, (int)ay - 7, (int)ax + 12, (int)ay + 7);
     }
@@ -10932,6 +11158,7 @@ static void render_tank_(const tank_t *t, uint16_t *fb, int stride) {
 #undef GL_FRAME_MASK
 #ifdef TANK_P4
     p4_rects_from_touched();                       /* what this frame drew over the scene: the port's list */
+    SHARE_OFF();                                   /* (the overlay converts as a page does: no share frame's rounding) */
     render_overlay_begin(stride == TANK_W ? fb : NULL);   /* from here to the next render_tank: what is drawn into this frame is an overlay */
 #endif
 }
@@ -11049,6 +11276,7 @@ static void px565_blend(ctx_t *c, int x, int y, uint16_t v, int a) {
  * alpha scales the icon's own alpha plane: 255 = as drawn, lower = dimmed
  * (unrevealed traits, torn thought bubbles). */
 static void blit_icon(ctx_t *c, int x, int y, const icon_t *ic, int alpha) {
+    ICON_USE(ic);
     for (int j = 0; j < ic->h; j++)
         for (int i = 0; i < ic->w; i++) {
             uint16_t v; uint8_t a; icon_at(ic, j * ic->w + i, &v, &a);
@@ -11056,6 +11284,22 @@ static void blit_icon(ctx_t *c, int x, int y, const icon_t *ic, int alpha) {
             px565_blend(c, x + i, y + j, v, a * alpha >> 8);
         }
 }
+#ifdef PT_SIM_SWITCHES
+/* (--selftest-icon-pack) icons blitted by blit_icon into a scratch frame, in a grid; the FNV-1a of the frame (n 0: the blank) */
+uint32_t render_icons_test_draw(const icon_t *const *ics, int n) {
+    static uint16_t fb[TANK_W * TANK_H];
+    for (int i = 0; i < TANK_W * TANK_H; i++) fb[i] = (uint16_t)(0x2345 + i * 5);
+    ctx_t c = ctx_full(fb, TANK_W, 1.0f);
+    for (int k = 0, x = 4, y = 4, row = 0; k < n; k++) {
+        if (x + ics[k]->w > TANK_W) { x = 4; y += row + 4; row = 0; }
+        blit_icon(&c, x, y, ics[k], 255);
+        x += ics[k]->w + 4; if (ics[k]->h > row) row = ics[k]->h;
+    }
+    uint32_t h = 0x811c9dc5u; const uint8_t *b = (const uint8_t *)fb;
+    for (size_t i = 0; i < sizeof fb; i++) h = (h ^ b[i]) * 0x01000193u;
+    return h;
+}
+#endif
 
 /* a segmented meter: value 0..1 over `segs` segments of `sw` x 10 px. The
  * last partial segment fills proportionally, so it still reads analog up
@@ -11686,11 +11930,18 @@ void render_modal_cache_on(bool on) {   /* (the director's `link bake on|off`: t
 #define BAKE_RETRY_FRAMES 25
 /* (g_bake_alloc, g_bake_free: with the code-drawn icons, above) */
 static unsigned g_bake_seen[2], g_bake_retry[2];
+#if defined(TANK_P4) && RENDER_CARD2X
+static bool nk_give_way(void);                          /* THE CARD'S NEIGHBOURS KEPT (0.4.5), below: their memory back for a bake */
+static void nk_idle(void);
+#endif
 void render_set_modal_alloc(void *(*alloc)(size_t), void (*release)(void *)) { g_bake_alloc = alloc; g_bake_free = release; vicon_set_alloc(alloc, release); }   /* (the code-drawn icons' scratch too) */
 static void bake_want(bake_t *b, int i) {               /* where the card is drawn, before it asks for its buffer */
     g_bake_seen[i] = g_rframe;
     if (b->buf || g_bake_off || !g_bake_alloc || g_rframe < g_bake_retry[i]) return;
     if (!g_bake_bufs[i]) g_bake_bufs[i] = g_bake_alloc((size_t)GIFT_CARD_W * GIFT_CARD_H * 2);
+#if defined(TANK_P4) && RENDER_CARD2X
+    if (!g_bake_bufs[i] && nk_give_way()) g_bake_bufs[i] = g_bake_alloc((size_t)GIFT_CARD_W * GIFT_CARD_H * 2);   /* (THE CARD'S NEIGHBOURS KEPT give way) */
+#endif
     if (!g_bake_bufs[i]) { g_bake_retry[i] = g_rframe + BAKE_RETRY_FRAMES; return; }
     b->buf = g_bake_bufs[i]; b->ok = false;
 }
@@ -12133,8 +12384,14 @@ void render_crit_portrait(uint16_t *fb, int stride, const tank_t *t, int k, int 
     }
 }
 
+#if !(defined(TANK_P4) && RENDER_CARD2X)
 static void tools_draw(ctx_t *c, const tank_t *t, int fish, int s);   /* the toolbox and GIVE's tile, below (s: 2 with the 2x card) */
 static void next_draw(ctx_t *c, const tank_t *t, int s);    /* the NEXT FISH arrow, below */
+#endif
+#if defined(TANK_P4) && RENDER_CARD2X
+static void side_tools(ctx_t *c, const tank_t *t, int fish, int s);   /* THE CARD'S NEIGHBOURS KEPT (0.4.5), below */
+static void side_next(ctx_t *c, const tank_t *t, int s);
+#endif
 #if defined(TANK_P4) && RENDER_CARD2X
 /* THE 2x CARD (the big screens): the card is drawn at 1x into its cache as on every board (its icons queued, not drawn),
    and every frame put into the frame at twice its size about its top-left corner, straight from that cache, with the
@@ -12344,8 +12601,8 @@ void render_stats_card(const tank_t *t, int fish_idx, uint16_t *fb, int stride) 
     } else card_draw(c, t, fish_idx);
 #if defined(TANK_P4) && RENDER_CARD2X
     const int hs = g_card_s == 3 ? 3 : g_card_s == 2 ? 4 : 2;     /* (the scale in halves: 1.5x on the Waveshare screens, 2x on the Tab5) */
-    tools_draw(&c, t, fish_idx, hs);
-    next_draw(&c, t, hs);
+    side_tools(&c, t, fish_idx, hs);                  /* (THE CARD'S NEIGHBOURS KEPT, 0.4.5: the toolbox and NEXT, kept or drawn whole) */
+    side_next(&c, t, hs);
     g_card_on_hs = hs;
 #else
     tools_draw(&c, t, fish_idx, 2);                  /* (the pocket boards: 1x, folded at compile time - no bigger card in their image) */
@@ -12391,6 +12648,7 @@ static void edge_s(ctx_t *c, int x, int y, int w, int h, uint32_t rgb, int s) { 
 static void fill_s(ctx_t *c, int x, int y, int w, int h, uint32_t rgb, int s) { rect_fill(c, S2X(x), S2Y(y), S2X(x + w) - S2X(x), S2Y(y + h) - S2Y(y), rgb); }
 static void icon_s(ctx_t *c, int x, int y, const icon_t *ic, int sc, int alpha, int s) {   /* the 1x blit at scale sc, put at s
                                                                                           (alpha 256: the icon's own, as blit_icon_scaled) */
+    ICON_USE(ic);
     /* (the re-check, 11-28: each source pixel is a k x k block over the tile's flat fill, so it is blended ONCE - against
        the block's first pixel, px565_blend's arithmetic - and the block written as spans, each row marked and touched
        once: the same pixels as k x k px565_blends, a sixteenth of the blend work at 4x) */
@@ -12443,9 +12701,9 @@ static void icon_s(ctx_t *c, int x, int y, const icon_t *ic, int sc, int alpha, 
         }
     }
 }
-static void next_draw(ctx_t *c, const tank_t *t, int s) {
+static void next_draw_v(ctx_t *c, int lit, int s) {   /* NEXT, lit (more than one fish) or dim */
     const int X = RENDER_NEXT_X, Y = RENDER_NEXT_Y, W = RENDER_NEXT_W, H = RENDER_NEXT_H;
-    const uint32_t rgb = t->n_fish > 1 ? 0x9fd8e2 : 0x2c4a52;
+    const uint32_t rgb = lit ? 0x9fd8e2 : 0x2c4a52;
     shade_box(c, S2X(X), S2Y(Y), S2X(X + W) - S2X(X), S2Y(Y + H) - S2Y(Y));
     edge_s(c, X, Y, W, H, rgb, s); edge_s(c, X + 1, Y + 1, W - 2, H - 2, 0x1c2f36, s);
     int cx = X + W / 2, cy = Y + H / 2;
@@ -12459,6 +12717,9 @@ static void next_draw(ctx_t *c, const tank_t *t, int s) {
         fill_s(c, cx - 4 + i, cy - hh, 1, 2 * hh + 1, rgb, s);
     }
 }
+#if !(defined(TANK_P4) && RENDER_CARD2X)                    /* (the big screens draw from the view: THE CARD'S NEIGHBOURS KEPT) */
+static void next_draw(ctx_t *c, const tank_t *t, int s) { next_draw_v(c, t->n_fish > 1, s); }
+#endif
 bool render_next_hit(float x, float y) {
     render_card_tap(&x, &y);                                /* (the 2x card on the big screens) */
     return x >= RENDER_NEXT_X - RENDER_SIDE_GAP / 2 && x < RENDER_NEXT_X + RENDER_NEXT_W + 16 &&
@@ -12482,6 +12743,7 @@ static int give_look(const tank_t *t, int fish);
 #define TILE_H 54
 #define TILE_GAP 6
 #define TILE_PAD 8
+typedef struct { int n, tile[4], tx[4], ty[4], X, Y, W, H, tool, give; } tools_view_t;   /* what the toolbox shows (tools_view): all its drawing reads */
 static int tools_layout(const tank_t *t, int fish, int *tile, int *tx, int *ty, int *bx, int *by, int *bw, int *bh) {
     int n = 0;
     tile[n++] = TOOL_SPONGE; tile[n++] = TOOL_SCISSORS;
@@ -12503,15 +12765,21 @@ static int tools_layout(const tank_t *t, int fish, int *tile, int *tx, int *ty, 
     return n;
 }
 static const icon_t *tool_icon(int tool) { return tool == TOOL_SCISSORS ? &icon_tool_scissors : tool == TOOL_BREED ? &icon_tool_breed : &icon_tool_sponge; }
-static void tools_draw(ctx_t *c, const tank_t *t, int fish, int s) {
-    int tile[4], tx[4], ty[4], X, Y, W, H;
-    int n = tools_layout(t, fish, tile, tx, ty, &X, &Y, &W, &H);
+static void tools_view(const tank_t *t, int fish, tools_view_t *v) {   /* what the toolbox shows: read from the tank */
+    memset(v, 0, sizeof *v);
+    v->n = tools_layout(t, fish, v->tile, v->tx, v->ty, &v->X, &v->Y, &v->W, &v->H);
+    v->tool = t->tool;
+    v->give = GV_HIDDEN;
+    for (int k = 0; k < v->n; k++) if (v->tile[k] == RENDER_TOOLS_GIVE) v->give = give_look(t, fish);
+}
+static void tools_draw_v(ctx_t *c, const tools_view_t *v, int s) {   /* ... and drawn from that alone */
+    const int n = v->n, X = v->X, Y = v->Y, W = v->W, H = v->H;
     shade_box(c, S2X(X), S2Y(Y), S2X(X + W) - S2X(X), S2Y(Y + H) - S2Y(Y));
     edge_s(c, X, Y, W, H, 0x9fd8e2, s); edge_s(c, X + 1, Y + 1, W - 2, H - 2, 0x1c2f36, s);
     for (int k = 0; k < n; k++) {
-        const int x = tx[k], y = ty[k];
-        if (tile[k] == RENDER_TOOLS_GIVE) {          /* GIVE: the gold (GIVE -> the modal; ASKING lit; dim when it cannot go, or GIVEN) */
-            int look = give_look(t, fish);
+        const int x = v->tx[k], y = v->ty[k];
+        if (v->tile[k] == RENDER_TOOLS_GIVE) {       /* GIVE: the gold (GIVE -> the modal; ASKING lit; dim when it cannot go, or GIVEN) */
+            int look = v->give;
             bool dim = look == GV_DIM || look == GV_LEAVING;
             fill_s(c, x, y, TILE_W, TILE_H, look == GV_ASKING ? 0x155e58 : 0x14252b, s);
             if (dim) edge_s(c, x, y, TILE_W, TILE_H, 0x6e6236, s);
@@ -12521,16 +12789,279 @@ static void tools_draw(ctx_t *c, const tank_t *t, int fish, int s) {
             else icon_s(c, x + (TILE_W - ic->w) / 2, y + (TILE_H - ic->h) / 2, ic, 1, dim ? 90 : 255, s);
             continue;
         }
-        bool held = t->tool == tile[k];
+        bool held = v->tool == v->tile[k];
         fill_s(c, x, y, TILE_W, TILE_H, held ? 0x356670 : 0x14252b, s);
         uint32_t edge = held ? 0xffffff : 0x4d6a72;
         edge_s(c, x, y, TILE_W, TILE_H, edge, s);
         if (held) edge_s(c, x + 1, y + 1, TILE_W - 2, TILE_H - 2, edge, s);
-        const icon_t *ic = tool_icon(tile[k]);
+        const icon_t *ic = tool_icon(v->tile[k]);
         if (s == 2) blit_icon_scaled(c, x + (TILE_W - ic->w * 2) / 2, y + (TILE_H - ic->h * 2) / 2, ic, 2, true);
         else icon_s(c, x + (TILE_W - ic->w * 2) / 2, y + (TILE_H - ic->h * 2) / 2, ic, 2, 256, s);
     }
 }
+#if !(defined(TANK_P4) && RENDER_CARD2X)
+static void tools_draw(ctx_t *c, const tank_t *t, int fish, int s) { tools_view_t v; tools_view(t, fish, &v); tools_draw_v(c, &v, s); }
+#endif
+#if defined(TANK_P4) && RENDER_CARD2X
+/* THE CARD'S NEIGHBOURS KEPT (0.4.5, "the fish card's frame rate on the big screens"). The toolbox and NEXT were drawn
+   whole every frame the card was up: their see-through ground (shade_box: an eighth of the water through) and, over it,
+   their face - the tiles' fills, the edges, the tools' icons at 1.5x / 2x, NEXT's arrow. The face is the costly part (in
+   the sim: three quarters of the toolbox's time, the toolbox the most of the card's every frame) and it is the same
+   picture frame after frame: every pixel of it is written opaque, or blended over an opaque fill, so the water does not
+   reach it. So each box is drawn ONCE into a picture of its own (PSRAM) when what it shows changes, and every frame the
+   ground is shaded as shade_box shades it and the face copied over: the same pixels as drawing it, a fraction of the work.
+   WHAT IT SHOWS is its VIEW (tools_view_t: the tiles, the tool in hand, GIVE's look; NEXT: lit or dim), read from the tank
+   on the frame, under the render lock; the key is the view's, and a picture is drawn from a COPY of the view - never from
+   the tank, which the tank task changes between frames (a tap, the director, the link's book: the second review, 12-05).
+   WHICH PIXEL IS WHICH. The picture is the box drawn over the darkest ground (0x0000): a pixel left at shade_box's shade
+   of it is ground, any other is face. That this is right is PROVED for every view the boxes can take by
+   --selftest-side-keep (the kept box against the box drawn whole over every value the shade can give in each channel,
+   noise and a real tank: 0 px), and checked again on the board before a picture is first used: the box drawn once more
+   over the brightest ground (0xFFFF) must give the same face and exactly the shade elsewhere - every step that reaches a
+   pixel rises with what is under it, channel by channel, so the same at both ends is the same everywhere between. A view
+   that fails the check, draws outside its box, or finds no room is drawn whole until it changes.
+   OFF THE FRAME (the reviews, 12-05). On the board a new view is drawn whole that frame, as ever, and ORDERS its picture;
+   the bake task (core 1, the flush's window, under the render lock - the grass loop's) makes it in four slices, each one
+   step: the box drawn over the dark ground; its runs; the box drawn over the bright ground; the compare. Only a checked
+   picture is used, so no frame is longer than one that draws the boxes whole. The slices' longest times are logged
+   (director `sidekeep`). With no bake task (the sim's default; a board whose task did not start) the steps run on the
+   frames that draw the box whole, one a frame, and the picture is used once checked.
+   THE GLOBALS a draw into a picture changes (g_touched off, g_dirty_hold on - bake_begin's way, so it marks nothing in
+   the frame's tiles or mask): only drawing code and the frame's set-up read or write them, and all of that runs under
+   the render lock - the frame from the lock's take to render_unlock, the bake task's slices (the grass loop's gl_rec
+   does the same) - and nk_draw puts them back before its slice gives the lock back. Nothing after render_unlock (the
+   rectangles, the overlay map, the restore, the priming) reads them.
+   THE MEMORY (THE CARDS LENT's rule): taken when a card first draws the boxes, given back once no card has drawn them for
+   BAKE_IDLE_FRAMES, and on the way into sleep; the GIVE modal's and the gift card's bakes come first - one that finds no
+   room takes these back and they are not made again for BAKE_IDLE_FRAMES.
+   PT_SIDE_KEEP=0 (the sim) or director `sidekeep off` (the board) draws them whole, the control. The big screens only:
+   the pocket boards draw as ever, and their memory is not touched. */
+typedef union { tools_view_t tools; int lit; } nk_view_t;
+typedef void (*nk_fn_t)(ctx_t *, const nk_view_t *, int);
+enum { NK_NONE, NK_DRAWN, NK_RUNS, NK_HI, NK_CHECKED };   /* a picture's steps: drawn dark, its runs laid, drawn bright, checked */
+typedef struct {
+    uint32_t key;                 /* the view the picture is of (0: nothing) */
+    int stage;                    /* NK_*: how far it has come */
+    bool refused;                 /* key not kept (no room, drawn outside the box, the check failed): drawn whole until the key moves */
+    unsigned check_at;            /* (no room for the bright scratch: asked again from this frame) */
+    int check_tries;              /* ... and how often it found none (NK_CHECK_TRIES: given up, refused, its memory back) */
+    uint32_t checked_key;         /* (the sim: the key whose compare last passed - the selftest's use-before-check count) */
+    nk_view_t view; int s;        /* what it is drawn from, and its scale */
+    int x, y, w, h, bw, bh;       /* the box, frame px; bw x bh with the margin */
+    uint16_t *face;               /* bw x bh: the box over the darkest ground, as stored in the frame (FB_SWAP16) */
+    uint16_t *hi;                 /* (bw x bh, the bright draw, between its slice and the compare's) */
+    uint16_t *runs;               /* per row: ground, face, ground, face ... lengths summing to w (row r at runs + roff[r]) */
+    uint32_t *roff;
+    size_t face_n, runs_n, roff_n;   /* their room */
+    uint32_t want; nk_view_t want_view; int want_s, want_x, want_y, want_w, want_h;   /* a frame's order (0: none) */
+} side_keep_t;
+static side_keep_t g_nk_tools, g_nk_next;
+static bool g_nk_async;                           /* the board's bake task makes the pictures; false: the frame that needs one */
+void render_side_keep_async(bool on) { g_nk_async = on; }
+static unsigned g_nk_seen, g_nk_block;            /* the last frame a card drew the boxes; no picture made before g_nk_block (a bake came first) */
+static unsigned g_nk_built, g_nk_refused, g_nk_frames, g_nk_checked, g_nk_failed, g_nk_released;   /* (the bench, the selftest, director `sidekeep`) */
+static unsigned g_nk_early;                       /* frames a box was kept for a key whose compare had not passed (must stay 0) */
+static unsigned g_nk_slice_max[2];                /* the longest build and check slice, us (render_side_keep_slice_time, from the bake task) */
+#ifdef PT_SIM_SWITCHES
+static int g_nk_env = -1;
+static bool side_keep_wanted(void) { if (g_nk_env < 0) { const char *e = getenv("PT_SIDE_KEEP"); g_nk_env = !(e && *e == '0'); } return g_nk_env; }
+#else
+static int g_nk_env = 1;                          /* (the board: director `sidekeep on|off`, the bench's A/B on one tank) */
+#define side_keep_wanted() (g_nk_env != 0)
+#endif
+int render_side_keep(int on) { if (on >= 0) g_nk_env = on != 0; return g_nk_env != 0; }   /* (on < 0: only asked) */
+void render_side_keep_stats(unsigned *built, unsigned *refused, unsigned *frames) { *built = g_nk_built; *refused = g_nk_refused; *frames = g_nk_frames; }
+void render_side_keep_checks(unsigned *checked, unsigned *failed, unsigned *released) { *checked = g_nk_checked; *failed = g_nk_failed; *released = g_nk_released; }
+unsigned render_side_keep_early(void) { return g_nk_early; }
+void render_side_keep_slice_time(int kind, unsigned us) { if (kind >= 1 && kind <= 4) { unsigned *m = &g_nk_slice_max[kind >= 3]; if (us > *m) *m = us; } }
+void render_side_keep_slice_max(unsigned *build_us, unsigned *check_us) { *build_us = g_nk_slice_max[0]; *check_us = g_nk_slice_max[1]; }
+bool render_side_keep_held(size_t *bytes) {
+    size_t b = 0; const side_keep_t *ks[2] = { &g_nk_tools, &g_nk_next };
+    for (int i = 0; i < 2; i++) b += (ks[i]->face ? ks[i]->face_n * 2 : 0) + (ks[i]->hi ? ks[i]->face_n * 2 : 0) + (ks[i]->runs ? ks[i]->runs_n * 2 : 0) + (ks[i]->roff ? ks[i]->roff_n * 4 : 0);
+    if (bytes) *bytes = b;
+    return b > 0;
+}
+static void nk_free(void *p) { if (!p) return; if (g_bake_alloc && g_bake_free) g_bake_free(p); else free(p); }
+static inline uint32_t nk_mix(uint32_t h, int v) { return (h ^ (uint32_t)v) * 16777619u; }
+static bool nk_release(side_keep_t *k) {          /* its memory back; nothing kept, no order */
+    const bool had = k->face || k->runs || k->roff || k->hi;
+    nk_free(k->face); nk_free(k->hi); nk_free(k->runs); nk_free(k->roff);
+    memset(k, 0, sizeof *k);
+    return had;
+}
+static bool nk_release_all(void) { const bool a = nk_release(&g_nk_tools), b = nk_release(&g_nk_next); if (a || b) g_nk_released++; return a || b; }
+void render_side_keep_release(void) { nk_release_all(); }   /* (main.c: on the way into sleep) */
+static void nk_idle(void) { if (g_rframe - g_nk_seen > BAKE_IDLE_FRAMES) nk_release_all(); }   /* once a frame: no card for a while - the memory back */
+static bool nk_give_way(void) { const bool had = nk_release_all(); g_nk_block = g_rframe + BAKE_IDLE_FRAMES; return had; }   /* a card's bake found no room */
+#define NK_M 4                                        /* the margin round the box: nothing may be drawn there */
+#define NK_CHECK_TRIES 4                              /* the bright scratch not found this often (BAKE_RETRY_FRAMES apart): the view refused */
+static void nk_draw(side_keep_t *k, uint16_t *buf, uint16_t g, nk_fn_t fn) {   /* the box over ground g (stored value), the margin included; marks nothing */
+    if ((g & 0xFF) == (g >> 8)) memset(buf, g & 0xFF, (size_t)k->bw * k->bh * 2); else for (int i = 0; i < k->bw * k->bh; i++) buf[i] = g;
+    /* (what a span or a source colour reads from the frame's state - put aside, as gl_rec_begin does for the grass loop's
+       bakes: no marks, no grass to leave alone, no mover's light; then put back) */
+    uint32_t *tm = g_touched, *dm = g_dirty; const uint32_t *um = g_under; const bool hold = g_dirty_hold, bb = g_bb_on; const uint32_t mv = g_mv_l;
+    g_touched = NULL; g_dirty = NULL; g_under = NULL; g_dirty_hold = true; g_bb_on = false; g_mv_l = 0;
+    ctx_t sc = { buf, k->bw, 1.0f, k->x - NK_M, k->y - NK_M, k->bw, k->bh };
+    fn(&sc, &k->view, k->s);
+    g_touched = tm; g_dirty = dm; g_under = um; g_dirty_hold = hold; g_bb_on = bb; g_mv_l = mv;
+}
+static uint16_t nk_shade(uint16_t g) { const uint16_t base = rgb565(0x04141a, 0.875f); return FB_SWAP16((uint16_t)(((FB_SWAP16(g) >> 3) & 0x18E3) + base)); }
+static bool nk_margin_is(const uint16_t *b, int bw, int bh, uint16_t g) {   /* the margin round the box still the ground: nothing drawn outside */
+    for (int j = 0; j < bh; j++) {
+        const uint16_t *r = b + (size_t)j * bw;
+        if (j < NK_M || j >= bh - NK_M) { for (int i = 0; i < bw; i++) if (r[i] != g) return false; }
+        else for (int i = 0; i < NK_M; i++) if (r[i] != g || r[bw - 1 - i] != g) return false;
+    }
+    return true;
+}
+static void nk_refuse(side_keep_t *k) { k->refused = true; k->stage = NK_NONE; nk_free(k->hi); k->hi = NULL; g_nk_refused++; }
+/* a new picture begun: of view v at scale s in the box, its buffers made ready (false: no room - refused) */
+static bool nk_begin(side_keep_t *k, uint32_t key, const nk_view_t *v, int s, int x, int y, int w, int h) {
+    nk_free(k->hi); k->hi = NULL;
+    k->key = key; k->view = *v; k->s = s; k->stage = NK_NONE; k->refused = false; k->check_at = 0; k->check_tries = 0;
+    k->x = x; k->y = y; k->w = w; k->h = h; k->bw = w + 2 * NK_M; k->bh = h + 2 * NK_M;
+    if (k->face_n < (size_t)k->bw * k->bh) { nk_free(k->face); k->face = vi_alloc((size_t)k->bw * k->bh * 2); k->face_n = k->face ? (size_t)k->bw * k->bh : 0; }
+    if (k->roff_n < (size_t)h + 1) { nk_free(k->roff); k->roff = vi_alloc(sizeof *k->roff * ((size_t)h + 1)); k->roff_n = k->roff ? (size_t)h + 1 : 0; }
+    if (!k->runs) { k->runs = vi_alloc((size_t)h * 8 * 2); k->runs_n = k->runs ? (size_t)h * 8 : 0; }   /* (a first guess: grown if a box has more) */
+    if (!k->face || !k->roff || !k->runs) { nk_refuse(k); return false; }
+    return true;
+}
+/* ONE STEP of the picture (a slice of the bake task; all four in a row with no task). Returns the step done (1..4), 0 none */
+static int nk_step(side_keep_t *k, nk_fn_t fn) {
+    if (k->refused || k->stage == NK_CHECKED) return 0;
+    if (k->stage == NK_NONE) {                        /* 1: the box over the darkest ground, into the picture itself */
+        nk_draw(k, k->face, 0x0000, fn);
+        if (!nk_margin_is(k->face, k->bw, k->bh, 0x0000)) { nk_refuse(k); return 1; }   /* (drawn outside the box) */
+        k->stage = NK_DRAWN; return 1;
+    }
+    if (k->stage == NK_DRAWN) {                       /* 2: its runs, ground and face, row by row */
+        const uint16_t s_lo = nk_shade(0x0000);
+        for (int pass = 0; pass < 2; pass++) {
+            size_t r = 0;
+            for (int j = 0; j < k->h; j++) {
+                const uint16_t *ra = k->face + (size_t)(j + NK_M) * k->bw + NK_M;
+                k->roff[j] = (uint32_t)r;
+                bool face = false; unsigned len = 0;
+                for (int i = 0; i < k->w; i++) {
+                    const bool f = ra[i] != s_lo;
+                    if (f != face) { if (r < k->runs_n) k->runs[r] = (uint16_t)len; r++; len = 0; face = f; }
+                    len++;
+                }
+                if (r < k->runs_n) k->runs[r] = (uint16_t)len;
+                r++;
+            }
+            k->roff[k->h] = (uint32_t)r;
+            if (r <= k->runs_n) { k->stage = NK_RUNS; g_nk_built++; return 2; }
+            if (pass) break;
+            nk_free(k->runs); k->runs = vi_alloc(r * 2); k->runs_n = k->runs ? r : 0;
+            if (!k->runs) break;
+        }
+        nk_refuse(k); return 2;
+    }
+    if (k->stage == NK_RUNS) {                        /* 3: the box over the brightest ground (a scratch of its own, for the compare) */
+        if (g_rframe < k->check_at) return 0;
+        if (!(k->hi = vi_alloc((size_t)k->bw * k->bh * 2))) {
+            if (++k->check_tries >= NK_CHECK_TRIES) {  /* no room for the check, again and again: given up - refused, the picture's memory back */
+                nk_refuse(k); nk_free(k->face); nk_free(k->runs); nk_free(k->roff); k->face = NULL; k->runs = NULL; k->roff = NULL; k->face_n = k->runs_n = k->roff_n = 0;
+                return 3;
+            }
+            k->check_at = g_rframe + BAKE_RETRY_FRAMES; return 0;
+        }
+        nk_draw(k, k->hi, 0xFFFF, fn);
+        k->stage = NK_HI; return 3;
+    }
+    /* 4: the compare - the same face, exactly the shade elsewhere, nothing outside the box */
+    const uint16_t s_hi = nk_shade(0xFFFF);
+    bool good = nk_margin_is(k->hi, k->bw, k->bh, 0xFFFF);
+    for (int j = 0; j < k->h && good; j++) {
+        const uint16_t *rh = k->hi + (size_t)(j + NK_M) * k->bw + NK_M, *rf = k->face + (size_t)(j + NK_M) * k->bw + NK_M;
+        const uint16_t *ru = k->runs + k->roff[j], *re = k->runs + k->roff[j + 1];
+        int i = 0; bool face = false;
+        for (; ru < re && good; ru++, face = !face)
+            for (int e = i + *ru; i < e; i++) if (face ? rh[i] != rf[i] : rh[i] != s_hi) { good = false; break; }
+    }
+    nk_free(k->hi); k->hi = NULL;
+    g_nk_checked++;
+    if (!good) { g_nk_failed++; nk_refuse(k); return 4; }
+    k->stage = NK_CHECKED; k->checked_key = k->key; return 4;
+}
+/* the box into the frame: drawn whole, or - its picture checked - shaded and its face copied */
+static void side_kept(ctx_t *c, side_keep_t *k, uint32_t key, const nk_view_t *v, int s, int x, int y, int w, int h, nk_fn_t fn) {
+    const bool plain = side_keep_wanted() && c->fb == g_ov_fb && g_ov_mode == OV_DRAW && !g_under && !g_bb_on && !g_mv_l && c->dim == 1.0f
+                       && c->ox == 0 && c->oy == 0 && c->w == TANK_W && c->h == TANK_H && x >= 0 && y >= 0 && x + w <= TANK_W && y + h <= TANK_H && w > 0 && h > 0;
+    g_nk_seen = g_rframe;
+    const bool ready = k->key == key && k->stage == NK_CHECKED;
+    if (plain && !ready && !(k->key == key && k->refused) && g_rframe >= g_nk_block) {
+        if (g_nk_async) {                             /* the order (a copy of the view): the bake task makes it */
+            k->want = key; k->want_view = *v; k->want_s = s; k->want_x = x; k->want_y = y; k->want_w = w; k->want_h = h;
+        } else {                                      /* no bake task: one step a frame on the frame itself (a step is at most one draw of the box) */
+            if (k->key != key && !nk_begin(k, key, v, s, x, y, w, h)) {}
+            else (void)nk_step(k, fn);
+        }
+    }
+    if (!plain || !ready) { fn(c, v, s); return; }
+    g_nk_frames++;
+    if (k->checked_key != key) g_nk_early++;           /* (kept before its compare passed: never - the selftest counts it) */
+    const uint16_t base = rgb565(0x04141a, 0.875f);
+    const uint32_t sig = nk_mix(0x51de4ee9u, (int)key);
+    for (int j = 0; j < h; j++) {
+        const int yy = y + j;
+        uint16_t *row = c->fb + (size_t)yy * c->stride + x;
+        const uint16_t *fr = k->face + (size_t)(j + NK_M) * k->bw + NK_M, *ru = k->runs + k->roff[j], *re = k->runs + k->roff[j + 1];
+        int i = 0; bool face = false;
+        for (; ru < re; ru++, face = !face) {
+            const int n = *ru;
+            if (face) memcpy(row + i, fr + i, (size_t)n * 2);
+            else for (uint16_t *p = row + i, *e = p + n; p < e; p++) { const uint16_t v2 = FB_SWAP16(*p); *p = FB_SWAP16((uint16_t)(((v2 >> 3) & 0x18E3) + base)); }
+            i += n;
+        }
+        OV_SPAN(c, x, x + w - 1, yy, sig);
+        TOUCH_SPAN(c, x, x + w - 1, yy);
+    }
+}
+static uint32_t tools_key_v(const tools_view_t *v, int s, int *bx, int *by, int *bw, int *bh) {
+    *bx = S2X(v->X); *by = S2Y(v->Y); *bw = S2X(v->X + v->W) - S2X(v->X); *bh = S2Y(v->Y + v->H) - S2Y(v->Y);
+    uint32_t h = nk_mix(nk_mix(nk_mix(0x811c9dc5u, 0x7001), s), v->n);
+    h = nk_mix(nk_mix(nk_mix(nk_mix(h, *bx), *by), *bw), *bh);
+    for (int k = 0; k < v->n; k++) {
+        h = nk_mix(nk_mix(nk_mix(h, v->tile[k]), v->tx[k]), v->ty[k]);
+        h = nk_mix(h, v->tile[k] == RENDER_TOOLS_GIVE ? 100 + v->give : v->tool == v->tile[k]);
+    }
+    return h | 1u;                                    /* (never 0: 0 is "nothing kept") */
+}
+static void tools_fn(ctx_t *c, const nk_view_t *v, int s) { tools_draw_v(c, &v->tools, s); }
+static void next_fn(ctx_t *c, const nk_view_t *v, int s) { next_draw_v(c, v->lit, s); }
+static void side_tools(ctx_t *c, const tank_t *t, int fish, int s) {
+    nk_view_t v; tools_view(t, fish, &v.tools);       /* (read here, on the frame, under the render lock) */
+    int x, y, w, h; const uint32_t key = tools_key_v(&v.tools, s, &x, &y, &w, &h);
+    side_kept(c, &g_nk_tools, key, &v, s, x, y, w, h, tools_fn);
+}
+static void side_next(ctx_t *c, const tank_t *t, int s) {
+    nk_view_t v; memset(&v, 0, sizeof v); v.lit = t->n_fish > 1;
+    const int X = RENDER_NEXT_X, Y = RENDER_NEXT_Y, W = RENDER_NEXT_W, H = RENDER_NEXT_H;
+    const int x = S2X(X), y = S2Y(Y), w = S2X(X + W) - S2X(X), h = S2Y(Y + H) - S2Y(Y);
+    const uint32_t key = nk_mix(nk_mix(nk_mix(nk_mix(nk_mix(nk_mix(0x811c9dc5u, 0x4e01), s), v.lit), x), y), w * 4096 + h) | 1u;
+    side_kept(c, &g_nk_next, key, &v, s, x, y, w, h, next_fn);
+}
+/* THE BAKE TASK's slice (between frames, under the render lock): one step of an ordered picture. Reads only the order - a
+   copy of the view the frame drew from - never the tank. Returns the step done (1 drawn dark, 2 runs, 3 drawn bright,
+   4 compared), 0 none. t: unused (the order is all) */
+int render_side_keep_bake_slice(const tank_t *t) {
+    (void)t;
+    side_keep_t *ks[2] = { &g_nk_tools, &g_nk_next };
+    const nk_fn_t fns[2] = { tools_fn, next_fn };
+    for (int i = 0; i < 2; i++) {
+        side_keep_t *k = ks[i];
+        if (!k->want) continue;
+        if (g_rframe < g_nk_block) { k->want = 0; continue; }
+        if (k->key != k->want) { if (!nk_begin(k, k->want, &k->want_view, k->want_s, k->want_x, k->want_y, k->want_w, k->want_h)) { k->want = 0; continue; } }
+        const int step = nk_step(k, fns[i]);
+        if (k->refused || k->stage == NK_CHECKED) k->want = 0;
+        if (step) return step;
+    }
+    return 0;
+}
+#endif
 /* the tile under (x, y), with slop for small fingers: each tile's share of the box out to the half gaps, the box's outer
    sides widened (RENDER_CARD_HIT_SIDE, 16 on the far side), and the bottom row (the column's last tile) down to the bezel -
    fingers aiming at a button by the foot land low. The pendant's column stops at the card's own slop on its right. */
@@ -12821,6 +13352,20 @@ void render_rect_blend(uint16_t *fb, int stride, int x, int y, int w, int h, uin
     ctx_t c = ctx_page(fb, stride); src_t s = src_color(rgb, 1.0f);
     for (int yy = y; yy < y + h; yy++) span(&c, x, x + w - 1, yy, &s, alpha);
 }
+#if PT_UPD_HINT_SHOW
+/* THE UPDATE HINT'S MARK (0.4.5, prepared, not approved: upd_hint.h): a white disc in a dark ring with a dark arrow
+   pointing up - a shape and a contrast, read the same by every eye (never a color alone). r: the disc's radius */
+static void hint_mark(ctx_t *c, int cx, int cy, int r) {
+    for (int dy = -r; dy <= r; dy++) { const int w = (int)sqrtf((float)(r * r - dy * dy)); rect_fill(c, cx - w, cy + dy, 2 * w + 1, 1, 0x0b1e24); }
+    const int ri = r - (r >= 9 ? 3 : 2);
+    for (int dy = -ri; dy <= ri; dy++) { const int w = (int)sqrtf((float)(ri * ri - dy * dy)); rect_fill(c, cx - w, cy + dy, 2 * w + 1, 1, 0xffffff); }
+    const int hh = ri * 5 / 8, top = cy - ri * 3 / 4, sw = ri / 3 > 1 ? ri / 3 : 2;   /* the head, then the stem */
+    for (int k = 0; k <= hh; k++) rect_fill(c, cx - k, top + k, 2 * k + 1, 1, 0x0b1e24);
+    rect_fill(c, cx - sw / 2, top + hh, sw + (sw & 1 ? 0 : 1), cy + ri * 3 / 4 - (top + hh), 0x0b1e24);
+}
+void render_hint_mark(uint16_t *fb, int stride, int cx, int cy, int r) { ctx_t c = ctx_page(fb, stride); hint_mark(&c, cx, cy, r); }
+uint32_t net_port_hint_offer(void);                         /* (update.h: render.c does not include it) */
+#endif
 void render_ring(uint16_t *fb, int stride, float cx, float cy, float r, uint32_t rgb) {
     ctx_t c = ctx_page(fb, stride); ring(&c, cx, cy, r, rgb);
 }
@@ -13301,6 +13846,15 @@ void render_evo_bands(const tank_t *t, uint16_t *fb, int stride, double clock, c
         for (int k = 0; k < 3; k++) if (pg->state[k] != EVP_CLOSED) evo_tile(&c, f, k, pg, clock);   /* (each tile fills itself first) */
     if (evo_asked(pg) && !pg->away) evo_yes(&c, pg->hold);   /* (the button whole: it covers its box) */
 }
+bool render_notice_hit(float x, float y) {
+    const notice_t *n = notice_current();
+    if (!n) return false;
+#ifdef TANK_P4
+    if (note2x(n->kind)) return x >= NOTE2X_X0 && x < NOTE2X_X0 + 2 * MSP_MODAL_W && y >= NOTE2X_Y0 && y < NOTE2X_Y0 + 2 * MSP_MODAL_H;
+#endif
+    x -= PAGE_X; y -= PAGE_Y;
+    return x >= MSP_MODAL_X && x < MSP_MODAL_X + MSP_MODAL_W && y >= MSP_MODAL_Y && y < MSP_MODAL_Y + MSP_MODAL_H;
+}
 int render_notice_evolve_tap(const tank_t *t, float x, float y) {
     const notice_t *n = notice_current();
     if (!n || n->kind != NOTICE_EVOLVE || n->fish < 0 || n->fish >= t->n_fish || !tank_evo_ready(&t->fish[n->fish]) || t->fish[n->fish].away) return -1;
@@ -13449,6 +14003,8 @@ int render_reset_hit(float x, float y) {
     }
     return RESET_BTN_NONE;
 }
+static bool (*s_erase_gate)(void);              /* (0.4.5 audit) render_reset_set_erase_gate */
+void render_reset_set_erase_gate(bool (*refuse)(void)) { s_erase_gate = refuse; }
 int render_reset_tap(float px, float py, float lx, float ly) {
     if (s_rp.page == RESET_PG_ERASING) {            /* armed (the real one): nothing answers. Staged by name with no erase behind it
                                                        (the director's `reset erasing`): any tap takes it down */
@@ -13460,7 +14016,10 @@ int render_reset_tap(float px, float py, float lx, float ly) {
     switch (s_rp.page) {
     case RESET_PG_CHOOSE:
         if (b == RESET_BTN_TANK)  { s_rp.page = RESET_PG_TANK; return RESET_EV_PAGE; }
-        if (b == RESET_BTN_ERASE) { s_rp.page = RESET_PG_ERASE; s_rp.wifi = false; return RESET_EV_PAGE; }   /* (the box: unticked every time) */
+        if (b == RESET_BTN_ERASE) {
+            if (s_erase_gate && s_erase_gate()) { render_reset_close(); return RESET_ANS_NO; }   /* (0.4.5 audit) not now (the big screens: the radio
+                                                       chip's update) - said at this step, not after the whole 3 s hold; RESET THIS TANK stays */
+            s_rp.page = RESET_PG_ERASE; s_rp.wifi = false; return RESET_EV_PAGE; }   /* (the box: unticked every time) */
         break;
     case RESET_PG_TANK:
         if (b == RESET_BTN_YES) { render_reset_close(); return RESET_ANS_TANK; }
@@ -13812,7 +14371,14 @@ static const char *const BADGE_WORDS[LINK_BADGES];   /* (the passport's, below) 
 static void gm_open(const tank_t *t, int fish);      /* the GIVE modal, below */
 static bool gm_door_ok(const tank_t *t, int fish, int e);   /* (SLB-3, below) */
 #define GIVE_WHY_OLD "THEIR TANK NEEDS AN UPDATE"   /* (SLB-3: GIVE to an older tank; the gift step's GIFT_SAID_OLD) */
+#ifdef PT_SIM_SWITCHES
+static int g_dbg_give = -1;                       /* (the sim's --selftest-side-keep: GIVE's tile in each of its looks) */
+void render_debug_give_look(int look) { g_dbg_give = look; }
+#endif
 static int give_look(const tank_t *t, int fish) {
+#ifdef PT_SIM_SWITCHES
+    if (g_dbg_give >= 0 && fish >= 0 && fish < t->n_fish) return g_dbg_give;
+#endif
     const gift_book_t *g = gift_of(t);
     if (!g || fish < 0 || fish >= t->n_fish) return GV_HIDDEN;
     uint32_t uid = t->fish[fish].uid;
@@ -14662,6 +15228,7 @@ static uint32_t locked_rgb(uint16_t v) {
          | (uint32_t)(20 + (0x45 * k >> 8));
 }
 static void blit_icon_locked(ctx_t *c, int x, int y, const icon_t *ic) {
+    ICON_USE(ic);
     for (int j = 0; j < ic->h; j++)
         for (int i = 0; i < ic->w; i++) {
             uint16_t v; uint8_t a; icon_at(ic, j * ic->w + i, &v, &a);
@@ -14680,6 +15247,7 @@ static void blit_icon4(ctx_t *c, int x, int y, const icon4_t *ic, bool lit) {
 }
 /* the same art at an integer scale (the detail modal), lit or as the silhouette */
 static void blit_icon_scaled(ctx_t *c, int x, int y, const icon_t *ic, int s, bool lit) {
+    ICON_USE(ic);
     for (int j = 0; j < ic->h; j++)
         for (int i = 0; i < ic->w; i++) {
             uint16_t v; uint8_t a; icon_at(ic, j * ic->w + i, &v, &a);
@@ -14889,7 +15457,12 @@ static unsigned g_rframe, g_ms_frame, g_ms_run0;            /* the frame count, 
 static int g_ms_kept_n, g_ms_whole_n, g_ms_why[MS_WHY_N];    /* frames kept, drawn whole, and why whole (render.h MS_WHY_*) */
 static bool g_ms_whole_dbg;                                   /* the selftest's reference: drawn whole, nothing kept or counted */
 static void rp_bake_idle(void);
-void render_frame_begin(void) { g_rframe++; bake_idle(); rp_bake_idle(); }
+void render_frame_begin(void) {
+    g_rframe++; bake_idle(); rp_bake_idle();
+#if defined(TANK_P4) && RENDER_CARD2X
+    nk_idle();                                         /* (THE CARD'S NEIGHBOURS KEPT: given back as the bakes are) */
+#endif
+}
 void render_milestones_counts(int *kept, int *whole, int why[MS_WHY_N]) { *kept = g_ms_kept_n; *whole = g_ms_whole_n; if (why) memcpy(why, g_ms_why, sizeof g_ms_why); }
 void render_debug_page_whole(bool on) { g_ms_whole_dbg = on; }
 void render_debug_ref_quiet(bool on) { g_ms_in = on; }   /* (a test's reference drawn between frames: not a draw from other hands) */
@@ -15917,6 +16490,18 @@ void render_notice(const tank_t *t, uint16_t *fb, int stride, int kind, int fish
     rect_edge(&c, X, Y, W, H, MSP_TEAL); rect_edge(&c, X + 1, Y + 1, W - 2, H - 2, 0x1c2f36);
     char title[FISH_NAME_MAX + 16] = "THE TANK", caption[40] = "";
     const char *caption2 = NULL;                              /* a second line: the title and both move up */
+#ifdef TANK_P4
+    if (kind == NOTICE_RADIO_NOT_YET) {   /* (0.4.5) update.c's approved NOT YET words, broken for the card's width (no new words) */
+        static const char *const L[4] = { "THE RADIO CHIP NEEDS", "ITS UPDATE. LEAVE THE", "TANK SWIMMING A FEW", "MINUTES, THEN TRY AGAIN." };
+        draw_text(&c, X + (W - text_w("NOT YET", 3)) / 2, Y + 20, 3, 0xffffff, "NOT YET");
+        for (int i = 0; i < 4; i++) draw_text(&c, X + (W - text_w(L[i], 2)) / 2, Y + 58 + i * 22, 2, MSP_TEAL, L[i]);
+        if (frac_left < 0) frac_left = 0;
+        if (frac_left > 1) frac_left = 1;
+        rect_fill(&c, X + 2, Y + H - 4, (int)((W - 4) * frac_left), 2, 0x1c2f36);
+        if (note2x(kind)) card_2x(fb, stride);
+        return;
+    }
+#endif
     const char *evo_line2 = NULL;                             /* (0.4.3) the paragon's part, under the caption: nothing moves */
     const icon_t *ic = NULL;
     const fish_t *f = fish >= 0 && fish < t->n_fish ? &t->fish[fish] : NULL;
@@ -16346,6 +16931,9 @@ static void shop_fry_modal(ctx_t *c, const tank_t *t, uint16_t *fb, int stride) 
  * sells it (so a SELL is an informed one). NULL = nothing to say. */
 static const char *shelf_line(const tank_t *t, int item, char *out, size_t n) {
     bool shelved = (t->sd_shelved & SD_ITEMS[item].bit) != 0;
+    if (!shelved && tank_decor_locked(t, item)) return "LOCKED IN PLACE";   /* (0.4.5 audit) first, the season's piece too: in the tank and
+                                                                   locked, a hold on it opens nothing - that is what the keeper needs to
+                                                                   know here. The season's line stays for the shelf and when unlocked */
     if (item == 8 && !SD_PUMPKIN_IN_SHOP) return "NOT IN THE SHOP NOW";
     if (item == 12 && !SD_TREE_IN_SHOP) return "NOT IN THE SHOP NOW";
     if (!shelved) return tank_decor_locked(t, item) ? "LOCKED IN PLACE" : NULL;   /* (0.3.9: why a hold on it opens nothing; MOVE is the way to its page) */
@@ -16354,6 +16942,9 @@ static const char *shelf_line(const tank_t *t, int item, char *out, size_t n) {
     if (item == 0) return "GROWING";
     return NULL;
 }
+#ifdef PT_SIM_SWITCHES
+const char *render_shop_shelf_line(const tank_t *t, int item, char *out, size_t n) { return shelf_line(t, item, out, n); }   /* (the selftests) */
+#endif
 /* the shelf's little tanks (0.3.9, Strato: "represented inside a small
  * dedicated tank for each living decoration that is shelved"). A living piece
  * on the shelf (the plant, the coral, the cluster) is painted AS IT IS - its
@@ -16688,7 +17279,8 @@ void render_shop(const tank_t *t, uint16_t *fb, int stride) {
         if (shelved) shelf_slot(&c, X + (W - 64) / 2, Y + 14, t, g_shp_modal, 2);   /* over the icon: the piece as it is on the shelf */
         const char *state = shelved ? "ON THE SHELF" : "IN THE TANK";
         draw_text(&c, X + (W - text_w(state, 2)) / 2, Y + 164, 2, MSP_TEAL, state);
-        if (shelf_line(t, g_shp_modal, sub, sizeof sub)) draw_text(&c, X + (W - text_w(sub, 2)) / 2, Y + 184, 2, MSP_QUIET, sub);
+        const char *line = shelf_line(t, g_shp_modal, sub, sizeof sub);   /* a literal, or sub */
+        if (line) draw_text(&c, X + (W - text_w(line, 2)) / 2, Y + 184, 2, MSP_QUIET, line);
         button(&c, SHP_TWO_X0, by, MSP_HOW_W, MSP_HOW_H, 0x1c2f36, MSP_TEAL, shelved ? "PLACE" : "MOVE", 2);
         if (!shelved) button(&c, SHP_TWO_X1, by, MSP_HOW_W, MSP_HOW_H, 0x1c2f36, MSP_TEAL, "SHELVE", 2);
         else if (g_shp_sell_armed) { snprintf(sub, sizeof sub, "+%d OK?", progression_sell_value_of(t, g_shp_modal));
@@ -17080,6 +17672,9 @@ void render_settings(const tank_t *t, uint16_t *fb, int stride, int bright_pct, 
             int x, y, w, h; render_settings_box(SET_BOX_UPDATES + i, &x, &y, &w, &h);
             fs_button(&c, x, y);
             blit_icon(&c, x + (w - NAV[i]->w) / 2, y + (h - NAV[i]->h) / 2, NAV[i], 255);
+#if PT_UPD_HINT_SHOW
+            if (i == 0 && net_port_hint_offer()) hint_mark(&c, x + w - 4, y + 4, 10);   /* (0.4.5, placement 3) on the square's corner */
+#endif
         }
     }
 }

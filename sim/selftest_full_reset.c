@@ -221,6 +221,8 @@ static bool btn_at(int btn, float *ox, float *oy) {   /* the middle of a button'
     *ox = (float)(sx / n); *oy = (float)(sy / n);
     return render_reset_hit(*ox, *oy) == btn;
 }
+static int s_gate_asked; static bool s_gate_no;     /* (0.4.5 audit) the platform's ERASE EVERYTHING gate, as main.c's NOT YET */
+static bool gate(void) { s_gate_asked++; return s_gate_no; }
 static int tap_btn(int btn) { float x, y; if (!btn_at(btn, &x, &y)) return -99; return render_reset_tap(x, y, x, y); }
 static int pages_drawn(void) {
     static const uint8_t WANT[7] = { 0, 1u << RESET_BTN_BACK | 1u << RESET_BTN_TANK | 1u << RESET_BTN_ERASE, 1u << RESET_BTN_BACK | 1u << RESET_BTN_YES,
@@ -384,6 +386,25 @@ static int pages_work(void) {
     if (tap_btn(RESET_BTN_TANK) != RESET_EV_PAGE || render_reset_page() != RESET_PG_TANK) FR_FAIL("the choice: RESET THIS TANK did not bring its page (%d)", render_reset_page());
     if (render_reset_hold(true, 0, 0, 0, 0, 10) || render_reset_page() != RESET_PG_TANK) FR_FAIL("RESET THIS TANK?: a 10 s hold answered");
     if (tap_btn(RESET_BTN_YES) != RESET_ANS_TANK || render_reset_page() != RESET_PG_NONE) FR_FAIL("RESET THIS TANK?: YES did not answer");
+    /* (0.4.5 audit, the pages fix 4) THE GATE AT ERASE EVERYTHING'S STEP: the big screens refuse it while the radio chip's update
+       runs (main.c erase_gate, NOT YET) - asked as it is tapped on START OVER, not after its pages and the whole 3 s hold. Refused:
+       the prompt closes, NO (everything kept), asked once. RESET THIS TANK under the same refusal: its page and YES, the gate
+       never asked. Allowed: its page as before. The boards without a gate: as before */
+    render_reset_set_erase_gate(gate); s_gate_no = true; s_gate_asked = 0;
+    render_reset_open(RESET_PG_CHOOSE);
+    {   const int r = tap_btn(RESET_BTN_ERASE);
+        if (r != RESET_ANS_NO || render_reset_page() != RESET_PG_NONE || s_gate_asked != 1)
+            FR_FAIL("the gate refusing: ERASE EVERYTHING gave %d, page %d, asked %d (want NO, the prompt closed, asked once)", r, render_reset_page(), s_gate_asked); }
+    render_reset_open(RESET_PG_CHOOSE);
+    if (tap_btn(RESET_BTN_TANK) != RESET_EV_PAGE || tap_btn(RESET_BTN_YES) != RESET_ANS_TANK || s_gate_asked != 1)
+        FR_FAIL("the gate refusing: RESET THIS TANK did not go through untouched (gate asked %d)", s_gate_asked);
+    s_gate_no = false;
+    render_reset_open(RESET_PG_CHOOSE);
+    if (tap_btn(RESET_BTN_ERASE) != RESET_EV_PAGE || render_reset_page() != RESET_PG_ERASE || s_gate_asked != 2)
+        FR_FAIL("the gate allowing: ERASE EVERYTHING did not bring its page (page %d, asked %d)", render_reset_page(), s_gate_asked);
+    if (tap_btn(RESET_BTN_BACK) != RESET_EV_PAGE || render_reset_page() != RESET_PG_CHOOSE) FR_FAIL("the gate allowing: BACK from its page");
+    render_reset_close(); render_reset_set_erase_gate(NULL);
+    printf("full-reset: ERASE EVERYTHING refused at its step (the prompt closed, asked once); RESET THIS TANK untouched by the refusal; allowed: its page\n");
     /* ERASE EVERYTHING: the choice, its page (the box unticked), NEXT, the hold */
     render_reset_open(RESET_PG_CHOOSE);
     {   float x, y; btn_at(RESET_BTN_ERASE, &x, &y);

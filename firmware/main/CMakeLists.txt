@@ -1,5 +1,5 @@
 set(SRCS main.c director.c brightness.c batlog.c codec_port.c advisor_llm_esp.c battery_port_axp2101.c imu_port_qmi8658.c
-         update_mode.c model_trailer.c link_dev.c)
+         update_mode.c model_trailer.c link_dev.c err_number.c)
 if(NOT CONFIG_POCKET_TANK_P4)   # THE BLACK BOX and THE I2C BUS GUARD (0.4.3): the pocket boards only. The big screens have never run them (blackbox.h)
     list(APPEND SRCS blackbox.c blackbox_ring.c i2c_guard.c)
 else()                           # (0.4.4) the big screens: the breadcrumb alone, in RTC memory (blackbox_p4.c)
@@ -72,13 +72,14 @@ endif()
 # references it - the download reads it back from flash - so it is kept by name
 # or --gc-sections drops it (ESP-IDF's "custom structure" recipe, app_image_format)
 target_link_libraries(${COMPONENT_LIB} INTERFACE "-u pt_board_marker")
+# THE ERROR NAMES' NUMBERS (0.4.5, app room move 2b): no error-name table in any image; esp_err_to_name answers with the
+# code's number (err_number.c), for ESP-IDF's callers too
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_err_to_name")
 if(CONFIG_POCKET_TANK_RADIO_HOSTED)   # (0.4.3, 11-23) the hosted stack's big DMA buffers in PSRAM, not internal RAM (radio_mem.h)
     target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=eh_host_port_dma_alloc_aligned" "-Wl,--wrap=eh_host_port_dma_alloc")
-    # (0.4.4, docs/home-wifi-0.4.4.md) lwIP's start-up hands its sockets to the VFS whether or not anything uses them, and
-    # that one call links the whole socket layer (~12 KB the 10.1's slot has not got). Nothing on a big screen opens a
-    # socket (the time question is lwIP's raw UDP, net_port_esp.c): the call is a no-op there, and the layer stays out.
-    # TAKE IT OUT before anything on a big screen opens a socket (the update check's HTTPS, stage 2).
-    target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_vfs_lwip_sockets_register")
+    # (0.4.4) lwIP's sockets were kept out of the radio image (a --wrap of esp_vfs_lwip_sockets_register). (0.4.5) TAKEN OUT:
+    # the update check and the download over Wi-Fi (docs/home-wifi-0.4.4.md section 12) are esp-tls over a socket, and its
+    # select() reaches lwIP through the VFS. The time question and the update hint stay on lwIP's raw UDP.
 endif()
 # THE BLACK BOX and THE I2C BUS GUARD (0.4.3, blackbox.h / i2c_guard.h): the panic handler and the I2C master driver's
 # transaction calls wrapped (ESP-IDF build system, "wrapping functions"): the panic leaves its record, and every
@@ -96,3 +97,6 @@ if(NOT CONFIG_POCKET_TANK_P4 AND PT_I2C_FAULT)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE PT_I2C_FAULT=1)
     message(WARNING "pocket-tank: PT_I2C_FAULT=1 - director i2cfault built in (a bench build, not for release)")
 endif()
+# (0.4.5, app room move 7) the touch port - the chip's read and the tap router: which page a tap belongs to - for size on
+# every image: it runs once a frame but waits on I2C, and its own work is a few branches (docs app-space-0.4.5.md)
+set_source_files_properties(touch_port_ft3168.c PROPERTIES COMPILE_OPTIONS "-Os")

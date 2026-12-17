@@ -2749,7 +2749,9 @@ void tank_floor_stand(tank_t *t, uint32_t bit) {
 #define SH_STAY_MAX     140.0f
 #define SH_POST_STAY_MIN 60.0f    /* on a decoration */
 #define SH_POST_STAY_MAX 180.0f
-#define SH_TREE_P       0.4f      /* the tree's star taken this share of the picks it is free for (sh_pick: ~2 holds in 7) */
+#define SH_TREE_P       0.4f      /* (0.4.4) the tree's star taken this share of the picks it is free for (sh_pick: ~2 holds in 7) */
+#define SH_PIECE_P      SH_TREE_P /* THE PIECES' SHARE (0.4.5, sh_pick): one piece free to take - the tree's 0.4.4 share, whichever piece */
+#define SH_PIECES_P     0.5f      /* ... two or more: this share of the picks, spread evenly over them (the blades keep the rest) */
 #define SH_SAND_STAY_MIN 50.0f    /* resting on the bottom, before it lifts off to look again */
 #define SH_SAND_STAY_MAX 110.0f
 #define SH_LINGER_S     3.0f
@@ -2955,11 +2957,104 @@ static int sh_posts(const tank_t *t, sh_cand_t *out, int max) {
     #undef POST
     return n;
 }
+/* THE SEAHORSE IN SIGHT (0.4.5 release audit, reviewer E): a hold is offered only where enough of the seahorse shows to see and
+   tap. On a post it is drawn right before that piece (THE PIECE'S STACK), so every piece ranked over that piece (tank_decor_above)
+   stands before it: the coral and the castle's towers behind a volcano, the reef cluster behind the castle - with the pieces' share
+   it held those 9 to 22% of the time on the 1.8, a minute or three each, off the glass and out of a finger's reach. The pieces'
+   top outlines (piece_tops.h, generated from render.c's drawings by the sim's --sh-tops) say what stands where: the body, five
+   points up from the coil (SH_SEEN_DY), is in sight when the point a tap lands on (SH_BODY_UP) and at least three of the five
+   are clear of every piece before it. Nothing else changes: the castle's own front row over its rear tower is the hold's own */
+#include "piece_tops.h"
+#define SH_CROWN_PX 26.0f                                                 /* (the reef cluster's crown at full bloom, above its outline) */
+#ifndef ESP_PLATFORM
+static bool g_sh_seen_old;                                                /* (the sim: every post offered, as 8e03d6fd had it - the control) */
+void tank_debug_sh_seen_old(bool on) { g_sh_seen_old = on; }
+#else
+#define g_sh_seen_old false
+#endif
+static bool g_sh_share_old_fwd(void);                                     /* (below: 0.4.4's rule offers every post as it did) */
+static float piece_top(const tank_t *t, int item, float x) {             /* the top of piece item's silhouette over x (its floor line: nothing) */
+    const uint8_t *h; int n, x0; float sz = 1, pad = 0;
+    switch (item) {
+        case 2: { const int st = tank_castle_stage(t);
+                  if (st == 1) { h = PT_castle_1; n = (int)sizeof PT_castle_1; x0 = PT_castle_1_X0; }
+                  else if (st == 2) { h = PT_castle_2; n = (int)sizeof PT_castle_2; x0 = PT_castle_2_X0; }
+                  else { h = PT_castle_3; n = (int)sizeof PT_castle_3; x0 = PT_castle_3_X0; } } break;
+        case 3: h = PT_coral; n = (int)sizeof PT_coral; x0 = PT_coral_X0; break;      /* (grown: a young coral is smaller - over-covers, never under) */
+        case 4: { float g = t->cluster_growth <= 0 ? 1 : t->cluster_growth > 1 ? 1 : t->cluster_growth; sz = CLUSTER_SIZE_MIN + (1.0f - CLUSTER_SIZE_MIN) * g;
+                  const float gr = tank_cluster_growth(t);                    /* its CROWN (growth past 1, render.c draw_cluster_crown): tentacles
+                                                                                 over the tubes and tips, drawn each frame - not in the bake, so not
+                                                                                 in the table; up to SH_CROWN_PX over its whole top, by the bloom */
+                  pad = gr > 1 && tank_decor_z(t, 4) == DECOR_Z_FRONT ? SH_CROWN_PX * fminf(1, (gr - 1) / (CLUSTER_FULL - 1)) : 0; }   /* (IN FRONT:
+                                                                                 a crown BEHIND is drawn under the seahorse in the back lane) */
+                h = PT_reef; n = (int)sizeof PT_reef; x0 = PT_reef_X0; break;
+        case 8: h = PT_pumpkin; n = (int)sizeof PT_pumpkin; x0 = PT_pumpkin_X0; break;
+        case 9: h = PT_volcano; n = (int)sizeof PT_volcano; x0 = PT_volcano_X0; break;
+        case 12: h = PT_tree; n = (int)sizeof PT_tree; x0 = PT_tree_X0; break;
+        default: return tank_decor_fy(t, item);
+    }
+    const float fy = tank_decor_fy(t, item), dx = (x - tank_decor_x(t, item)) / sz;
+    const int i = (int)floorf((dx - (float)x0) * 0.5f);
+    return i < 0 || i >= n || !h[i] ? fy : fy - h[i] * sz - pad;
+}
+#define SH_SEEN_N 5
+static const float SH_SEEN_DY[SH_SEEN_N] = { 6, 12, SH_BODY_UP, 24, 30 };
+static const int SH_OVER_P[6] = { 2, 3, 4, 8, 9, 12 };                   /* (the pieces that can stand before it) */
+static bool sh_body_seen(const tank_t *t, const int *over, int no, float x, float y) {
+    if (!no) return true;
+    int clear = 0;
+    for (int d = 0; d < SH_SEEN_N; d++) {
+        const float py = y - SH_SEEN_DY[d]; bool hid = false;
+        for (int k = 0; k < no && !hid; k++) hid = py > piece_top(t, over[k], x);
+        if (SH_SEEN_DY[d] == SH_BODY_UP)                              /* (where a tap lands: SH_TAP's centre, 4 px toward its snout,
+                                                                         clear whichever way it faces) */
+            for (int k = 0; k < no && !hid; k++) hid = py > piece_top(t, over[k], x - 4) || py > piece_top(t, over[k], x + 4);
+        if (!hid) clear++;
+        else if (SH_SEEN_DY[d] == SH_BODY_UP) return false;
+    }
+    return clear >= 3;
+}
+static bool sh_post_seen(const tank_t *t, int item, float x, float y) {   /* on a post: the pieces ranked over that piece */
+    int over[6], no = 0;
+    for (int k = 0; k < 6; k++) if (SH_OVER_P[k] != item && tank_decor_in(t, SH_OVER_P[k]) && tank_decor_above(t, SH_OVER_P[k], item)) over[no++] = SH_OVER_P[k];
+    return sh_body_seen(t, over, no, x, y);
+}
+/* ... and on a frond (THE BED'S STACK, render.c veg_skip_for: every piece IN FRONT of a bed BEHIND - the seagrass always is -, and
+   for the sword plant the pieces at its depth ranked above it): with the plant behind the volcano it held a hidden leaf for minutes,
+   as on a post (the share takes the leaves now; 0.4.4 put it there on a load); and a seagrass blade behind a volcano IN FRONT is as
+   hidden - it went there after the leaf, and sat out its stay. No piece IN FRONT, nothing to ask */
+static bool sh_leaf_seen(const tank_t *t, int b, int i) {
+    if (g_sh_seen_old || g_sh_share_old_fwd()) return true;
+    const int bz = tank_bed_z(t, b); int over[6], no = 0;
+    for (int k = 0; k < 6; k++) {
+        const int it = SH_OVER_P[k];
+        if (!tank_decor_in(t, it)) continue;
+        const int z = tank_decor_z(t, it);
+        if ((z == DECOR_Z_FRONT && bz != DECOR_Z_FRONT) || (b == 3 && z == bz && tank_decor_above(t, it, 0))) over[no++] = it;
+    }
+    if (!no) return true;
+    float x, y; sh_grip(t, b, i, &x, &y);
+    return sh_body_seen(t, over, no, x, y);
+}
+static bool sh_frond_offered(const tank_t *t, int b, int i) { return sh_frond_ok(t, b, i) && sh_leaf_seen(t, b, i); }
+/* the posts it may take: in sight (all of them under the old rules) */
+static int sh_posts_seen(const tank_t *t, sh_cand_t *out, int max) {
+    int n = sh_posts(t, out, max);
+    if (g_sh_seen_old || g_sh_share_old_fwd()) return n;
+    int m = 0;
+    for (int i = 0; i < n; i++) if (sh_post_seen(t, out[i].item, out[i].x, out[i].y)) out[m++] = out[i];
+    return m;
+}
+#ifndef ESP_PLATFORM
+bool  tank_debug_sh_post_seen(const tank_t *t, int item, float x, float y) { return sh_post_seen(t, item, x, y); }
+bool  tank_debug_sh_leaf_seen(const tank_t *t, int b, int i) { const bool o = g_sh_seen_old; g_sh_seen_old = false; const bool r = sh_leaf_seen(t, b, i); g_sh_seen_old = o; return r; }
+float tank_debug_piece_top(const tank_t *t, int item, float x) { return piece_top(t, item, x); }
+#endif
 /* is what it holds still there? (a piece or plant the keeper moved to another
  * depth under it keeps it: it goes with it to that lane) */
 static bool sh_hold_ok(tank_t *t) {
     if (t->sh_akind == SH_ANCHOR_BLADE) {
-        if (!sh_frond_ok(t, t->sh_bed, t->sh_frond)) return false;
+        if (!sh_frond_offered(t, t->sh_bed, t->sh_frond)) return false;   /* (a leaf a piece came over: it lets go, as off a post) */
         t->sh_front_want = sh_frond_front(t, t->sh_bed, t->sh_frond);   /* (the keeper moved its plant: coiled on it, it goes with it at once;
                                                                        on its way, as THE LANE allows - seahorse_depth) */
         if (t->sh_mode == SH_PERCH) t->sh_front = t->sh_front_want;
@@ -2968,7 +3063,10 @@ static bool sh_hold_ok(tank_t *t) {
     if (t->sh_akind == SH_ANCHOR_POST) {
         sh_cand_t c[SH_POSTS_MAX]; int n = sh_posts(t, c, SH_POSTS_MAX);
         for (int i = 0; i < n; i++)
-            if (c[i].item == t->sh_aitem && fabsf(c[i].x - t->sh_ax) < 0.01f && fabsf(c[i].y - t->sh_ay) < 0.01f) { t->sh_front_want = c[i].front != 0; if (t->sh_mode == SH_PERCH) t->sh_front = t->sh_front_want; return true; }
+            if (c[i].item == t->sh_aitem && fabsf(c[i].x - t->sh_ax) < 0.01f && fabsf(c[i].y - t->sh_ay) < 0.01f) {
+                if (!g_sh_seen_old && !g_sh_share_old_fwd() && !sh_post_seen(t, c[i].item, c[i].x, c[i].y)) return false;   /* (a piece put, bought or
+                                                                              grown over it: it lets go - out from under that piece as it came, in its stack until clear) */
+                t->sh_front_want = c[i].front != 0; if (t->sh_mode == SH_PERCH) t->sh_front = t->sh_front_want; return true; }
         return false;
     }
     return t->sh_akind == SH_ANCHOR_SAND;
@@ -2989,28 +3087,92 @@ static void sh_take(tank_t *t, const sh_cand_t *c) {
  * The sand only when there is nothing else. Never the one it is on. */
 static bool g_sh_placing;                                                 /* (tank_seahorse_place: sh_pick's topper draw sits a placement out) */
 #ifndef ESP_PLATFORM
-static long g_sh_tree_draws;                                             /* (the sim: how often sh_pick drew for the tree - --selftest-tree K) */
+static long g_sh_tree_draws;                                             /* (the sim: how often sh_pick's draw had the tree among the
+                                                                            pieces free - --selftest-tree K; at SH_PIECE_P alone, else its even split of SH_PIECES_P) */
 long tank_debug_sh_tree_draws(void) { return g_sh_tree_draws; }
+static long g_sh_post_draws;                                             /* (the sim: how often sh_pick drew for the pieces - --selftest-sh-share C) */
+long tank_debug_sh_post_draws(void) { return g_sh_post_draws; }
+static bool g_sh_share_old;                                              /* (the sim: 0.4.4's rule, the tree's draw alone - --sh-share's before column, the control) */
+void tank_debug_sh_share_old(bool on) { g_sh_share_old = on; }
+#else
+#define g_sh_share_old false
 #endif
+static bool g_sh_share_old_fwd(void) { return g_sh_share_old; }
+/* ONE PIECE AT A TIME (0.4.5): is there a grass blade to take - a frond of a grass bed (not the sword plant's
+ * leaves) tall enough, not the one it is on? No random number taken. (int-045 12-02: the skips below once asked
+ * whether anything had been scored yet, so with the grass cut low a piece's own first post stopped its others) */
+static __attribute__((noinline)) bool sh_blade_free(const tank_t *t) {
+    for (int b = 0; b < tank_veg_beds(t); b++) {
+        if (tank_veg_kind(t, b) == VEG_KIND_SWORD) continue;
+        float bx0; int n; veg_bed_base(t, b, &bx0, &n);
+        for (int i = 0; i < n; i++)
+            if (sh_frond_offered(t, b, i) && !(t->sh_akind == SH_ANCHOR_BLADE && b == t->sh_bed && i == t->sh_frond)) return true;   /* (in sight) */
+    }
+    return false;
+}
 static bool sh_pick(tank_t *t, float from_x, float from_y) {
     sh_cand_t best = { 0, 0, -1, -1, -1, 0, 0, 0 }; bool have = false; float bs = 0;
+    enum { SHP_LEAF, SHP_CASTLE, SHP_CORAL, SHP_REEF, SHP_VOLCANO, SHP_TREE, SHP_N };   /* THE PIECES' SHARE: each piece's best-scored hold */
+    sh_cand_t pbest[SHP_N]; float pscore[SHP_N] = { 0 }; bool phave[SHP_N] = { false };
+    const bool blade = !g_sh_share_old && (t->sh_akind == SH_ANCHOR_POST || t->sh_akind == SH_ANCHOR_BLADE) && sh_blade_free(t);   /* (ONE PIECE AT A TIME) */
+    const bool off_piece = blade && (t->sh_akind == SH_ANCHOR_POST || tank_veg_kind(t, t->sh_bed) == VEG_KIND_SWORD);   /* (ONE PIECE AT A
+                                                                              TIME, 0.4.5: leaving a piece with a grass blade to take, the scoring takes the
+                                                                              grass - another piece only by the draw below. On the big screens the beds sit far
+                                                                              from the pieces and the nearest piece won: piece to piece, the grass held less
+                                                                              than any one of them (int-045 G2, p4/tab5). The pieces are still scored, for
+                                                                              the draw's best hold on each) */
     for (int b = 0; b < tank_veg_beds(t); b++) {
         float bx0; int n; veg_bed_base(t, b, &bx0, &n);
         for (int i = 0; i < n; i++) {
-            if (!sh_frond_ok(t, b, i) || (t->sh_akind == SH_ANCHOR_BLADE && b == t->sh_bed && i == t->sh_frond)) continue;
+            if (!sh_frond_offered(t, b, i) || (t->sh_akind == SH_ANCHOR_BLADE && b == t->sh_bed && i == t->sh_frond)) continue;
+            if (blade && tank_veg_kind(t, b) == VEG_KIND_SWORD && t->sh_akind == SH_ANCHOR_BLADE && b == t->sh_bed) continue;   /* (ONE PIECE AT A
+                                                                              TIME, 0.4.5: on a leaf with a grass blade to take, not the next leaf - the
+                                                                              sword plant is a piece below; the grass beds come first) */
             sh_cand_t c = { SH_ANCHOR_BLADE, sh_frond_front(t, b, i), (int8_t)b, (int8_t)i, -1, 0, 0, 1.5f };
             sh_grip(t, b, i, &c.x, &c.y);
             float score = -tank_dist(c.x, c.y, from_x, from_y) + 60 + (t->veg_h[b][i] - SH_MIN_H) * 90 + tank_randf(t, 0, 30) - (c.front != t->sh_front ? 15 : 0);
-            if (!have || score > bs) { bs = score; best = c; have = true; }
+            if ((!have || score > bs) && !(off_piece && tank_veg_kind(t, b) == VEG_KIND_SWORD)) { bs = score; best = c; have = true; }
+            if (tank_veg_kind(t, b) == VEG_KIND_SWORD && (!phave[SHP_LEAF] || score > pscore[SHP_LEAF])) { pscore[SHP_LEAF] = score; pbest[SHP_LEAF] = c; phave[SHP_LEAF] = true; }
         }
     }
-    sh_cand_t posts[SH_POSTS_MAX]; int np = sh_posts(t, posts, SH_POSTS_MAX);
+    sh_cand_t posts[SH_POSTS_MAX]; int np = sh_posts_seen(t, posts, SH_POSTS_MAX);   /* (in sight: THE SEAHORSE IN SIGHT) */
     for (int i = 0; i < np; i++) {
         if (t->sh_akind == SH_ANCHOR_POST && fabsf(posts[i].x - t->sh_ax) < 0.01f && fabsf(posts[i].y - t->sh_ay) < 0.01f) continue;
+        if (blade && t->sh_akind == SH_ANCHOR_POST && posts[i].item == t->sh_aitem) continue;   /* (ONE PIECE AT A TIME, 0.4.5: on a
+                                                                              piece with a blade to take, not its next tower or tube - the nearest; with the
+                                                                              grass cut low it goes tower to tower as ever) */
         float score = -tank_dist(posts[i].x, posts[i].y, from_x, from_y) + tank_randf(t, 0, 30) - (posts[i].front != t->sh_front ? 15 : 0);   /* a lane change a little later */
-        if (!have || score > bs) { bs = score; best = posts[i]; have = true; }
+        if ((!have || score > bs) && !off_piece) { bs = score; best = posts[i]; have = true; }
+        const int it = posts[i].item, k = it == 2 ? SHP_CASTLE : it == 3 ? SHP_CORAL : it == 4 ? SHP_REEF : it == 9 ? SHP_VOLCANO : SHP_TREE;
+        if (!phave[k] || score > pscore[k]) { pscore[k] = score; pbest[k] = posts[i]; phave[k] = true; }
     }
-    for (int i = 0; i < np; i++) {                                         /* THE TOPPER (0.4.4 audit SH-1): a blade always outscores a post, and
+    /* THE PIECES' SHARE (0.4.5, the 0.4.4 audit's SPS-12; Strato 12-01: "we'll widen the choices the seahorse can make"): the
+       topper's draw below, for every piece. A grippable blade always outscores a post and the nearest leaf wins, so in a grown
+       tank the castle, the coral, the reef cluster, the volcano and the sword plant's leaves were never taken. Now the pieces
+       free to take - in the water with a hold on them, not the one it is on (never twice running), the sword plant's leaves
+       counted as one piece - share SH_PIECE_P of the picks (one) or SH_PIECES_P (two or more), evenly, each taken at its
+       best-scored hold; the rest of the time the scoring above stands. One draw, taken only with a piece free: a tank with no
+       piece and no sword plant picks exactly as before, and a tank with the tree alone too (the same one draw at the same 0.4).
+       A placement (a load, the shelf) keeps the scoring alone */
+    if (!g_sh_share_old && !g_sh_placing) {
+        int free_k[SHP_N], nk = 0;
+        for (int k = 0; k < SHP_N; k++) {
+            if (!phave[k]) continue;
+            if (k == SHP_LEAF ? t->sh_akind == SH_ANCHOR_BLADE && tank_veg_kind(t, t->sh_bed) == VEG_KIND_SWORD
+                              : t->sh_akind == SH_ANCHOR_POST && t->sh_aitem == pbest[k].item) continue;
+            free_k[nk++] = k;
+        }
+        if (nk > 0) {
+#ifndef ESP_PLATFORM
+            g_sh_post_draws++;
+            if (phave[SHP_TREE]) for (int j = 0; j < nk; j++) if (free_k[j] == SHP_TREE) g_sh_tree_draws++;
+#endif
+            const float p = nk == 1 ? SH_PIECE_P : SH_PIECES_P, u = tank_randf(t, 0, 1);
+            if (u < p) { int j = (int)(u / p * nk); if (j >= nk) j = nk - 1; best = pbest[free_k[j]]; have = true; }
+        }
+    }
+    for (int i = 0; i < np && g_sh_share_old; i++) {                       /* (0.4.4's rule, kept for the sim's before column and control:)
+                                                                              THE TOPPER (0.4.4 audit SH-1): a blade always outscores a post, and
                                                                               the tree's spot sits in the grass - it never took the star. So a
                                                                               tree's star is taken SH_TREE_P of the times it is free to be (never
                                                                               twice running: the hold it is on is never picked), whatever won:
@@ -3042,23 +3204,23 @@ static bool sh_pick(tank_t *t, float from_x, float from_y) {
 /* anything to hold at all (a blade tall enough, a post on a piece behind)? */
 static bool sh_any_hold(const tank_t *t) {
     sh_cand_t c[SH_POSTS_MAX];
-    if (sh_posts(t, c, SH_POSTS_MAX) > 0) return true;
+    if (sh_posts_seen(t, c, SH_POSTS_MAX) > 0) return true;
     for (int b = 0; b < tank_veg_beds(t); b++) {
         float bx0; int n; veg_bed_base(t, b, &bx0, &n);
-        for (int i = 0; i < n; i++) if (sh_frond_ok(t, b, i)) return true;
+        for (int i = 0; i < n; i++) if (sh_frond_offered(t, b, i)) return true;
     }
     return false;
 }
 /* a hold other than the one it has? (its stay over, with nowhere else to go
  * it keeps the one it has rather than dropping to the sand and climbing back) */
 static bool sh_another_hold(const tank_t *t) {
-    sh_cand_t c[SH_POSTS_MAX]; int n = sh_posts(t, c, SH_POSTS_MAX);
+    sh_cand_t c[SH_POSTS_MAX]; int n = sh_posts_seen(t, c, SH_POSTS_MAX);
     for (int i = 0; i < n; i++)
         if (!(t->sh_akind == SH_ANCHOR_POST && fabsf(c[i].x - t->sh_ax) < 0.01f && fabsf(c[i].y - t->sh_ay) < 0.01f)) return true;
     for (int b = 0; b < tank_veg_beds(t); b++) {
         float bx0; int nn; veg_bed_base(t, b, &bx0, &nn);
         for (int i = 0; i < nn; i++)
-            if (sh_frond_ok(t, b, i) && !(t->sh_akind == SH_ANCHOR_BLADE && b == t->sh_bed && i == t->sh_frond)) return true;
+            if (sh_frond_offered(t, b, i) && !(t->sh_akind == SH_ANCHOR_BLADE && b == t->sh_bed && i == t->sh_frond)) return true;
     }
     return false;
 }
@@ -3415,6 +3577,12 @@ static bool shrimp_food_ok(const tank_t *t, const food_t *p) {
     if (t->shrimp_avoid_s > 0 && fabsf(p->x - t->shrimp_avoid_x) < CR_SHOO_ZONE_PX) return false;   /* ... and its neighbours: the area they were shooed from */
     return p->alive && (p->floor_s > 0 || p->y >= shrimp_canopy_y(t, p->x));
 }
+#ifndef ESP_PLATFORM
+static bool g_shr_wrap_off;                           /* (the sim's control, PT_CLOCK_WRAP_OFF: the shrimp's phase never turned back, as 0.4.4 - the boards have no switch) */
+void tank_debug_shrimp_wrap_off(bool off) { g_shr_wrap_off = off; }
+#else
+#define g_shr_wrap_off false
+#endif
 static void shrimp_tick(tank_t *t, float dt) {
     if (!tank_crit_in(t, SD_ITEM_SHRIMP)) return;
     if (t->shrimp_n < SHRIMP_START) tank_shrimp_place(t, SHRIMP_START);
@@ -3468,6 +3636,8 @@ static void shrimp_tick(tank_t *t, float dt) {
     for (int i = 0; i < n; i++) {
         shrimp_t *q = &t->shrimp[i];
         q->ph += dt; q->pecking = 0;
+        if (!g_shr_wrap_off && q->ph >= SHRIMP_PH_WRAP) q->ph -= floorf(q->ph / SHRIMP_PH_WRAP) * SHRIMP_PH_WRAP;   /* (0.4.5: a float that only grew raced from 6 days awake and
+                                                                       stopped from 12; turned back by a whole number of every cycle it drives) */
         if (q->dart > 0) {
             q->dart -= dt;
             float k = powf(0.2f, dt); q->vx *= k; q->vy *= k;
@@ -4668,7 +4838,13 @@ static void update_fish(tank_t *t, int idx, float dt) {
         int nb = tank_veg_beds(t);
         for (int b = 0; b < nb; b++) {
             float g = t->veg_growth[b];
+#ifdef TANK_P4
+            gmean += fminf(1.0f, g / g_veg_cap_scale) / nb;   /* cover calms by height against the uncut ceiling (0.4.5, Strato 12-14: the big
+                                                         screens' ceiling is a frame-rate cut, so a Home Tank grown to it calms its fish as a
+                                                         pocket tank grown to its own does; --selftest-calm-height) */
+#else
             gmean += g / nb;                          /* cover calms by real height */
+#endif
             g /= veg_cap_mean(t, b);                  /* the smother band by fullness */
             if (g > g1) { g2 = g1; g1 = g; } else if (g > g2) g2 = g;
         }

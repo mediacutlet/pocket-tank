@@ -28,6 +28,7 @@
 #define STARVE_TRUST_PER_S (1.0f / 1200.0f)   /* a point of trust per 20 min */
 #define STARVE_TRUST_FLOOR 2.0f
 #define SAVE_HEARTBEAT_S 600.0f
+#define SAVE_HEARTBEAT_SHORT_S 120.0f /* (0.4.5; 120 s: Strato 12-15, the flash wear against 60 s) the Tab5 on its battery: its key cuts the power with no save first */
 #define SAVE_MIN_GAP_S   30.0f
 
 const char *const MS_NAMES[MS_FISH_COUNT] = {
@@ -622,6 +623,7 @@ static uint8_t *s_newer;             /* a newer build's save tail, kept for ever
 static size_t   s_newer_n;
 static float s_since_save, s_dirty_since;
 static bool  s_dirty;
+static float s_heartbeat_s = SAVE_HEARTBEAT_S;   /* (0.4.5) progression_heartbeat_short: 120 s on a Tab5 on battery */
 static bool  s_ravenous;             /* begging/frenzy active until everyone's fed / give-up */
 static float s_ravenous_t;           /* seconds spent begging (dash time excluded) */
 static int   s_rav_feedings0;        /* player_feedings when the episode began (tank.ravenous_fed) */
@@ -3501,9 +3503,12 @@ void progression_tick(tank_t *t, float dt) {
 
     /* saves: coalesced event saves + heartbeat */
     s_since_save += dt; if (s_dirty) s_dirty_since += dt;
-    if (wake_seen || (s_dirty && s_since_save >= SAVE_MIN_GAP_S) || s_since_save >= SAVE_HEARTBEAT_S)
+    if (wake_seen || (s_dirty && s_since_save >= SAVE_MIN_GAP_S) || s_since_save >= s_heartbeat_s)
         progression_save(t);                 /* (wake_seen: after this tick's pay, as every save in the tick) */
 }
+
+void  progression_heartbeat_short(bool on) { s_heartbeat_s = on ? SAVE_HEARTBEAT_SHORT_S : SAVE_HEARTBEAT_S; }
+float progression_heartbeat_s(void) { return s_heartbeat_s; }
 
 bool progression_save(tank_t *t) {
     if (!s_wipe_open) return save_tank(t);

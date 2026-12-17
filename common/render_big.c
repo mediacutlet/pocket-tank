@@ -13,6 +13,97 @@
 
 /* THE BACKGROUNDS' PICTURES on the big screens (0.4.3, THE WIDE FRAME): the wide scenes themselves, at the two sizes the
    shop draws them - its pane's and its rows' (tools/bg_thumbs_big.py makes them from the 10.1's renders) */
+#ifndef PT_BGT_PACKED
+#define PT_BGT_PACKED 1               /* (0.4.5, THE APP'S ROOM) 0: the tables as they were (bg_thumbs_big.inc, 195,712 B in the image) */
+#endif
+#if PT_BGT_PACKED
+/* THE PICTURES PACKED (0.4.5, docs app-space-0.4.5.md move 1): the same tables as one raw-deflate stream (bg_thumbs_big_z.inc,
+   tools/bg_thumbs_big_z.py; ~79 KB in the image instead of ~196 KB), unpacked ONCE into PSRAM by render_bgt_warm() - at boot
+   on a board (main.c, beside the card icons: before the tank task starts, so no frame ever waits on it) - and checked against
+   BGT_RAW_HASH. Unpacked by the chip ROM's inflater on a board (tinfl: no code of ours) and by sim/pt_inflate.c in the sim.
+   If PSRAM refuses the 191 KB (or the inflater's ~11 KB of scratch), or the stream does not unpack to the hash, nothing is
+   kept and the shop draws its background rows and pane WITHOUT their pictures (the names, prices and buttons as ever); it is
+   not tried again inside a frame. --selftest-bgt-pack pins all eleven against bg_thumbs_big.inc. */
+#include "bg_thumbs_big_z.inc"
+#ifdef ESP_PLATFORM
+#include "miniz.h"                    /* (esp_rom: tinfl_decompress lives in the ROM of the P4 and the S3) */
+#include "esp_heap_caps.h"
+/* (review nit 2) the pictures' own PSRAM, not the cards' lender: a refusal is logged once by main.c with its real cause */
+static void *bgt_alloc(size_t n) { return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); }
+static void bgt_free(void *p) { heap_caps_free(p); }
+#else
+static void *bgt_alloc(size_t n) { return malloc(n); }
+static void bgt_free(void *p) { free(p); }
+#endif
+static const uint8_t *g_bgt;          /* the unpacked tables (PSRAM), or NULL */
+static int g_bgt_state;               /* 0 not tried yet, 1 unpacked and checked, -1 failed (never tried again) */
+#ifdef PT_SIM_SWITCHES
+static int g_bgt_fault;               /* the selftest's faults: 1 PSRAM refused, 2 a damaged stream */
+#endif
+static bool bgt_inflate(const uint8_t *z, size_t zn, uint8_t *out) {
+#ifdef ESP_PLATFORM
+    tinfl_decompressor *d = bgt_alloc(sizeof *d);
+    if (!d) return false;
+    tinfl_init(d);
+    size_t in_n = zn, out_n = BGT_RAW_LEN;
+    const tinfl_status s = tinfl_decompress(d, z, &in_n, out, out, &out_n, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+    bgt_free(d);
+    return s == TINFL_STATUS_DONE && out_n == BGT_RAW_LEN;
+#else
+    extern bool pt_inflate_raw(const uint8_t *in, size_t in_n, uint8_t *out, size_t out_n);
+    return pt_inflate_raw(z, zn, out, BGT_RAW_LEN);
+#endif
+}
+/* unpack the pictures now (once; the caller times it). *hash: FNV-1a of what came out (0 if nothing). true: unpacked and equal to BGT_RAW_HASH */
+bool render_bgt_warm(uint32_t *hash) {
+    if (g_bgt_state) { if (hash) *hash = g_bgt ? BGT_RAW_HASH : 0; return g_bgt_state > 0; }
+    uint8_t *out = NULL; uint32_t h = 0;
+#ifdef PT_SIM_SWITCHES
+    if (g_bgt_fault != 1)
+#endif
+    out = bgt_alloc(BGT_RAW_LEN);
+    if (out) {
+        const uint8_t *z = bgt_z; size_t zn = sizeof bgt_z;
+#ifdef PT_SIM_SWITCHES
+        static uint8_t bad[sizeof bgt_z];
+        if (g_bgt_fault == 2) { memcpy(bad, bgt_z, sizeof bad); bad[sizeof bad / 2] ^= 0x5a; bad[100] ^= 0xff; z = bad; }
+#endif
+        if (bgt_inflate(z, zn, out)) {
+            h = 0x811c9dc5u;
+            for (size_t i = 0; i < BGT_RAW_LEN; i++) h = (h ^ out[i]) * 0x01000193u;
+        }
+        if (h == BGT_RAW_HASH) { g_bgt = out; out = NULL; }
+        bgt_free(out);
+    }
+    g_bgt_state = g_bgt ? 1 : -1;
+    if (hash) *hash = h;
+    return g_bgt_state > 0;
+}
+#ifdef PT_SIM_SWITCHES
+/* (--selftest-bgt-pack) forget the unpack and arm a fault for the next warm (0 none, 1 PSRAM refused, 2 a damaged stream) */
+void render_bgt_test_reset(int fault) { bgt_free((void *)g_bgt); g_bgt = NULL; g_bgt_state = 0; g_bgt_fault = fault; }
+void render_bgt_test_fault(int fault) { g_bgt_fault = fault; }   /* (the fault alone: the state kept) */
+/* (--selftest-bgt-pack) picture bg's three parts as drawn (false: nothing to draw) */
+bool render_bgt_test_parts(int bg, const uint16_t **pal, const uint8_t **big, const uint16_t **small) {
+    if ((unsigned)bg >= BGT_PICS || !g_bgt) return false;
+    *pal = (const uint16_t *)(g_bgt + BGT_OFF[bg][0]); *big = g_bgt + BGT_OFF[bg][1]; *small = (const uint16_t *)(g_bgt + BGT_OFF[bg][2]);
+    return true;
+}
+#endif
+_Static_assert(BGT_PICS == BG_N, "one packed picture for every background");
+static void big_bg_thumb(ctx_t *c, int x, int y, int bg, bool big) {
+    if ((unsigned)bg >= BG_N) return;
+#ifndef ESP_PLATFORM
+    if (!g_bgt_state) render_bgt_warm(NULL);   /* (the sim's tools and tests may come here first. Never on a board: main.c unpacks
+                                                  at boot, before the tank task, and two render cores must not both unpack here) */
+#endif
+    if (!g_bgt) return;                               /* (unpack failed: the row and pane drawn without their picture) */
+    if (big) { const uint8_t *p = g_bgt + BGT_OFF[bg][1]; const uint16_t *pal = (const uint16_t *)(g_bgt + BGT_OFF[bg][0]);
+        for (int j = 0; j < BGT_BIG_H; j++) for (int i = 0; i < BGT_BIG_W; i++) px565_blend(c, x + i, y + j, pal[*p++], 255); }
+    else { const uint16_t *p = (const uint16_t *)(g_bgt + BGT_OFF[bg][2]);
+        for (int j = 0; j < BGT_SMALL_H; j++) for (int i = 0; i < BGT_SMALL_W; i++) px565_blend(c, x + i, y + j, *p++, 255); }
+}
+#else
 #include "bg_thumbs_big.inc"
 static void big_bg_thumb(ctx_t *c, int x, int y, int bg, bool big) {
     if ((unsigned)bg >= BG_N) return;
@@ -21,6 +112,29 @@ static void big_bg_thumb(ctx_t *c, int x, int y, int bg, bool big) {
     else { const uint16_t *p = BGT[bg].small;
         for (int j = 0; j < BGT_SMALL_H; j++) for (int i = 0; i < BGT_SMALL_W; i++) px565_blend(c, x + i, y + j, *p++, 255); }
 }
+bool render_bgt_warm(uint32_t *hash) { if (hash) *hash = 0; return true; }   /* (the tables whole: nothing to unpack) */
+#endif
+#if PT_BGT_PACKED && defined(PT_SIM_SWITCHES)
+/* (--selftest-bgt-pack) every picture drawn at both sizes into a scratch frame, as the shop draws them: through big_bg_thumb
+   (pal == NULL) or, the reference, the same loops over the tables given. Returns the FNV-1a of the frame */
+uint32_t render_bgt_test_draw(const uint16_t *const pal[], const uint8_t *const big[], const uint16_t *const small[]) {
+    static uint16_t fb[TANK_W * TANK_H];
+    for (int i = 0; i < TANK_W * TANK_H; i++) fb[i] = (uint16_t)(0x1234 + i * 7);
+    ctx_t c = ctx_full(fb, TANK_W, 1.0f);
+    for (int bg = 0; bg < BGT_PICS; bg++) {
+        const int x = 8 + (bg % 4) * (BGT_BIG_W + 8), y = 8 + (bg / 4) * (BGT_BIG_H + BGT_SMALL_H + 16);
+        if (!pal) { big_bg_thumb(&c, x, y, bg, true); big_bg_thumb(&c, x, y + BGT_BIG_H + 8, bg, false); continue; }
+        const uint8_t *p = big[bg];
+        for (int j = 0; j < BGT_BIG_H; j++) for (int i = 0; i < BGT_BIG_W; i++) px565_blend(&c, x + i, y + j, pal[bg][*p++], 255);
+        const uint16_t *q = small[bg];
+        for (int j = 0; j < BGT_SMALL_H; j++) for (int i = 0; i < BGT_SMALL_W; i++) px565_blend(&c, x + i, y + BGT_BIG_H + 8 + j, *q++, 255);
+    }
+    uint32_t h = 0x811c9dc5u; const uint8_t *b = (const uint8_t *)fb;
+    for (size_t i = 0; i < sizeof fb; i++) h = (h ^ b[i]) * 0x01000193u;
+    return h;
+}
+#endif
+
 #include "setup.h"
 static int g_w_tab;                   /* a fish's pane: 0 MILESTONES, 1 STORY, 2 TRAITS */
 static short g_w_bowl_top = -1;       /* THE WAITING ROW's top, where the page last drew it */
@@ -705,8 +819,13 @@ static int  g_wsh_sel = -99;          /* the picked row's code: an item, SHOP_RO
 static bool g_wsh_earn;               /* the pane shows HOW TO EARN */
 static unsigned g_wsh_open;           /* how many times the page was left: the shelf's thumbs are built again at each opening, so a buffer that
                                          holds the page from before is not this one (the tile test: left and back in one frame) */
+#ifdef PT_BIG_POCKET_CONST
+#define g_big_pocket false        /* (a board: nothing asks for the pocket pages - render.h, 0.4.5 D1) */
+void render_big_pocket_pages(bool on) { (void)on; }
+#else
 static bool g_big_pocket;         /* (the pocket page instead: the suites written for it) */
 void render_big_pocket_pages(bool on) { g_big_pocket = on; }
+#endif
 static int wsh_settle(const tank_t *t, int *rows) {
     const int n = shp_list(t, rows);
     for (int i = 0; i < n; i++) if (rows[i] == g_wsh_sel) return n;
@@ -1236,6 +1355,9 @@ static uint32_t wst_key(const tank_t *t) {
 #if PT_SWITCH_OFF
     h = WK_MIX(h, render_switch_off_page());
 #endif
+#if PT_UPD_HINT_SHOW
+    h = WK_MIX(h, net_port_hint_offer());
+#endif
     return h;
 }
 void render_settings(const tank_t *t, uint16_t *fb, int stride, int bright_pct, int volume) {
@@ -1300,6 +1422,9 @@ void render_settings(const tank_t *t, uint16_t *fb, int stride, int bright_pct, 
     button(&c, WST_RX, WST_CY(WST_R_UPDATES), WST_BTN_W, WST_CH, W_BTN_FILL, MSP_TEAL, "", 3);
     blit_icon(&c, WST_RX + 10, WST_CY(WST_R_UPDATES) + (WST_CH - icon_settings_updates.h) / 2, &icon_settings_updates, 255);
     draw_text(&c, WST_RX + 60, WST_CY(WST_R_UPDATES) + (WST_CH - 21) / 2, 3, 0xffffff, "CHECK");
+#if PT_UPD_HINT_SHOW
+    if (net_port_hint_offer()) hint_mark(&c, WST_RX + WST_BTN_W - 4, WST_CY(WST_R_UPDATES) + 4, 14);   /* (0.4.5, placement 3) on CHECK's corner */
+#endif
 #if PT_SWITCH_OFF
     draw_text(&c, SWO_X, WST_BY(WST_R_UPDATES), 3, MSP_TEAL, "SWITCH OFF");
     button(&c, SWO_X, WST_CY(WST_R_UPDATES), SWO_W, WST_CH, W_BTN_FILL, MSP_TEAL, "", 3);
@@ -1373,9 +1498,29 @@ int render_settings_tap(float x, float y, int *value) {
     if (x >= WST_RX + WST_BTN_W + 16) return SET_TAP_NONE;
     return row == WST_R_UPDATES ? SET_TAP_UPDATES : row == WST_R_LINK ? SET_TAP_LINK : SET_TAP_NONE;
 }
+#if PT_SWITCH_OFF
+/* START OVER ON THE TAB5 (render.h): the title's band - the word's box and a finger's slop round it, under the pane's top */
+#define WST_TITLE_HIT(x_, y_) ((y_) >= WC_Y + 8 && (y_) < WC_Y + 64 && (x_) >= WC_X + (WC_W - text_w("SETTINGS", 4)) / 2 - 40 \
+                               && (x_) < WC_X + (WC_W + text_w("SETTINGS", 4)) / 2 + 40)
+static bool g_so_live; static double g_so_t0; static float g_so_px, g_so_py;   /* a press on the title, in hand: when (a double,
+                                                                 as t->clock: tank.h), where */
+#endif
 int render_settings_touch(tank_t *t, float x, float y, bool down, int *value) {
     if (g_big_pocket || s_gfxp) return render_settings_touch_small(t, x, y, down, value);
     int r = SET_TAP_NONE; *value = 0;
+#if PT_SWITCH_OFF
+    if (down && !s_set_down) {                                  /* a press: on the title (no page over it), the hold starts */
+        g_so_live = !g_swo_up && WST_TITLE_HIT(x, y); g_so_t0 = t->clock; g_so_px = x; g_so_py = y;
+    } else if (!down) g_so_live = false;
+    else if (g_so_live) {
+        const float dx = x - g_so_px, dy = y - g_so_py;
+        if (dx * dx + dy * dy >= 24 * 24 || !WST_TITLE_HIT(x, y)) g_so_live = false;   /* moved off: no hold (lift and press again) */
+        else if (t->clock - g_so_t0 >= ADV_BOOT_HOLD_S) {      /* held: once, and the rest of the press is nothing */
+            g_so_live = false; s_set_hit = SET_TAP_NONE; s_set_down = true;
+            return SET_TAP_START_OVER;
+        }
+    }
+#endif
     const bool slid = s_set_hit == SET_TAP_BRIGHT || s_set_hit == SET_TAP_VOLUME;
     if (down && !s_set_down) {                                  /* press */
         s_set_px = x; s_set_py = y;
@@ -1430,6 +1575,9 @@ int render_settings_touch(tank_t *t, float x, float y, bool down, int *value) {
 /* (the tests, the shots) where a control is, frame px: a slider at a percent, or a button */
 void render_big_settings_where(int what, int pct, int *x, int *y) {
     switch (what) {
+#if PT_SWITCH_OFF
+    case BIGSET_TITLE: *x = WC_X + WC_W / 2; *y = WC_Y + 20 + 14; return;
+#endif
     case BIGSET_BRIGHT: *x = WST_SX(pct); *y = WST_CY(WST_L_BRIGHT) + WST_CH / 2; break;
     case BIGSET_VOLUME: *x = WST_SX(pct); *y = WST_CY(WST_L_VOLUME) + WST_CH / 2; break;
     case BIGSET_LIGHT_PREV: *x = WST_LX + WST_ARW_W / 2; *y = WST_CY(WST_L_LIGHT) + WST_CH / 2; break;
@@ -2284,7 +2432,9 @@ void render_big_library_where(int what, int *x, int *y) {
  * frame's page went through here (main.c: only then is ADVANCED a kept page - its other pages are drawn whole). */
 _Static_assert(BIG_WL_X == WL_X && BIG_WL_W == WL_W && BIG_WD_X == WD_X && BIG_WD_W == WD_W && BIG_WC_Y == WC_Y && BIG_WC_H == WC_H && BIG_WC_X == WC_X && BIG_WC_W == WC_W, "render.h's copy of the wide frame");
 static unsigned g_wstill_frame = ~0u;
+#ifndef PT_BIG_POCKET_CONST
 bool render_big_pocket(void) { return g_big_pocket; }
+#endif
 bool render_big_still_drawn(void) { return g_wstill_frame == g_rframe; }
 bool render_big_still_begin(uint16_t *fb, int stride, uint32_t key) {
     g_wstill_frame = g_rframe;

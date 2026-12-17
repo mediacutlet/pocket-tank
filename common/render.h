@@ -92,6 +92,15 @@ void render_set_dirty_mask(uint32_t *buf);
 void render_fb_primed(const uint16_t *fb, unsigned epoch);
 #ifdef TANK_P4
 int  render_changed_rects(const short **xy);   /* the big screens: this frame's changed tiles as rectangles (x0 y0 x1 y1 each), -1 = the whole frame (render.c) */
+/* THE LIGHT OFF ON THE BIG SCREENS (0.4.5, firmware/main/backlight_map.h): the picture's share at light off, in 256ths
+ * (256 = all of it, by day always). The tank frame at light off is drawn x k/256 - the night's palette dim and every
+ * glow's own light (the lava, the tree's lights, the lantern, a fish's glow, a background's lit pixels) - for what the
+ * backlight's floor keeps it from taking off. brightness_apply sets it every frame, light on or off (the render takes it on
+ * night frames only, so it is ready in the frame the light goes off); a new value at night bakes the scene again (its dim). */
+void render_set_night_k(int k256);
+int  render_night_k(void);
+unsigned render_debug_scene_bakes(void);   /* (the tests: how many times the tank's scene was baked) */
+void render_debug_share_trunc(bool on);    /* (the tests' control: a share frame's conversions truncate, as 88a02e47 drew it) */
 #endif
 #ifdef TANK_P4
 /* THE OVERLAY TILES (render.c): the big screens' display port turns only the
@@ -251,6 +260,12 @@ bool render_card_hit(float x, float y);
 /* make the card's code-drawn icons now (main.c at init; their cost at boot, not mid-frame): how many were made, and *hash
  * the FNV-1a of their pixels - RENDER_VICONS_HASH is the sim's, so a board's boot log checks its own once */
 int  render_vicons_warm(uint32_t *hash);
+#ifdef TANK_P4
+/* (0.4.5, THE APP'S ROOM) the shop's background pictures unpacked into PSRAM now, once (main.c at init, beside the icons: the
+ * cost at boot, never mid-frame). true: unpacked, and *hash (FNV-1a of the bytes) is the table's own; false: the shop draws
+ * those rows without pictures. A build with PT_BGT_PACKED=0 carries the tables whole: true, *hash 0 */
+bool render_bgt_warm(uint32_t *hash);
+#endif
 #if RENDER_CARD_HS == 3
 #define RENDER_VICONS_HASH 0x7e2570fau   /* the Waveshare screens (the 7 inch too): the eleven at 1x and at 1.5x, the heart at 2x */
 #elif defined(TANK_P4) && RENDER_CARD2X
@@ -259,6 +274,20 @@ int  render_vicons_warm(uint32_t *hash);
 #define RENDER_VICONS_HASH 0x4fdff8b1u   /* the pocket boards: the eleven at 1x and the heart at 2x */
 #endif
 #define RENDER_CARD_HIT(x, y) render_card_hit((float)(x), (float)(y))
+#if defined(TANK_P4) && RENDER_CARD2X
+/* THE CARD'S NEIGHBOURS KEPT (0.4.5, render.c): the toolbox and NEXT kept as pictures, or (0) drawn whole every frame - the
+ * same pixels; the switch is the bench's A/B (director `sidekeep`). Stats: pictures built, looks refused, frames kept */
+int  render_side_keep(int on);     /* on < 0: only asked; returns the state */
+void render_side_keep_stats(unsigned *built, unsigned *refused, unsigned *frames);
+void render_side_keep_checks(unsigned *checked, unsigned *failed, unsigned *released);   /* the glass's checks passed, failed; memory given back */
+bool render_side_keep_held(size_t *bytes);   /* PSRAM the kept pictures hold now */
+void render_side_keep_async(bool on);        /* the board: its bake task makes the pictures (render_side_keep_bake_slice, between frames) */
+int  render_side_keep_bake_slice(const tank_t *t);   /* the bake task: one step of an ordered picture (1 drawn dark, 2 runs, 3 drawn bright, 4 compared; 0 none) */
+void render_side_keep_slice_time(int kind, unsigned us);   /* ... and how long it took (the bake task's clock) */
+void render_side_keep_slice_max(unsigned *build_us, unsigned *check_us);   /* the longest build step (1, 2) and check step (3, 4) so far */
+unsigned render_side_keep_early(void);       /* frames a box was kept before its picture's compare passed (must be 0) */
+void render_side_keep_release(void);         /* their memory back now (main.c: on the way into sleep, under the render lock) */
+#endif
 #ifdef PT_SIM_SWITCHES
 void render_card2x(int on);   /* (the sim) the 2x card off and on again from code - PT_CARD2X=0 in the environment, the same */
 void render_card2x_keep(int on);   /* (the sim's test) ... without a redraw asked for */
@@ -714,6 +743,10 @@ float render_reset_hold_frac(void);               /* the hold so far, 0..1 */
 void  render_reset_set_hold(float frac);          /* (the pictures) */
 bool  render_reset_holding(void);               /* a finger is on HOLD TO ERASE now (the port's timeout waits for it) */
 int   render_reset_hit(float x, float y);         /* RESET_BTN_* under a point on the page that is up */
+void  render_reset_set_erase_gate(bool (*refuse)(void));   /* (0.4.5 audit) asked as ERASE EVERYTHING is tapped on START OVER: true = not now -
+                                                  the prompt closes (RESET_ANS_NO, everything kept) and the gate has said why (the big screens:
+                                                  main.c's NOT YET while the radio chip's update runs). NULL (the default): never refused. The
+                                                  platform still asks again when the hold answers: a refusal that begins mid-hold */
 /* a tap: pressed at (px, py), lifted at (lx, ly). The same button under both, or nothing. RESET_ANS_NO (the prompt
    closed, everything kept), RESET_ANS_TANK (YES: the caller resets this tank), RESET_EV_PAGE, or RESET_ANS_NONE */
 int   render_reset_tap(float px, float py, float lx, float ly);
@@ -885,6 +918,7 @@ void render_rect(uint16_t *fb, int stride, int x, int y, int w, int h, uint32_t 
 void render_rect_blend(uint16_t *fb, int stride, int x, int y, int w, int h, uint32_t rgb, int alpha);   /* alpha 0..255 */
 void render_rect_edge(uint16_t *fb, int stride, int x, int y, int w, int h, uint32_t rgb);
 void render_ring(uint16_t *fb, int stride, float cx, float cy, float r, uint32_t rgb);   /* the card's selection ring */
+void render_hint_mark(uint16_t *fb, int stride, int cx, int cy, int r);   /* (0.4.5, PT_UPD_HINT_SHOW only) the update hint's mark */
 void render_button(uint16_t *fb, int stride, int x, int y, int w, int h, uint32_t fill, uint32_t edge, const char *label, int scale);
 /* one 5x7 glyph from any table (rows: 5 bits, high bit left) at scale - the case-sensitive font in update.c draws with it */
 void render_glyph(uint16_t *fb, int stride, int x, int y, int scale, uint32_t rgb, const uint8_t *rows);
@@ -942,6 +976,7 @@ int  render_evo_changed(const short **xy);   /* (the big screens, after render_e
 /* a tap at (x, y), tank coordinates, while the READY TO EVOLVE card is up: the fish whose reveal it opens if the tap is ON
    the card (the caller closes the card and calls setup_begin_evolve_tank), -1 otherwise (a tap beside it only closes it) */
 int  render_notice_evolve_tap(const tank_t *t, float x, float y);
+bool render_notice_hit(float x, float y);   /* (0.4.5) on the announcement card up now (its 2x box on the big screens where it is drawn so) */
 #define FISH_ROOM_ROW  1.0f            /* a classic's own box: the milestones rows, badges, small glyphs */
 #define FISH_ROOM_FAM  1.3f            /* the birth flow's family portrait */
 #define FISH_ROOM_CARD 1.5f            /* a modal: the fish card, the notices */
@@ -1086,6 +1121,12 @@ bool render_octo_collect_hit(const tank_t *t, float x, float y);   /* the octopu
 #define PT_SWITCH_OFF 0
 #endif
 enum { SET_TAP_SWO_PAGE = 30, SET_TAP_SWITCH_OFF = 31, SET_TAP_DARK_GLASS = 32 };
+/* START OVER ON THE TAB5 (0.4.5): its one key is the power controller's, so the BOOT hold + tap that opens the reset prompt
+   on every other board cannot happen there. Instead: the settings page's SETTINGS title, pressed and held ADV_BOOT_HOLD_S
+   (advanced.h: the BOOT chord's own hold, one constant for both, meant to stay the same) without moving off it, answers SET_TAP_START_OVER once; the platform opens the
+   reset prompt as the chord does (START OVER? and its own steps after it). Nothing drawn for it. The Tab5 only (PT_SWITCH_OFF) */
+enum { SET_TAP_START_OVER = 33 };
+#define BIGSET_TITLE 50                 /* (render_big_settings_where: the SETTINGS title's middle) */
 enum { SWO_PG_NONE = 0, SWO_PG_ASK, SWO_PG_CABLE };
 /* the milestones page (the bowl has its own rows and buttons: render.c) */
 #ifdef TANK_ROUND
@@ -1165,7 +1206,16 @@ void render_big_library_note_where(int what, int *x, int *y);
 #define BIG_WD_X 776
 #define BIG_WD_W 472
 #define BIG_RAIL_SETTINGS 4
+/* THE POCKET PAGES ON A BIG SCREEN (render_big_pocket_pages): only the sim's suites ever ask for them. On a board build
+   (0.4.5, THE APP'S ROOM, docs app-space-0.4.5.md D1) the answer is the constant false, so the pocket shop, shelf,
+   collection, library, jelly pick, advanced and update pages - and their taps - are left out of the image (~56 KB).
+   -DPT_BOARD_POCKET_PAGES=ON (tankcore's cache option) restores the run-time switch on a board. */
+#if !defined(PT_SIM_SWITCHES) && !defined(PT_BOARD_POCKET_PAGES)
+#define PT_BIG_POCKET_CONST 1
+#define render_big_pocket() false
+#else
 bool render_big_pocket(void);
+#endif
 void render_big_frame_sub(uint16_t *fb, int stride, int lit);
 void render_big_pane(uint16_t *fb, int stride, int x, int w, bool strong);
 int  render_big_rail_hit(float x, float y);
@@ -1516,6 +1566,11 @@ void render_debug_den_shade(int v);           /* (the sim's: 0 = the flat tint o
 void render_debug_den_lit(float g);           /* (the sim's: the lamp on, what is inside the den brightened x g at the back wall; 0 = not) */
 void render_debug_den_glow(float k);         /* (the sim's: the den lamp's strength; 0.95 was the first) */
 void render_debug_arch_shade_off(bool on);   /* (the sim's control, 0.4.3: no den shade) */
+void render_debug_airstone_front_only(bool on);   /* (tests: --selftest-den I's second control - the stone behind the pieces IN FRONT only, as 91512a5b) */
+void render_debug_airstone_old(bool on);
+void render_debug_airstone_mound_in(bool on);   /* (tests: --selftest-den I's mound control - the stone cut by the mask with the mound in it, as 9b014919) */
+void render_debug_airstone_freeze(bool on);     /* (the sim only: the stone's cut kept as the first frame after it saw it - (e)'s control) */
+void render_debug_mound_norec(bool on);         /* (tests: the floor mounds laid but left out of their pieces' masks - the body alone; a new bake follows) */   /* (tests: --selftest-den I's control - the airstone over a castle IN FRONT's den, as before 0.4.5) */
 void render_debug_den_open(bool on);        /* (tests: --selftest-den's control - the castle's den not painted, its arch open as before 0.4.3) */
 void render_debug_castle_042(bool on);      /* (the audit's, PT_CASTLE_042: the den open and no lights - the castle as 0.4.2 drew it, to compare frames with an older build) */
 void render_debug_roost_pass_old(bool on);   /* (tests: --selftest-roost-pass's control - a piece behind an animal comes back over the crab in its shelter from the scene, as before 0.4) */
@@ -1537,6 +1592,7 @@ void render_debug_castle_row_only(bool on);   /* (tests / director keeptest old:
 void render_debug_fish_slot_order(bool on);   /* (tests: the animal pass by the old ranks and slots again, whatever their depths - the control of --selftest-fish-pair) */
 void render_debug_dep_home_only(bool on);     /* (tests: only the home fish's depths ask for the grass masks, as before 0.4 - the visitor control of --selftest-fish-pair) */
 bool render_piece_covers(int item, int x, int y);
+bool render_piece_mask(int item, int x, int y);     /* (sim: the whole silhouette, as the last frame recorded it) */
 #define PC_SHADOW_NEAR 3                 /* a piece's CONTACT SHADOW: its body shifted this far down and right, hard ... */
 #define PC_SHADOW_FAR  6                 /* ... and this far, soft (render.c pc_contact_shadow; the fronds over the rim take it too, 0.3.9.4) */
 bool render_bed_leaf(int x, int y);   /* (tests: the sword plant IN FRONT's leaves, last frame) */

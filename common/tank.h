@@ -641,6 +641,8 @@ typedef struct { float x, y, age; bool alive, from_player; float floor_s, nibble
  * shrimp will refuse to eat". Drawn procedurally (render.c draw_shrimp). */
 #define SHRIMP_START        4
 #define SHRIMP_MAX          10
+#define SHRIMP_PH_WRAP      748.0f   /* a shrimp's phase turns back every 748 s (0.4.5): a whole number of its frame cycles (3, 8 and 2.5 a
+                                        second: render.c) and of its bob (2.1 rad/s, to 0.004 rad) - the turn shows nothing */
 #define SHRIMP_PER_JOIN     10
 #define SHRIMP_COOLDOWN_S   (15.0f * 60.0f)
 #define SHRIMP_REFUSE_COVER 0.5f

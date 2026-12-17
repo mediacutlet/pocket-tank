@@ -29,6 +29,7 @@ static bool s_add;                         /* this boot's request was ADD A NETW
 
 void update_mode_request(bool add) {
     update_req_write(&s_req, &s_req_check, add);
+    battery_port_carry();                  /* (0.4.5) the Tab5's gauge across the restart: update mode's one read below sees the pack */
     ESP_LOGI(TAG, "restarting into update mode%s", add ? " (add a network)" : "");
     vTaskDelay(pdMS_TO_TICKS(150));        /* the log line out the door */
     esp_restart();
@@ -59,7 +60,9 @@ void update_mode_run(uint16_t *fb, int way_up) {
           display_port_set_quarter(q); touch_port_set_quarter(q); }
         float x = 0, y = 0; bool down = touch_port_read_raw(&x, &y);
         { static bool was;
-          if (down && !was) {
+          /* (the review of 5d4c5ea6) NOTHING ABOUT A PRESS ON THE PASSWORD PAGE: its key, or where it landed, would spell the
+             Wi-Fi password out in a log a keeper shares (tools/test_no_secret_log.py). Every other page keeps its line */
+          if (down && !was && update_page() != UPD_PG_PASSWORD) {
               int tx, ty, i = update_calib_target(&tx, &ty);
               if (i >= 0) ESP_LOGI(TAG, "calib %d: target %d,%d press at %.0f,%.0f", i, tx, ty, x, y);
               else ESP_LOGI(TAG, "press at %.0f,%.0f -> %s", x, y, update_hit_name(update_hit(x, y)));
@@ -90,6 +93,27 @@ void update_mode_run(uint16_t *fb, int way_up) {
         esp_restart();
     }
     ESP_LOGI(TAG, "back to the tank");
+#ifndef CONFIG_POCKET_TANK_RADIO_HOSTED
+    /* (0.4.5 audit) A SETTLED CANCEL'S WORKER, STILL IN A READ (update.c UPD_CANCEL_WAIT_S: CANCELED is said once the download can
+       never arm the slot, but its worker may sit in esp_https_ota_perform up to the HTTP timeout). net_port_off would wait 5 s,
+       then delete it and take the Wi-Fi down under it: its TLS session, socket and OTA handle leaked, tens of KB of internal
+       RAM, in the boot the advisor then takes its 70 KB from. So: ONE MOMENT (no button) while it gets those 5 s to end by
+       itself; still in its read, a restart instead - nothing torn down under it. The restart is a software one, as the
+       restart into update mode was: the tank was saved before it, this image was marked good before it (request_update), the
+       slot was never armed (the same version boots), the request word is spent (the tank, not update mode, comes up), and
+       it is no hard boot (no touch-lock reset, no main tank swapped in); the black box and the tank check read "a restart";
+       the time check runs at that boot as it would have after this return */
+    if (net_port_busy()) {
+        update_show_wait();
+        if (fb) { render_update(fb, TANK_W, 0); display_port_flush(fb); }
+        for (int i = 0; i < 100 && net_port_busy(); i++) vTaskDelay(pdMS_TO_TICKS(50));
+        if (net_port_busy()) {
+            ESP_LOGW(TAG, "back to the tank: the download's worker is still in a read 5 s after its CANCEL - a restart, nothing torn down under it");
+            vTaskDelay(pdMS_TO_TICKS(150));   /* (the log line out the door) */
+            esp_restart();
+        }
+    }
+#endif
 #ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
     update_show_wait();                    /* (0.4.4) the station lets go first, up to 30 s: never a frozen glass without a word */
 #ifdef TANK_P4

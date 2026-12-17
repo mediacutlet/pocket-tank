@@ -89,9 +89,13 @@ What changed against the plan while building:
   network it had. Only update mode still answers a scan with an empty list. Tested on the pendant with the
   page and on the watch with a scripted client (never asked / wrong
   passphrase / quiet).
-- **One manifest per board** (2026-10-02, docs/BOARDS.md "Releases"):
+- **One manifest per board** (2026-10-02, docs/BOARDS.md "Releases"; eight
+  since 0.4.5: release.yml builds and checks the four pocket boards' on a draft release, the big screens'
+  four are attached by hand and tools/check_release_assets.py checks all eight before it is published): the four pocket boards'
   `latest-amoled18.json`, `latest-round175c.json`, `latest-watch206.json`,
-  each with a `board` field; the tank refuses another board's manifest and
+  `latest-square216.json`, and the four big screens' `latest-p4home101.json`,
+  `latest-tab5.json`, `latest-p4lcd8.json`, `latest-p4lcd7.json` (these also
+  record the radio chip's relay, `--c6`), each with a `board` field; the tank refuses another board's manifest and
   another board's image (its marker, read back at the first 4 KB).
 - **The test channel** is a private folder on the project's site
   (a manifest + the signed image, from

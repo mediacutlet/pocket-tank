@@ -26,6 +26,11 @@ void battery_port_key_trace(int seconds);   /* bench: log each press's length fo
 void battery_port_dump(void);
 int  battery_port_vbat_mv(void);
 #ifdef TANK_TAB5_HW
+void battery_port_carry(void);                 /* (0.4.5) the gauge kept in RTC memory for the next boot: update mode's one read sees the pack */
+#else
+static inline void battery_port_carry(void) {} /* (the AXP2101 gives its own percent at once) */
+#endif
+#ifdef TANK_TAB5_HW
 bool battery_port_tab5_on_battery_now(void);   /* (SWITCH OFF, 0.4.4) a reading taken now: the pack shown, ON BATTERY, and feeding the board this moment */
 #endif
 /* the charger (director `charge [mA]`): the set current, a live change (not saved: the boot sets the board's own again), a report */

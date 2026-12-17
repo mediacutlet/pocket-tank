@@ -388,13 +388,15 @@ static void run(tank_t *t, char *line) {
         float x = 0, y = 0;
         if (sscanf(line + 8, "%f %f", &x, &y) == 2 && update_active()) {
             int h = update_hit(x, y);
+            const bool pw = update_page() == UPD_PG_PASSWORD;   /* (the blind review's 5: "key N" there spells the password) */
             update_touch(x, y, true); update_touch(x, y, false);
-            ESP_LOGI(TAG, "ota tap %.0f,%.0f -> %s (page %d now)", x, y, update_hit_name(h), update_page());
+            ESP_LOGI(TAG, "ota tap %.0f,%.0f -> %s (page %d now)", x, y, pw ? "the password page" : update_hit_name(h), update_page());
         } else ESP_LOGW(TAG, "ota tap <x> <y> (update mode only)");
         return;
     }
     if (!strncmp(line, "ota url ", 8)) {                     /* the manifest to check (the test channel); "default" = the release channel */
         const char *u = line + 8; while (*u == ' ') u++;
+        if (update_downloading()) { ESP_LOGW(TAG, "ota url: not while a download runs"); return; }
         bool ok = net_port_set_manifest_url(strcmp(u, "default") ? u : NULL);
         ESP_LOGI(TAG, "ota url %s: %s", ok ? "set" : "NOT set", net_port_manifest_url());
         return;
@@ -570,12 +572,14 @@ static void run(tank_t *t, char *line) {
         const esp_partition_t *run = esp_ota_get_running_partition(), *boot = esp_ota_get_boot_partition();
         if (argc > 1 && !strcmp(argv[1], "check")) { if (!t) { ESP_LOGW(TAG, "already in update mode"); return; }
                                                       ESP_LOGI(TAG, "ota check: saving, restarting into update mode"); device_update_check(); return; }
-        if (argc > 1 && !strcmp(argv[1], "calib")) { update_debug_calib(); ESP_LOGI(TAG, "ota calib: nine crosshairs, a press each (the log fits the mapping)"); return; }
+        if (argc > 1 && !strcmp(argv[1], "calib")) { if (!update_debug_calib()) { ESP_LOGW(TAG, "ota calib: update mode only, and not while a download runs"); return; }
+                                                      ESP_LOGI(TAG, "ota calib: nine crosshairs, a press each (the log fits the mapping)"); return; }
         if (argc > 2 && !strcmp(argv[1], "flip")) {            /* update mode never reads the IMU: the crosshairs with the board the other way up */
             if (t) { ESP_LOGW(TAG, "ota flip: update mode only (the tank turns with the IMU)"); return; }
             bool inv = !strcmp(argv[2], "on"); update_mode_hold_way(inv ? 2 : 0);
             ESP_LOGI(TAG, "ota flip %s: the picture is %s", inv ? "on" : "off", inv ? "turned over" : "upright"); return; }
-        if (argc > 1 && !strcmp(argv[1], "kbd")) { update_debug_keyboard(); ESP_LOGI(TAG, "ota kbd: the keyboard page (calibration; the saved network is untouched)"); return; }
+        if (argc > 1 && !strcmp(argv[1], "kbd")) { if (!update_debug_keyboard()) { ESP_LOGW(TAG, "ota kbd: update mode only, and not while a download runs"); return; }
+                                                    ESP_LOGI(TAG, "ota kbd: the keyboard page (calibration; the saved network is untouched)"); return; }
         if (argc > 1 && !strcmp(argv[1], "page")) { ESP_LOGI(TAG, "update mode: %s, page %d, %d characters typed", update_active() ? "active" : "not active", update_page(), (int)strlen(update_typed())); return; }   /* never the text: it may be the saved passphrase */
         ESP_LOGI(TAG, "v%s %s (build %s) running from %s, next boot %s | manifest %s | ota check (= CHECK FOR UPDATES) | ota url <url>|default",
                  PT_RELEASE, PT_RELEASE_STAGE, version_port_string(), run ? run->label : "?", boot ? boot->label : "?", net_port_manifest_url());
@@ -1036,7 +1040,7 @@ static void run(tank_t *t, char *line) {
         if (argc > 1) device_grass_loop_on(!strcmp(argv[1], "on"));   /* (under the render lock: a core-1 slice may be mid-bake) */
         ESP_LOGI(TAG, "grassloop: %s", render_grass_loop_is_on() ? "ON" : "off");
 #ifndef TANK_P4   /* (the big screens keep no black box in 0.4.3: blackbox.h) */
-    } else if (!strcmp(c, "blackbox")) {             /* blackbox [all] | blackbox recover | blackbox test rwdt|panic: THE BLACK BOX (0.4.3, blackbox.h) */
+    } else if (!strcmp(c, "blackbox")) {             /* blackbox [all] | blackbox recover | blackbox test rwdt|panic|iwdt: THE BLACK BOX (0.4.3, blackbox.h) */
         if (argc > 2 && !strcmp(argv[1], "test")) device_blackbox_test(argv[2]);
         else if (argc > 1 && !strcmp(argv[1], "recover")) ESP_LOGI(TAG, "I2C bus recovery by hand: the PMIC read %s", i2c_guard_recover("by hand (director)") ? "answered" : "failed (or a line is still held: the recovery's line says)");
         else blackbox_print(argc > 1 && !strcmp(argv[1], "all"));
@@ -1098,10 +1102,13 @@ static void run(tank_t *t, char *line) {
     } else if (!strcmp(c, "bright") && argc > 1) {
         int v = atoi(argv[1]); if (v < 0) v = 0; if (v > 255) v = 255;
         display_port_set_brightness((uint8_t)v);
+#ifdef TANK_P4
+        brightness_director_raw();
+#endif
         ESP_LOGI(TAG, "brightness %d/255", v);
 #ifdef TANK_P4
     } else if (!strcmp(c, "bldty") && argc > 1) {   /* the big screens: raw LED duty 0..1023, no floor (0.4.4) - the threshold's measure */
-        display_port_backlight_raw(atoi(argv[1]));
+        display_port_backlight_raw(atoi(argv[1])); brightness_director_raw();   /* (the picture undimmed: the floors' own measure) */
         ESP_LOGI(TAG, "backlight duty %d/1023 (floor %u; the slider or the light puts the level back)", atoi(argv[1]), (unsigned)BL_FLOOR);
 #endif
     } else if (!strcmp(c, "clock")) {
@@ -1230,6 +1237,15 @@ static void run(tank_t *t, char *line) {
         int who = argc > 1 && strcmp(argv[1], "off") ? find_fish(t, argv[1]) : -1;
         touch_port_select(who, esp_timer_get_time());
         ESP_LOGI(TAG, "stats card %s%s", who >= 0 ? "up: " : "down", who >= 0 ? t->fish[who].name : "");
+#if RENDER_CARD2X
+    } else if (!strcmp(c, "sidekeep")) {             /* sidekeep [on|off]: the card's toolbox and NEXT kept as pictures or drawn whole (0.4.5; the same pixels - the fps A/B) */
+        const int on = render_side_keep(argc > 1 ? strcmp(argv[1], "off") != 0 : -1);
+        unsigned b, r, f, ck, bad, rel; size_t held; render_side_keep_stats(&b, &r, &f); render_side_keep_checks(&ck, &bad, &rel); render_side_keep_held(&held);
+        unsigned mb, mc; render_side_keep_slice_max(&mb, &mc);
+        ESP_LOGI(TAG, "sidekeep: %s | pictures built %u, looks refused %u, frames kept %u | checks passed %u, FAILED %u | given back %u times, %u KB held now"
+                      " | longest bake slice: build %.2f ms, check %.2f ms",
+                 on ? "on (kept)" : "OFF (drawn whole)", b, r, f, ck - bad, bad, rel, (unsigned)(held / 1024), mb / 1000.0f, mc / 1000.0f);
+#endif
 #endif
     } else if (!strcmp(c, "setup")) {
 #ifdef TANK_P4

@@ -35,15 +35,17 @@ for f in model_q4.bin model.bin tokenizer.bin; do [ -f "$W/model/out/$f" ] || [ 
 NOMODEL=""; { [ -f "$W/model/out/model.bin" ] && [ -f "$W/model/out/tokenizer.bin" ]; } || NOMODEL="NOMODEL=1"
 echo "check_linux: $W ($([ "$DIRTY" = 1 ] && echo the working tree || echo HEAD $(git rev-parse --short HEAD)), $([ -n "$NOMODEL" ] && echo no model || echo with the model))"
 if [ "$ALL" = 1 ]; then
-  SCRIPT='tests=$(printf "print-tests:\n\t@echo \$(SELFTESTS)\n" | make -s -C sim -f Makefile -f - print-tests);
-    [ -n "$NOMODEL" ] && tests=$(echo "$tests" | sed "s/--selftest-llm//; s/--selftest-model//");
-    rc=0; for w in "" ROUND=1 WATCH=1 SQUARE=1; do out=fishsim; case $w in ROUND=1) out=fishsim-round;; WATCH=1) out=fishsim-watch;; SQUARE=1) out=fishsim-square;; esac;
-      echo "=== WORLD ${w:-RECT}"; make -C sim -j"$(nproc)" $w $out >/dev/null 2>&1 || { echo "BUILD FAILED"; rc=1; continue; };
+  # (0.4.5, int-045 12-16) each world runs ITS OWN list, as `make check` does: SELFTESTS differs by world, and the 1.8's list
+  # run everywhere once ran a test (--selftest-sh-seen, then the 1.8's and the P4's only) on the square, where its author left it out
+  SCRIPT='rc=0; for w in "" ROUND=1 WATCH=1 SQUARE=1; do out=fishsim; case $w in ROUND=1) out=fishsim-round;; WATCH=1) out=fishsim-watch;; SQUARE=1) out=fishsim-square;; esac;
+      tests=$(printf "print-tests:\n\t@echo \$(SELFTESTS)\n" | make -s -C sim -f Makefile -f - $w print-tests);
+      [ -n "$NOMODEL" ] && tests=$(echo "$tests" | sed "s/--selftest-llm//; s/--selftest-model//");
+      echo "=== WORLD ${w:-RECT} ($(echo $tests | wc -w) tests)"; make -C sim -j"$(nproc)" $w $out >/dev/null 2>&1 || { echo "BUILD FAILED"; rc=1; continue; };
       for t in $tests; do r=$(cd sim && ./$out $t 2>&1 | grep -E "^FAIL" | head -3); [ -n "$r" ] && { echo "  $t: $r"; rc=1; }; done; done; exit $rc'
 else
   SCRIPT='make -C sim -j"$(nproc)" $NOMODEL check-all 2>&1 | grep -v "^cc \|^  ok\|tick \|^census" | grep -E "RUN |FAIL|rror|Error" ; exit ${PIPESTATUS[0]}'
 fi
-docker run --rm -e NOMODEL="$NOMODEL" -v "$W":/w -w /w ubuntu:26.04 bash -c "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq build-essential pkg-config libsdl3-dev git >/dev/null 2>&1 && gcc --version | head -1 && $SCRIPT"
+docker run --rm -e NOMODEL="$NOMODEL" -v "$W":/w -w /w ubuntu:26.04 bash -c "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq build-essential pkg-config libsdl3-dev git nodejs >/dev/null 2>&1 && gcc --version | head -1 && $SCRIPT"
 rc=$?
 rm -rf "$W"
 [ $rc = 0 ] && echo "check_linux: PASS" || echo "check_linux: FAIL ($rc)"

@@ -27,6 +27,8 @@
 #include <time.h>
 #include "rtc_judge.h"
 #include "gauge_2s.h"
+#include "update.h"     /* (0.4.5) UPD_BATTERY_MIN_PCT, the PLUG IN FIRST gate: the carry test (U) */
+#include <math.h>
 
 static int g_fail;
 #define HCHECK(c, ...) do { if (!(c)) { printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); g_fail++; } } while (0)
@@ -337,6 +339,24 @@ static int selftest_gauge2s(void) {
       HCHECK(first == GAUGE_2S_CONFIRM, "L: a pack on battery showed after %d readings (want %d)", first, GAUGE_2S_CONFIRM);
       printf("selftest-gauge2s: L the charger's high phase 20/60/110 s, BAT_STAT toggling or unread: no meter in 10 min; a pack taking charge shows after %d s\n", GAUGE_2S_CONFIRM); }
     printf("selftest-gauge2s: S one bad read, one odd current: nothing moves; FULL at 8.1 V holds 10 min without a flicker\n");
+    /* U: THE CARRY into update mode (0.4.5). Update mode reads the gauge once, at its start: a fresh gauge's first reading
+       shows no pack (the bug: PLUG IN FIRST never applied on the Tab5); the carried one shows the pack at that first read */
+    { gauge_2s_t t, u; gauge_2s_carry_t c; memset(&t, 0, sizeof t); prime(&t, 7050, -300);
+      memset(&u, 0, sizeof u);
+      HCHECK(!gauge_2s_feed(&u, 7050, -300, 1, 0), "U: (the old way) a fresh gauge's first reading shows no pack");
+      gauge_2s_carry_put(&c, &t); memset(&u, 0, sizeof u);
+      HCHECK(gauge_2s_carry_take(&c, &u) && gauge_2s_feed(&u, 7050, -300, 1, 0) && u.state == BAT_ON_BATTERY && fabsf(u.pct - t.pct) < 0.01f,
+             "U: carried, the first reading shows the pack ON BATTERY at %.1f%% (was %.1f%%)", u.pct, t.pct);
+      HCHECK(!BAT_ON_POWER(u.state) && u.pct < UPD_BATTERY_MIN_PCT, "U: ... low enough for PLUG IN FIRST (%.1f%% < %d)", u.pct, UPD_BATTERY_MIN_PCT);
+      memset(&u, 0, sizeof u);
+      HCHECK(!gauge_2s_carry_take(&c, &u) && !u.have, "U: the carry is good for one boot only");
+      gauge_2s_carry_put(&c, &t); c.g.pct += 1;
+      HCHECK(!gauge_2s_carry_take(&c, &u) && !u.have, "U: a carry its check word does not fit is no carry");
+      memset(&c, 0xA5, sizeof c);
+      HCHECK(!gauge_2s_carry_take(&c, &u) && !u.have, "U: a power-on's noise is no carry");
+      gauge_2s_t none; memset(&none, 0, sizeof none); gauge_2s_carry_put(&c, &none);
+      HCHECK(!gauge_2s_carry_take(&c, &u), "U: a gauge with no pack shown carries nothing");
+      printf("selftest-gauge2s: U the carry into update mode: the pack shown at update mode's one read (%.0f%%); once only; noise and a bad check word refused\n", t.pct); }
     /* K */
     HCHECK(gauge_2s_bus_mv(0x1770) == 7500 && gauge_2s_bus_mv(0) == 0, "K: bus 0x1770 = 7500 mV (%d)", gauge_2s_bus_mv(0x1770));
     HCHECK(gauge_2s_ma((uint16_t)(int16_t)-1600) == 800 && gauge_2s_ma(600) == -300, "K: the shunt: -1600 = +800 mA in, 600 = 300 mA out");

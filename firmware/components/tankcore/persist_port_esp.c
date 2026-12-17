@@ -46,9 +46,15 @@ bool persist_port_load(void *buf, size_t max, size_t *got) {
 }
 bool persist_port_save(const void *buf, size_t len) {
     if (s_save_blocked) return false;
+#ifdef TANK_TAB5_HW
+    const uint32_t t0 = esp_log_timestamp();      /* (0.4.5) the bench reads what a save costs: on battery it comes every 120 s */
+#endif
     nvs_handle_t h; if (nvs_open(SAVE_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
     esp_err_t e = nvs_set_blob(h, SAVE_NVS_KEY, buf, len); if (e == ESP_OK) e = nvs_commit(h);
     nvs_close(h); if (e != ESP_OK) ESP_LOGW(TAG, "save failed: %s", esp_err_to_name(e));
+#ifdef TANK_TAB5_HW
+    else ESP_LOGI(TAG, "saved %u B in %d ms", (unsigned)len, (int)(esp_log_timestamp() - t0));
+#endif
     return e == ESP_OK;
 }
 /* the keeper's reset: the tank goes - "save" and the director's parked "bk"
@@ -93,6 +99,7 @@ bool persist_port_blob_forget(const char *key) {
     nvs_close(h); if (e != ESP_OK) ESP_LOGW(TAG, "%s forget failed: %s", key, esp_err_to_name(e));
     return e == ESP_OK;
 }
+int16_t rtcj_net_year;                 /* (0.4.5) rtc_judge.h: the year the last good sync confirmed, 0 = none (main.c sets it) */
 int64_t clock_port_now_unix(void) {
     /* 0 until the RTC sets it; (0.4.4) 0 too for a time past the year cap (rtc_judge.h): the system clock survives a
        restart and a flash in RTC memory, so a year a never-set chip gave the run before (2044) would carry past the judge */

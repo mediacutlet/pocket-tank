@@ -72,8 +72,9 @@ model as the brain, and keeps its own save between runs.
 
 ## Self-tests
 
-`make check` runs every headless self-test for one tank shape (about 150 of
-them, listed as `SELFTESTS` in the [Makefile](Makefile)); `make check-all`
+`make check` runs every headless self-test for one tank shape (about 190 of
+them on a pocket board's shape, about 170 on a big screen's, listed as
+`SELFTESTS` in the [Makefile](Makefile)); `make check-all`
 runs them for every shape. Each is also a flag you can run alone, for
 example `./fishsim --selftest-shop`. The ones that use the real model need
 `model/out/model_q4.bin` and `tokenizer.bin`, which ship in the repo;

@@ -49,6 +49,22 @@ enum { RTCJ_UNKNOWN = -1, RTCJ_STOPPED = 0, RTCJ_OK = 1 };
 #define RTCJ_YEAR_AHEAD 10
 #define RTCJ_BUILD_YEAR ((__DATE__[7] - '0') * 1000 + (__DATE__[8] - '0') * 100 + (__DATE__[9] - '0') * 10 + (__DATE__[10] - '0'))
 #define RTCJ_YEAR_MAX (RTCJ_BUILD_YEAR + RTCJ_YEAR_AHEAD)
+/* (0.4.5) A NETWORK-CONFIRMED YEAR LIFTS THE CAP: past it even a right clock read as never set. The year of the last good
+ * sync (main.c, NVS "netyr") is a year the tank has truly reached, so the cap is the later of the build's and that year's
+ * + RTCJ_YEAR_AHEAD: a tank kept past its build's ten years keeps its time once a network has said so, and a never-set
+ * chip's 2044 is still refused by a tank whose network said 2026. Set before the chip is read (main.c) and at each sync;
+ * it only rises. Defined once, in the clock's port (persist_port_esp.c; the sim's persist_port_sim.c): 0 = none */
+extern int16_t rtcj_net_year;
+static inline int rtcj_year_max(void) { const int n = rtcj_net_year + RTCJ_YEAR_AHEAD; return n > RTCJ_YEAR_MAX ? n : RTCJ_YEAR_MAX; }
+/* ONE YEAR A SYNC (the int-045 review): a sync raises the network year to its own year, but never more than one past the
+ * later of the build's and the year already kept - one wrong or spoofed time answer (the pocket boards' NTP takes any
+ * second up to Feb 2036) lifts the cap by a year at most, not for good. A tank that syncs every year keeps up; a lower
+ * year never lowers it. (The pocket boards' 32-bit NTP seconds end in Feb 2036: past that the lift waits for era handling) */
+static inline int rtcj_net_year_step(int cur, int y) {
+    const int top = (cur > RTCJ_BUILD_YEAR ? cur : RTCJ_BUILD_YEAR) + 1;
+    const int n = y < top ? y : top;
+    return n > cur ? n : cur;
+}
 
 typedef bool (*rtcj_read_fn)(void *ctx, uint8_t b[7]);   /* one read of the seven registers; false = the chip did not answer */
 
@@ -64,8 +80,37 @@ static inline int64_t rtcj_days(int y, int mo, int d) {
     const int doy = (153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5 + d - 1, doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     return (int64_t)era * 146097 + doe - 719468;
 }
-/* (0.4.4) a time (UTC seconds) inside the cap: before the first second of RTCJ_YEAR_MAX + 1 */
-static inline bool rtcj_unix_sane(int64_t u) { return u < rtcj_days(RTCJ_YEAR_MAX + 1, 1, 1) * 86400; }
+/* (0.4.5) the UTC year of a time (seconds since 1970, >= 0): what a sync confirms for the cap */
+static inline int rtcj_year_of(int64_t u) {
+    int y = 1970 + (int)(u / 31556952);                     /* (the mean Gregorian year: within a day of the truth) */
+    if (rtcj_days(y, 1, 1) * 86400 > u) y--;
+    else if (rtcj_days(y + 1, 1, 1) * 86400 <= u) y++;
+    return y;
+}
+/* (0.4.4) a time (UTC seconds) inside the cap: before the first second of the cap's year + 1 (0.4.5: rtcj_year_max) */
+static inline bool rtcj_unix_sane(int64_t u) { return u < rtcj_days(rtcj_year_max() + 1, 1, 1) * 86400; }
+/* (0.4.5) THE BUILD TIME, UTC seconds: what a board with no clock chip and no network starts its clock at (rtc_port_seed's
+ * floor, under the save's stamp). PT_BUILD_UNIX is the configure's own UTC second (firmware/components/tankcore/
+ * CMakeLists.txt: string(TIMESTAMP ... UTC)); a configure older than the compile only makes it earlier, never later than
+ * the build, so no reconfigure is needed for it to be right. Without it, the compiler's __DATE__ / __TIME__: the build
+ * machine's LOCAL time read as UTC - 0.4.4 and older did that (mktime, TZ never set), 5 h behind in New York (4 h in
+ * summer). "Nov 28 2026" "10:15:00"; a day below 10 is space-padded ("Dec  2 2026") */
+static inline int64_t rtcj_build_text_unix(const char *date, const char *hms) {
+    static const char mon[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    int mo = 1;
+    for (int i = 0; i < 12; i++) if (mon[3 * i] == date[0] && mon[3 * i + 1] == date[1] && mon[3 * i + 2] == date[2]) mo = i + 1;
+    const int d = (date[4] == ' ' ? 0 : date[4] - '0') * 10 + (date[5] - '0');
+    const int y = (date[7] - '0') * 1000 + (date[8] - '0') * 100 + (date[9] - '0') * 10 + (date[10] - '0');
+    const int h = (hms[0] - '0') * 10 + (hms[1] - '0'), mi = (hms[3] - '0') * 10 + (hms[4] - '0'), se = (hms[6] - '0') * 10 + (hms[7] - '0');
+    return rtcj_days(y, mo, d) * 86400 + h * 3600 + mi * 60 + se;
+}
+static inline int64_t rtcj_build_unix(void) {
+#ifdef PT_BUILD_UNIX
+    return (int64_t)PT_BUILD_UNIX;
+#else
+    return rtcj_build_text_unix(__DATE__, __TIME__);
+#endif
+}
 /* (0.4.4) what the boot gives the clock back from the save's stamp: the stamp, or 0 (the build time) past the cap */
 static inline int64_t rtcj_seed_stamp(int64_t st) { return rtcj_unix_sane(st) ? st : 0; }
 /* (0.4.4 audit CK-1) A PCF85063 found in 12-HOUR mode at a boot: is the clock the ESP32 kept through the restart kept?
@@ -89,7 +134,7 @@ static inline int rtcj_one(const uint8_t b[7], int64_t *unix_out) {
         !rtcj_bcd(b[3] & 0x3f, 1, 31, &d) || !rtcj_bcd(b[5] & 0x1f, 1, 12, &mo) || !rtcj_bcd(b[6], 0, 99, &y)) return RTCJ_STOPPED;
     y += 2000;
     if (y < RTCJ_YEAR_MIN) return RTCJ_STOPPED;           /* a chip that lost its power starts again at 2000 */
-    if (y > RTCJ_YEAR_MAX) return RTCJ_STOPPED;           /* (0.4.4) a chip never set: a year past the cap (above) */
+    if (y > rtcj_year_max()) return RTCJ_STOPPED;         /* (0.4.4) a chip never set: a year past the cap (above) */
     if (d > mdays[mo - 1] + (mo == 2 && y % 4 == 0)) return RTCJ_STOPPED;   /* (2000..2099: every fourth year leaps) */
     *unix_out = rtcj_days(y, mo, d) * 86400 + h * 3600 + mi * 60 + s;
     return RTCJ_OK;

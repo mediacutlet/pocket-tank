@@ -46,6 +46,12 @@ bool radio_hosted_sta(void);
    record mapped into c */
 #include "home_net.h"
 int radio_hosted_c6_flash(home_net_c6_t *c);
+/* (0.4.5) may an update over Wi-Fi write the app slot `target` (the C6's stage, home_net.h home_net_stage)? HN_STAGE_* */
+#include "esp_partition.h"
+int radio_hosted_stage_rule(const esp_partition_t *target);
+/* (0.4.5) a check of the radio chip's update (or the boot's greeting) is under way (c6_ho.h c6_ho_holds_restart): no keeper
+   restart now - CHECK FOR UPDATES, ADD A NETWORK, SWAP IN, ERASE EVERYTHING say NOT YET instead (main.c radio_says_not_yet) */
+bool radio_hosted_update_waits(void);
 /* (0.4.4) the radio's one owner, the link or the station (HN_LINK / HN_STATION): false = the other has it */
 bool radio_hosted_claim(uint8_t who);
 void radio_hosted_release(uint8_t who);

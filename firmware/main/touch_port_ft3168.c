@@ -54,6 +54,7 @@
 #include "freertos/task.h"
 #include <math.h>
 #include "xt_notice.h"
+#include "i2c_guard.h"     /* (0.4.5) the touch chip's reset pin is the I2C guard's last clear */
 /* the big screens' own touch chips (the 10.1's GT911, the Tab5's ST712x) and their maps: on the boards only - the
    simulator's --selftest-touch-port runs this file against its stand-in chip in every world (TOUCH_PORT_HOST) */
 #if defined(TANK_P4) && !defined(TOUCH_PORT_HOST)
@@ -66,6 +67,15 @@
 static const char *TAG = "touch";
 static esp_lcd_touch_handle_t s_tp;
 static bool s_down; static int64_t s_press_us; static float s_px, s_py;
+static int64_t s_tank_tap_us;                              /* THE FEEDING BURST (touch_gate.h): the press of the last tap the bare tank, or an
+                                                              announcement over it, took */
+static int64_t s_burst_at; static bool s_burst;            /* ... the announcement up now came at s_burst_at, and the keeper was tapping */
+static uint32_t s_burst_serial;                            /* ... which card that was judged for (notice_t.serial): one judgment and one window a card */
+#ifdef TOUCH_PORT_HOST
+static bool s_burst_off;                                   /* (the sim's control: the feeding burst ignored, as before 0.4.5) */
+void touch_port_debug_burst_off(bool on) { s_burst_off = on; }
+int64_t touch_port_debug_burst_at(bool *on) { if (on) *on = s_burst; return s_burst_at; }   /* (the sim: when the card up was judged, and how) */
+#endif
 static open_wait_t s_pg_wait;    /* A PAGE A TAP BROUGHT (0.4.1 audit round 1, TCH-4): the keeper page, the shop, the collection - a
                                     tap that changes between them stamps it, and a tap pressed within OPEN_WAIT_US is that tap's
                                     double (spent; THE TOUCH RULE, never restarted): a doubled shop X or collection CLOSE shut the keeper
@@ -250,8 +260,10 @@ static i2c_master_dev_handle_t s_ft;
 static bool ft3168_init(void) {
     gpio_config_t rst = { .pin_bit_mask = 1ULL << W_PIN_TP_RST, .mode = GPIO_MODE_OUTPUT };
     gpio_config(&rst); gpio_sleep_sel_dis(W_PIN_TP_RST);
-    gpio_set_level(W_PIN_TP_RST, 0); vTaskDelay(pdMS_TO_TICKS(10));
-    gpio_set_level(W_PIN_TP_RST, 1); vTaskDelay(pdMS_TO_TICKS(300));   /* its boot: it answers nothing sooner */
+    i2c_guard_lock(); gpio_set_level(W_PIN_TP_RST, 0); i2c_guard_holder_parked(true); i2c_guard_unlock(); vTaskDelay(pdMS_TO_TICKS(10));
+    i2c_guard_lock(); gpio_set_level(W_PIN_TP_RST, 1); i2c_guard_holder_parked(false); i2c_guard_unlock();   /* (0.4.5: the pin is the I2C guard's
+                                                                                                               last clear too - its writes under its lock) */
+    vTaskDelay(pdMS_TO_TICKS(300));   /* its boot: it answers nothing sooner */
     if (i2c_master_probe(board_i2c_bus(), I2C_ADDR_FT3168, 50) != ESP_OK) { ESP_LOGW(TAG, "no FT3168"); return false; }
     i2c_device_config_t cfg = { .dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = I2C_ADDR_FT3168, .scl_speed_hz = 400000,
                                 .flags.disable_ack_check = 1 };
@@ -847,6 +859,18 @@ void touch_port_poll(tank_t *t) {
         if (nvis && !s_nvis_was && (notice_came_back() || notice_after_page())) open_wait_start(&s_notice_back, now);   /* (0.4.3 audit r2, R2-4:
                                                                 also one that queued under the page, or that the closing tap earned - its
                                                                 double's second half took it unread) */
+        if (nvis && !s_nvis_was && nt->serial != s_burst_serial) {   /* THE FEEDING BURST: judged once a card, as it FIRST comes (each queued
+                                                                one on its own). A card that steps aside (the dark, a page, a fish next door)
+                                                                and comes back keeps that judgment and that window: never a second one */
+            int64_t last = s_tank_tap_us;
+            if (touched && !s_modal_last && s_press_us <= now && s_press_us > last) last = s_press_us;   /* (a press still down as it comes
+                                                                is the burst's latest tap: it began then. It stays spent itself, G1) */
+            s_burst_serial = nt->serial; s_burst_at = now;
+            s_burst = nt->kind != NOTICE_LIGHTS_OUT && notice_burst_on(last, now);
+#ifdef TOUCH_PORT_HOST
+            if (s_burst_off) s_burst = false;
+#endif
+        }
         s_nvis_was = nvis; }
     const bool xtn = xt_notice_up();                         /* (0.4.3) THE EXPERIMENTAL TANK'S THANK-YOU: the first poll that finds it up -
                                                                 drawn, not yet on the glass (its frame's flush) - every poll, so it is never stale */
@@ -896,6 +920,15 @@ void touch_port_poll(tank_t *t) {
         else if (r == SET_TAP_SWO_PAGE) ESP_LOGI(TAG, "settings: the SWITCH OFF page %s (%s)", v ? "up" : "closed: NO", render_switch_off_page() == SWO_PG_ASK ? "on battery: SWITCH OFF?" : "THE CABLE IS IN");
         else if (r == SET_TAP_SWITCH_OFF) { s_set_what = r; s_set_val = 0; ESP_LOGI(TAG, "settings: SWITCH OFF"); }
         else if (r == SET_TAP_DARK_GLASS) { s_set = false; s_set_from_shelf = false; spent_lift_set(&s_back); s_set_what = r; s_set_val = 0; ESP_LOGI(TAG, "settings: DARK GLASS (the cable is in)"); }
+        else if (r == SET_TAP_START_OVER) {                  /* (0.4.5) the Tab5's way to the reset prompt: the BOOT chord's guards, and the radio
+                                                                chip's update as SWITCH OFF's (the chord itself does not check that one) */
+            spent_lift_set(&s_back);
+            if (s_tlock || s_cf || adv_up() || link_dev_busy())
+                ESP_LOGI(TAG, "settings: the title held - START OVER? not now (%s)", s_tlock ? "the padlock" : s_cf ? "a prompt up" : adv_up() ? "ADVANCED up" : "the radio chip's update");
+            else { s_set_what = r; s_set_val = 0; s_set_from_shelf = false;   /* main opens the prompt, MY TANKS shut FIRST (its buffer and its
+                                                                       state: shelf_close), as the BOOT chord does - the prompt then replaces the pages */
+                   ESP_LOGI(TAG, "settings: the title held %.0f s - START OVER?", ADV_BOOT_HOLD_S); }
+        }
 #endif
         else if (r == SET_TAP_LINK && s_jelly) ESP_LOGI(TAG, "settings: LINK - not in a jelly tank (its fish are on the shelf)");
         else if (r == SET_TAP_LINK) { s_set = false; s_set_from_shelf = false; spent_lift_set(&s_back); page_gate_open(&s_page_gate, now); link_dev_page_open(t); }   /* link mode over the live tank (0.4) */
@@ -1077,10 +1110,14 @@ void touch_port_poll(tank_t *t) {
                                                                        and leaves the notice up. Not under the GIVE modal, drawn over it: its
                                                                        taps are the modal's - BACK went to the notice, 0.4.1 audit TCH-8) */
                 if (s_notice_back.on && open_wait_spent_at(&s_notice_back, s_press_us, now)) { ESP_LOGI(TAG, "tap at %.0f,%.0f - spent (the announcement just came back: the double of the tap that closed the page)", s_px, s_py); goto released; }
+                const bool through = !modal && notice_burst_through(s_burst, s_burst_at, s_press_us, render_notice_hit(s_px, s_py));   /* THE FEEDING BURST */
+                if (!modal) s_tank_tap_us = s_press_us;      /* (a tap on the card over the bare tank is one of the burst's too) */
+                if (through) ESP_LOGI(TAG, "tap at %.0f,%.0f - past the announcement to the tank (it came during a feeding burst %d ms ago)", s_px, s_py, (int)((s_press_us - s_burst_at) / 1000));
+                else {
                 int ef = render_notice_evolve_tap(t, s_px, s_py);   /* (0.4.3) ON the READY TO EVOLVE card: its reveal; beside it: closed */
                 bool took = notice_dismiss_held((float)(now - s_press_us) / 1e6f); ESP_LOGI(TAG, "tap %s the announcement", notice_current() ? "held by" : "closed");
                 if (took && !notice_current() && ef >= 0) { s_sel = -1; setup_begin_evolve_tank(t, ef); ESP_LOGI(TAG, "the READY TO EVOLVE card tapped: %s's reveal", t->fish[ef].name); }
-                if (took) goto released; }
+                if (took) goto released; } }
             if (s_set || s_upd || back || adv_up() || link_dev_page_up()) goto released;   /* the settings / updates page had the glass (their touch calls above) */
             if ((s_ms || s_shop || s_coll) && open_wait_spent_at(&s_pg_wait, s_press_us, now)) {   /* the tap that brought this page, doubled (above) */
                 ESP_LOGI(TAG, "page tap at %.0f,%.0f - spent (the double of the tap that brought the page)", s_px, s_py);
@@ -1166,6 +1203,7 @@ void touch_port_poll(tank_t *t) {
                 goto released;
             }
             if (!quick && !s_press_btn) goto released;      /* the bare tank: a slow press is a tap only where it landed on a button (bare_button_at) */
+            s_tank_tap_us = s_press_us;                     /* (THE FEEDING BURST: the tank took a tap) */
             if (open_wait_spent_at(&s_crit_back, s_press_us, now)) {   /* the double of the DONE / CANCEL that put a critter's card back (0.4.2): DONE and
                                                                    CANCEL stand over the card's arrows - a kid's double tap stepped it to another critter */
                 ESP_LOGI(TAG, "tap at %.0f,%.0f - spent (the double of the tap that closed the name wheel)", s_px, s_py);

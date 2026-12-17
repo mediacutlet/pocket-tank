@@ -1,0 +1,20 @@
+now 1797541743
+glass 1 shelf 0
+tank id 1 type 0 variant 0 time 0 name MY TANK
+sd balance 24895 earned 30130 unlocks 40d40eff shelved 00000088 locked 00000004 bg 9
+critter 0 name turbo
+critter 1 name spike
+critter 2 name pinch
+critter 3 name kelpy
+critter 4 name inky
+breed owned 1 slot0 1 slot1 -1 lab 1
+castle stage 3 octopus growth 6566 found 0 paid 0 fav 9
+pieces castle 300.0 2 coral 0.0 2 000000 plant 0.0 volcano 0.0 cluster 0.0 tree 0.0 0
+fish 5
+fish 0 name otto uid 57357aef parents 00000000 00000000 preset 1 stage 3 genes 0 0 0 color ff725c fin b83a43 away 0 eaten 1 ms 00000e29 evo 17 offer 0000 declined 0000 wait 0 body 0 0 finl 0 0 0 lab 0 trust 5.000 from 0 lived 86580
+fish 1 name mira uid b15a464d parents 00000000 00000000 preset 2 stage 3 genes 0 0 0 color 78d67d fin 3f8b55 away 0 eaten 1 ms 00000f21 evo 0 offer c901 declined 0000 wait 0 body 0 0 finl 0 0 0 lab 0 trust 5.000 from 0 lived 86580
+fish 2 name pip uid 05ac726d parents 57357aef b15a464d preset 3 stage 3 genes 0 0 3 color ff725c fin b83a43 away 0 eaten 0 ms 00001e10 evo 0 offer 0000 declined 20a4 wait 77780 body 0 0 finl 0 0 0 lab 0 trust 4.000 from 0 lived 86580
+fish 3 name lalo uid 3824c02a parents 57357aef b15a464d preset 4 stage 1 genes 0 0 3 color ff725c fin b83a43 away 1 eaten 0 ms 00000230 evo 0 offer 0000 declined 0000 wait 0 body 0 0 finl 0 0 0 lab 0 trust 4.000 from 0 lived 86580
+fish 4 name labby uid e096a479 parents 00000000 00000000 preset 5 stage 1 genes 1 2 1 color 30a0e0 fin 1b5c81 away 0 eaten 1 ms 00004321 evo 0 offer 0000 declined 0000 wait 0 body 190 80 finl 131 111 91 lab 1 trust 4.000 from 27 lived 86580
+collection 0
+back on 1

@@ -5,7 +5,8 @@
  *    PMIC's power-on / power-off sources, IRQ status and protection settings as this boot found them, the build, and
  *    what the run before was doing when it stopped (its breadcrumb in RTC memory, when a reset kept that memory).
  *  - A PANIC record after a crash: the PC, the exception, the task and 8 backtrace addresses (the panic handler is
- *    wrapped; the record waits in RTC memory and is written at the next boot).
+ *    wrapped; the record waits in RTC memory and is written at the next boot). On a watchdog's panic (0.4.5) a second
+ *    P record follows it: THE OTHER CORE's task, and its PC + backtrace when ESP-IDF kept its frame (BB_PANIC_OTHER).
  *  - HEARTBEATS while running: every 5 min and at each change (the sleep's grace in and out, power-off, deep sleep,
  *    light off / on, link up / down, a panel-rail heal, a burst of I2C failures, a bus recovery): uptime, wall time,
  *    the state, the battery, the heap, the I2C failures and the last chip that failed, the frame rate.
@@ -47,7 +48,7 @@ void blackbox_rwdt_disarm(void);          /* before deep sleep / a power-off */
 void blackbox_tick(int64_t now_us, const bb_state_t *s);   /* ~every 10 s, and each grace slice: the 5-min heartbeat, the edges */
 void blackbox_event(int ev, const bb_state_t *s);          /* a heartbeat now, with this event */
 void blackbox_print(bool all);            /* director `blackbox [all]` */
-void blackbox_test(const char *what);     /* director `blackbox test rwdt|panic` (dev tests: the chip restarts) */
+void blackbox_test(const char *what);     /* director `blackbox test rwdt|panic|iwdt` (dev tests: the chip restarts) */
 #else   /* the big screens (TANK_P4): no black box in flash and no RTC watchdog in 0.4.3 - they have never run there. The
            source is left out (CMakeLists.txt); since 0.4.4 a breadcrumb in RTC memory only (blackbox_p4.c: the run
            before, printed at the start), the rest empty inlines, so the callers stay as they are */

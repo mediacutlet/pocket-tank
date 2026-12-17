@@ -70,7 +70,8 @@ typedef struct __attribute__((packed)) {
     uint8_t  crumb_i2c;                   /* ... an I2C address in flight when it stopped (0 = none) */
     uint8_t  tries;                       /* board-identification tries this boot (1 = the first answered) */
     uint8_t  panel_restarts;              /* restarts in a row for a panel that did not come up (the watch's build) */
-    uint8_t  pad;
+    uint8_t  touch_rst;                   /* (0.4.5, was pad: 0 in older records) the boot clear and the touch chip's reset, I2C_GUARD_BT_*:
+                                             1 pulsed, 2 the line came up with it in reset (it held the bus), 4 let go by itself, 8 in reset since a deep sleep */
     uint16_t crumb_i2c_fails;             /* ... I2C failures counted in that run */
     uint8_t  spare[6];
 } bb_boot_t;
@@ -82,10 +83,15 @@ typedef struct __attribute__((packed)) {
     char     task[12];
     uint32_t bt[8];                       /* backtrace PCs; nbt of them are real */
 } bb_panic_t;
+#define BB_PANIC_OTHER   0x80             /* (0.4.5) in exception: this P record is THE OTHER CORE at the panic just before it (a
+                                             watchdog's): its task, and its frame when ESP-IDF kept one (nbt 0: none). excvaddr 0 */
 
 /* heartbeat events */
 enum { BB_EV_TICK = 0, BB_EV_BOOTED, BB_EV_GRACE_IN, BB_EV_GRACE_OUT, BB_EV_POWEROFF, BB_EV_DEEP_SLEEP, BB_EV_LIGHT_OFF,
        BB_EV_LIGHT_ON, BB_EV_LINK_UP, BB_EV_LINK_DOWN, BB_EV_PANEL_HEAL, BB_EV_I2C_BURST, BB_EV_I2C_RECOVER, BB_EV_RESTART,
+       BB_EV_TOUCH_HELD_BUS,              /* (0.4.5, appended: an older reader prints "?") the run's recovery pulsed the touch chip's reset and the line
+                                             came up with it in reset: the touch chip held the bus */
+       BB_EV_TOUCH_RESET_NOT,             /* ... pulsed, and the line did not come up in reset (still held, or let go by itself after) */
        BB_EV_COUNT };
 /* heartbeat state bits */
 #define BB_S_NIGHT    0x01                /* the tank light is off */

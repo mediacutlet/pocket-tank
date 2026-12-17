@@ -53,6 +53,7 @@
 #include "lwip/netdb.h"
 #include "cJSON.h"
 #include "esp_mac.h"
+#include "esp_attr.h"
 #include "esp_random.h"
 #include "mbedtls/sha256.h"
 #include "freertos/FreeRTOS.h"
@@ -64,16 +65,21 @@
 /* THE BIG SCREENS (0.4.4, docs/home-wifi-0.4.4.md): this same port over the C6 (esp_wifi_remote through esp_hosted,
  * CONFIG_POCKET_TANK_RADIO_HOSTED). The store, the scan, the connect and the time are the pocket boards' code as it
  * stands; what differs is in NET_HOSTED blocks: the radio is radio_hosted.c's (never deinit, kept for the boot), the
- * station never runs while the tank link is up (common/home_net.h), and the update check and download are NET_TLS's -
- * not on the big screens yet (they answer NET_ERR_LATER). The pocket boards compile none of the NET_HOSTED code. */
+ * station never runs while the tank link is up (common/home_net.h). The pocket boards compile none of the NET_HOSTED code.
+ * (0.4.5, docs/home-wifi-0.4.4.md section 12) THE UPDATE OVER WI-FI on the big screens: the check and the download are the
+ * pocket boards' own (NET_TLS), with two big-screen rules in do_install - the C6's stage in ota_1 is never written over
+ * while the radio chip may still need it (home_net_stage), and only a radio image is taken (the marker's "hosted" tag).
+ * The Hatchery Crew's board code and check stay off there, as in 0.4.4 (NET_CREW: nothing new on the UPDATES page). */
 #ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
 #define NET_HOSTED 1
-#define NET_TLS    0                                        /* stage 2 (the update check) turns this on */
+#define NET_TLS    1
+#define NET_CREW   0
 #include "radio_hosted.h"
 #include "home_net.h"
 #else
 #define NET_HOSTED 0
 #define NET_TLS    1
+#define NET_CREW   1
 #endif
 
 static const char *TAG = "net";
@@ -91,7 +97,14 @@ static const char *TAG = "net";
  * after esp_app_desc_t - a fixed offset in the image (PT_BOARD_MARKER_OFFSET;
  * tools/make_ota_manifest.py and make_installer.py read it back from the .bin) */
 typedef struct { char magic[8]; char board[24]; } pt_board_marker_t;
+#if NET_HOSTED
+/* (0.4.5) a big screen's RADIO image says so after its board's name and the name's 0 (every reader - the tools, the
+   install pages, an older tank - stops at that 0): a radio tank takes only a radio image over Wi-Fi. A build without the
+   radio installed there would leave it with no Wi-Fi and no link, and no way back but the cable (HN_RADIO_TAG) */
+const __attribute__((section(".rodata_custom_desc"), used)) pt_board_marker_t pt_board_marker = { PT_BOARD_MAGIC, PT_BOARD "\0" HN_RADIO_TAG };
+#else
 const __attribute__((section(".rodata_custom_desc"), used)) pt_board_marker_t pt_board_marker = { PT_BOARD_MAGIC, PT_BOARD };
+#endif
 
 /* ---- the store ---- */
 static bool nvs_get_str_ns(const char *key, char *out, size_t cap) {
@@ -241,7 +254,7 @@ bool net_port_set_manifest_url(const char *url) {           /* NULL / "" = back 
  * flash would not keep is tried once, never shown - given to Turbo it would be
  * gone at the next boot - and the next boot tries again (0.4.1 audit F2: a
  * refused write was a new code, a SHA-256 and an NVS write every frame). */
-#if NET_TLS
+#if NET_CREW
 static char s_code[NET_CODE_LEN + 1];
 static int8_t s_code_st;                                    /* 0 not yet, 1 read or kept, -1 made and NOT kept */
 bool net_port_board_code(char out[NET_CODE_LEN + 1]) {
@@ -272,7 +285,7 @@ static void crew_set(int on) {
     nvs_handle_t h; if (nvs_open(WIFI_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
     nvs_set_u8(h, "crew", on ? 1 : 0); nvs_commit(h); nvs_close(h);
 }
-#else   /* (a big screen before its update check: no board code and no crew, as in 0.4.3 - the code is only for the crew check) */
+#else   /* (a big screen: no board code and no crew, as in 0.4.3 and 0.4.4 - the code is only for the crew check, docs/home-wifi-0.4.4.md 12) */
 bool net_port_board_code(char out[NET_CODE_LEN + 1]) { out[0] = 0; return false; }
 int net_port_crew(void) { return 0; }
 #endif
@@ -281,6 +294,8 @@ int net_port_crew(void) { return 0; }
 enum { OP_NONE, OP_SCAN, OP_CONNECT, OP_CHECK, OP_INSTALL };
 static volatile int  s_op, s_state, s_err, s_percent;
 static volatile bool s_abort;
+static volatile bool s_finishing;          /* (0.4.5 audit) the install's bytes are all in, the image being checked and armed: a CANCEL is too late */
+static portMUX_TYPE  s_fin_mux = portMUX_INITIALIZER_UNLOCKED;   /* (s_abort and s_finishing decided together: net_port_cancel_settled) */
 static TaskHandle_t  s_task;
 static EventGroupHandle_t s_ev;
 #define EV_GOT_IP       (1 << 0)
@@ -578,9 +593,6 @@ static void nj_start(void *arg) {                           /* (lwIP's thread) *
     if (e == ERR_OK) nj_send(g, &ip); else if (e != ERR_INPROGRESS) nj_done(g, NJ_NONAME);
 }
 static void nj_stop(void *arg) { (void)arg; if (s_nj.pcb) { udp_remove(s_nj.pcb); s_nj.pcb = NULL; } }   /* (lwIP's thread: before the next start) */
-/* lwIP's sockets are not registered with the VFS on a big screen (main/CMakeLists.txt's --wrap): nothing here opens one */
-void __wrap_esp_vfs_lwip_sockets_register(void);
-void __wrap_esp_vfs_lwip_sockets_register(void) { }
 static bool ntp_ask(const char *host, int64_t *unix_out) {
     if (!s_ntp_sem && !(s_ntp_sem = xSemaphoreCreateBinary())) return false;
     xSemaphoreTake(s_ntp_sem, 0);
@@ -596,6 +608,148 @@ static bool ntp_ask(const char *host, int64_t *unix_out) {
     return ok;
 }
 #endif
+/* ---- THE UPDATE HINT (0.4.5, common/upd_hint.h; Strato 12-02 "i like the dns hint idea") ----
+ * Right after the boot's time is got, still joined: at most once a day, ONE TXT question to the network's own name
+ * server (the one DHCP gave), one resend after 500 ms, 1 s in all (1.3 s on a big screen, its stop included); silent whatever happens.
+ * Begun only with HINT_ROOM_US of the time check's budget left. The answer is a hint and
+ * only a hint (upd_hint.h says what a forged one can do: a mark, nothing more). The keeping: NVS wifi/hint, 16 bytes.
+ * Built only with the look (PT_UPD_HINT_SHOW): off, nothing would read the hint, so nothing is asked and nothing is
+ * written - the question is never sent and NVS wifi/hint never touched (the privacy page: the tank goes online for
+ * GitHub and the time, nothing else). The three net_port_hint_ calls then answer "no hint". */
+#include "upd_hint.h"
+#if PT_UPD_HINT_SHOW
+#include "lwip/dns.h"
+#define HINT_NVS_KEY "hint"
+#define HINT_ROOM_US 2000000LL                              /* the ask is begun only with this much of the time check's budget left (its worst: 1.3 s) */
+EXT_RAM_BSS_ATTR static uh_store_t s_hint; EXT_RAM_BSS_ATTR static bool s_hint_read;   /* (PSRAM: no internal RAM for the hint) */
+static uh_store_t *hint_store(void) {                       /* read once a boot, settled against this version at every ask */
+    if (!s_hint_read) {
+        s_hint_read = true; memset(&s_hint, 0, sizeof s_hint);
+        nvs_handle_t h; size_t n = sizeof s_hint;
+        if (nvs_open(WIFI_NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+            if (nvs_get_blob(h, HINT_NVS_KEY, &s_hint, &n) != ESP_OK || n != sizeof s_hint) memset(&s_hint, 0, sizeof s_hint);
+            nvs_close(h);
+        }
+    }
+    return &s_hint;
+}
+static void hint_write(void) {
+    nvs_handle_t h;
+    if (nvs_open(WIFI_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_set_blob(h, HINT_NVS_KEY, &s_hint, sizeof s_hint) == ESP_OK) nvs_commit(h);
+    nvs_close(h);
+}
+static bool s_hint_settled;                                 /* (settled once a boot: the running version does not change in one) */
+static uh_store_t *hint_settled(void) {
+    uh_store_t *st = hint_store();
+    if (!s_hint_settled) { s_hint_settled = true; if (uh_settle(st, PT_RELEASE_NUM)) hint_write(); }
+    return st;
+}
+uint32_t net_port_hint_offer(void) { return uh_offer(hint_settled(), PT_RELEASE_NUM); }
+void net_port_hint_decline(uint32_t rel) { uh_store_t *st = hint_settled(); const uint32_t no = st->no; uh_decline_to(st, rel); if (st->no != no) hint_write(); }
+bool net_port_hint_boot_line(void) { const bool b = uh_boot_line(hint_settled(), PT_RELEASE_NUM); if (b) hint_write(); return b; }
+#if !NET_HOSTED
+/* the pocket boards: a socket, as the time's question is */
+static int hint_ask(const uint8_t *q, size_t qn, uint8_t *r, bool *keep) {   /* the answer's length; 0 = none came */
+    (void)keep;
+    const ip_addr_t *ns = dns_getserver(0);
+    if (!ns || ip_addr_isany(ns) || !IP_IS_V4(ns)) return 0;
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(53) };
+    to.sin_addr.s_addr = ip4_addr_get_u32(ip_2_ip4(ns));
+    int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP), n = 0;
+    if (s < 0) return 0;
+    struct timeval tv = { .tv_usec = UH_WAIT_MS * 1000 };
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    if (connect(s, (struct sockaddr *)&to, sizeof to) != 0) { close(s); return 0; }   /* (connected: only the name server is heard) */
+    for (int k = 0; k < 2 && n <= 0; k++) {                 /* the question, and once more if 500 ms pass in silence */
+        if (send(s, q, qn, 0) != (int)qn) break;
+        n = recv(s, r, UH_MSG_MAX, 0);                      /* (a larger datagram comes cut to UH_MSG_MAX: refused as oversized) */
+    }
+    close(s);
+    return n > 0 ? n : 0;
+}
+#else
+/* the big screens: lwIP's raw UDP on its own thread, as the time's question is (no socket layer in the radio image) */
+enum { HJ_WAIT, HJ_GOT, HJ_FAIL };
+EXT_RAM_BSS_ATTR static struct { struct udp_pcb *pcb; volatile int st; volatile uint32_t gen; const uint8_t *q; size_t qn; uint8_t *r; volatile int n; volatile bool stopped; } s_hj;
+static SemaphoreHandle_t s_hj_sem;
+static void hj_done(uint32_t g, int st) { if (g != s_hj.gen || s_hj.st != HJ_WAIT) return; s_hj.st = st; xSemaphoreGive(s_hj_sem); }
+static void hj_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *a, u16_t port) {   /* (lwIP's thread) */
+    (void)pcb; (void)a; (void)port;
+    if (!p) return;
+    const uint32_t g = (uint32_t)(uintptr_t)arg;
+    if (g == s_hj.gen && s_hj.st == HJ_WAIT) {
+        const int n = p->tot_len < UH_MSG_MAX ? p->tot_len : UH_MSG_MAX;   /* (larger: cut to UH_MSG_MAX, refused as oversized) */
+        pbuf_copy_partial(p, s_hj.r, (u16_t)n, 0); s_hj.n = n; hj_done(g, HJ_GOT);
+    }
+    pbuf_free(p);
+}
+static void hj_send(void *arg) {                            /* (lwIP's thread) the question; again for the resend */
+    const uint32_t g = (uint32_t)(uintptr_t)arg;
+    if (g != s_hj.gen) return;
+    const ip_addr_t *ns = dns_getserver(0);
+    if (!ns || ip_addr_isany(ns) || !IP_IS_V4(ns)) { hj_done(g, HJ_FAIL); return; }
+    if (!s_hj.pcb && !(s_hj.pcb = udp_new())) { hj_done(g, HJ_FAIL); return; }
+    udp_recv(s_hj.pcb, hj_recv, arg);                        /* (at every send: a pcb an earlier ask could not stop answers to this one) */
+    if (udp_connect(s_hj.pcb, ns, 53) != ERR_OK) { hj_done(g, HJ_FAIL); return; }   /* (connected: only the name server is heard) */
+    struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, (u16_t)s_hj.qn, PBUF_RAM);
+    if (!p) { hj_done(g, HJ_FAIL); return; }
+    memcpy(p->payload, s_hj.q, s_hj.qn);
+    if (udp_send(s_hj.pcb, p) != ERR_OK) hj_done(g, HJ_FAIL);
+    pbuf_free(p);
+}
+static void hj_stop(void *arg) { (void)arg; if (s_hj.pcb) { udp_remove(s_hj.pcb); s_hj.pcb = NULL; } s_hj.stopped = true; xSemaphoreGive(s_hj_sem); }
+/* the worst case: two 500 ms waits and 300 ms for the stop, 1.3 s (the pocket boards' socket: two 500 ms waits) */
+static int hint_ask(const uint8_t *q, size_t qn, uint8_t *r, bool *keep) {
+    if (!s_hj_sem && !(s_hj_sem = xSemaphoreCreateBinary())) return 0;
+    xSemaphoreTake(s_hj_sem, 0);
+    s_hj.q = q; s_hj.qn = qn; s_hj.r = r; s_hj.n = 0; s_hj.st = HJ_WAIT;
+    const uint32_t g = ++s_hj.gen;
+    for (int k = 0; k < 2 && s_hj.st == HJ_WAIT; k++) {
+        if (tcpip_try_callback(hj_send, (void *)(uintptr_t)g) != ERR_OK) break;   /* (try: never waits on a full lwIP mailbox) */
+        xSemaphoreTake(s_hj_sem, pdMS_TO_TICKS(UH_WAIT_MS));
+    }
+    const int n = s_hj.st == HJ_GOT ? s_hj.n : 0;
+    ++s_hj.gen;                                              /* (anything later is this ask's: dropped) */
+    s_hj.stopped = false;                                    /* the pcb gone ON lwIP's thread before r may go: no answer is mid-copy into it */
+    bool queued = false;                                     /* the stop, tried again while lwIP's mailbox is full; 300 ms in all */
+    for (int64_t t0 = esp_timer_get_time(), left; !s_hj.stopped && (left = 300000 - (esp_timer_get_time() - t0)) > 0; ) {
+        if (!queued) queued = tcpip_try_callback(hj_stop, NULL) == ERR_OK;
+        xSemaphoreTake(s_hj_sem, pdMS_TO_TICKS(left < 50000 ? (left + 999) / 1000 : 50));
+    }
+    if (!s_hj.stopped) *keep = true;                         /* (lwIP's thread did not get to it: r is left to it, never freed) */
+    return n;
+}
+#endif
+static void hint_after_time(int64_t now) {                  /* (the time just got, the network still joined) */
+    uh_store_t *st = hint_settled();
+    uint8_t mac[6] = { 0 }; esp_efuse_mac_get_default(mac);   /* (the base MAC: the P4 has no Wi-Fi MAC of its own) */
+    if (!uh_due(st, now, uh_spread(mac))) return;
+    char name[UH_NAME_MAX]; uint8_t q[UH_NAME_MAX + 18];
+    const char *board = update_target_board();
+    size_t qn = uh_name(board, name, sizeof name) ? uh_query(q, sizeof q, name, (uint16_t)esp_random()) : 0;
+    uint8_t *r = qn ? heap_caps_malloc(UH_MSG_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : NULL;   /* (PSRAM: no internal RAM for it) */
+    if (!r) return;
+    const int64_t t0 = esp_timer_get_time();
+    bool keep = false;
+    const int n = hint_ask(q, qn, r, &keep);
+    uint32_t rel = 0;
+    const int got = n ? uh_answer(r, (size_t)n, q, qn, board, &rel) : UH_SILENT;
+    if (!keep) free(r);
+    uh_asked(st, now, got, rel);
+    hint_write();
+    char w[20] = ""; if (rel) uh_words(rel, w, sizeof w);
+    ESP_LOGI(TAG, "hint: %s: %s %s in %d ms%s", name, got == UH_GOT ? "names" : got == UH_NONE ? "no hint in the answer" : "no answer",
+             w, (int)((esp_timer_get_time() - t0) / 1000), got != UH_GOT ? "" : uh_offer(st, PT_RELEASE_NUM) ? " - newer: kept" : " - not newer");
+}
+#if NET_TLS
+static void hint_real(uint32_t latest) { uh_store_t *st = hint_settled(); if (uh_real(st, latest)) hint_write(); }   /* (update mode's real check) */
+#endif
+#else   /* !PT_UPD_HINT_SHOW: no ask, no keeping */
+uint32_t net_port_hint_offer(void) { return 0; }
+void net_port_hint_decline(uint32_t rel) { (void)rel; }
+bool net_port_hint_boot_line(void) { return false; }
+#endif  /* PT_UPD_HINT_SHOW */
 /* A dark glass is waiting: three tries of 10 s, all of it inside 30 s
  * (Strato, 2026-10-23; it was two of 8 s, and one when the first sweep
  * missed the router); a router not seen is swept for until the 30 s are
@@ -715,6 +869,12 @@ bool net_time_sync(int64_t *unix_out, int64_t *at_us, bool quick) {
                 if (i && esp_timer_get_time() > deadline) break;  /* the first server is always asked */
                 if (ntp_ask(HOSTS[i], unix_out)) { *at_us = esp_timer_get_time(); ok = true; }
             }
+#if PT_UPD_HINT_SHOW
+            if (ok) (void)hint_settled();                      /* (settled here, after the time: never first on the render task's frame) */
+            if (ok && esp_timer_get_time() < deadline - HINT_ROOM_US)   /* (0.4.5: the update hint, 1.3 s at most - only with room left in the
+                                                                           budget, so it never carries the check past it nor the big screens' cap) */
+                hint_after_time(*unix_out + (esp_timer_get_time() - *at_us) / 1000000);
+#endif
             if (ok) snprintf(s_why, sizeof s_why, "on the network at try %d", s_tries);
             else snprintf(s_why, sizeof s_why, "on the network (try %d), but no time server answered", s_tries);
         }
@@ -791,6 +951,7 @@ static int http_get_small(const char *url, char *buf, int cap, int timeout_ms, i
     return status;
 }
 
+#if NET_CREW
 /* the crew check: the board's code hashed (the code itself never leaves the
  * board), the board it IS. 200 {"crew":true,"manifest":"https://..."} -> that
  * manifest; {"crew":true} -> crew, the release channel; 404 or "crew":false
@@ -819,6 +980,7 @@ static void crew_check(char *manifest, size_t cap, char *buf, int bufcap) {
     } else ESP_LOGW(TAG, "crew: an answer without \"crew\" - the release channel");
     cJSON_Delete(root);
 }
+#endif
 
 static int fetch_manifest(const char *url, char *buf) {   /* the manifest at url into s_m / s_app_url: a NET_ERR_* */
     ESP_LOGI(TAG, "manifest: %s", url);
@@ -836,7 +998,11 @@ static void do_check(void) {
     crew_manifest[0] = 0;
     char override[NET_URL_MAX + 1];
     bool test_channel = nvs_get_str_ns("url", override, sizeof override) && override[0];   /* the director's `ota url` wins */
+#if NET_CREW
     if (!test_channel) crew_check(crew_manifest, NET_URL_MAX + 1, buf, 4096);
+#else
+    (void)test_channel;
+#endif
     const char *url = !test_channel && crew_manifest[0] ? crew_manifest : net_port_manifest_url();
     int err = fetch_manifest(url, buf);
     if (err != NET_ERR_NONE && url == crew_manifest) {   /* the early manifest would not come (a 404, a 5xx, no answer, a page we
@@ -849,6 +1015,13 @@ static void do_check(void) {
     if (err == NET_ERR_NONE) {
         ESP_LOGI(TAG, "manifest: release %s for %s (build %s), app %lu B at %s%s", s_m.release, s_m.board[0] ? s_m.board : "NO BOARD", s_m.build,
                  (unsigned long)s_m.app_size, s_app_url, s_m.needs_cable ? " - NEEDS THE CABLE" : "");
+#if PT_UPD_HINT_SHOW
+        hint_real(s_m.release_num);                         /* (0.4.5) the real latest: a hint is never ahead of it */
+#endif
+#if NET_HOSTED
+        ESP_LOGI(TAG, "check: after its TLS | internal heap lowest %u KB; the worker's stack %u B never used",   /* (the bench sheet's) */
+                 (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024, (unsigned)uxTaskGetStackHighWaterMark(NULL) * (unsigned)sizeof(StackType_t));
+#endif
         s_state = NET_DONE;
     } else { s_err = err; s_state = NET_FAILED; }
 }
@@ -859,6 +1032,13 @@ static void do_install(void) {
     const esp_partition_t *slot = esp_ota_get_next_update_partition(NULL);
     if (!slot) { s_err = NET_ERR_SPACE; s_state = NET_FAILED; return; }
     if (s_m.app_size && s_m.app_size > slot->size) { ESP_LOGE(TAG, "image %lu B > slot %lu B", (unsigned long)s_m.app_size, (unsigned long)slot->size); s_err = NET_ERR_SPACE; s_state = NET_FAILED; return; }
+#if NET_HOSTED
+    {   /* (0.4.5) the C6's stage in ota_1: asked again here, before the first byte (update.c asked at the check), from the
+           flash and the record as they are now (common/home_net.h home_net_stage) */
+        const int sr = radio_hosted_stage_rule(slot);
+        if (sr != HN_STAGE_FREE) { s_err = sr == HN_STAGE_WAIT ? NET_ERR_RADIO_UPDATE : NET_ERR_CABLE; s_state = NET_FAILED; return; }
+    }
+#endif
     ESP_LOGI(TAG, "download %s -> %s (0x%lx)", s_app_url, slot->label, (unsigned long)slot->address);
     esp_err_t e = esp_https_ota_begin(&oc, &s_ota);
     if (e != ESP_OK) { ESP_LOGE(TAG, "ota begin: %s", esp_err_to_name(e)); s_err = NET_ERR_DOWNLOAD; s_state = NET_FAILED; return; }
@@ -875,6 +1055,10 @@ static void do_install(void) {
             const char *want = update_target_board();       /* the board this IS (0.3.9.3), not always this build's */
             bool ok = esp_partition_read(slot, PT_BOARD_MARKER_OFFSET, &mk, sizeof mk) == ESP_OK
                    && !memcmp(mk.magic, PT_BOARD_MAGIC, sizeof mk.magic) && !strncmp(mk.board, want, sizeof mk.board);
+#if NET_HOSTED
+            if (ok && !home_net_radio_image(mk.board, sizeof mk.board, want)) {   /* (0.4.5) this board's, but a build without the radio */
+                ok = false; ESP_LOGE(TAG, "download: the image is for %s but WITHOUT the radio - refused (it would leave no Wi-Fi and no link)", want); }
+#endif
             if (!ok) {
                 mk.board[sizeof mk.board - 1] = 0;
                 ESP_LOGE(TAG, "download: the image is for board \"%s\", this is %s - refused", memcmp(mk.magic, PT_BOARD_MAGIC, 8) ? "(no marker)" : mk.board, want);
@@ -886,25 +1070,42 @@ static void do_install(void) {
         int64_t now = esp_timer_get_time();
         if (now - last_log > 5000000) { ESP_LOGI(TAG, "download: %d / %d bytes (%d%%)", got, total, s_percent); last_log = now; }
     }
-    if (s_abort) { esp_https_ota_abort(s_ota); s_ota = NULL; s_err = NET_ERR_ABORTED; s_state = NET_FAILED; ESP_LOGW(TAG, "download aborted"); return; }
+    bool aborted;                                           /* (0.4.5 audit) the abort and the point of no return, one decision: a CANCEL settled
+                                                               by the page (net_port_cancel_settled) is honored here, or it saw s_finishing */
+    taskENTER_CRITICAL(&s_fin_mux); aborted = s_abort; if (!aborted) s_finishing = true; taskEXIT_CRITICAL(&s_fin_mux);
+    if (aborted) { esp_https_ota_abort(s_ota); s_ota = NULL; s_err = NET_ERR_ABORTED; s_state = NET_FAILED; ESP_LOGW(TAG, "download aborted"); return; }
     if (e != ESP_OK || !esp_https_ota_is_complete_data_received(s_ota)) {
         ESP_LOGE(TAG, "download: %s%s", esp_err_to_name(e), e == ESP_OK ? " (incomplete)" : "");
         esp_https_ota_abort(s_ota); s_ota = NULL;
         s_err = e == ESP_ERR_OTA_VALIDATE_FAILED || e == ESP_ERR_IMAGE_INVALID ? NET_ERR_VERIFY : NET_ERR_DOWNLOAD; s_state = NET_FAILED; return;
     }
+#if NET_HOSTED
+    ESP_LOGI(TAG, "download: all in - verifying | internal heap %u KB free, lowest %u KB; the worker's stack %u B never used",   /* (the bench sheet's) */
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024, (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024,
+             (unsigned)uxTaskGetStackHighWaterMark(NULL) * (unsigned)sizeof(StackType_t));
+#endif
     e = esp_https_ota_finish(s_ota); s_ota = NULL;          /* verifies the image (the signature too) and arms the slot */
     if (e != ESP_OK) {
         ESP_LOGE(TAG, "ota finish: %s", esp_err_to_name(e));
         s_err = e == ESP_ERR_OTA_VALIDATE_FAILED || e == ESP_ERR_IMAGE_INVALID ? NET_ERR_VERIFY : NET_ERR_DOWNLOAD; s_state = NET_FAILED; return;
     }
     s_percent = 100;
+#if NET_HOSTED
+    ESP_LOGI(TAG, "installed: %s boots next | internal heap lowest %u KB; the worker's stack %u B never used", slot->label,
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024, (unsigned)uxTaskGetStackHighWaterMark(NULL) * (unsigned)sizeof(StackType_t));
+#else
     ESP_LOGI(TAG, "installed: %s boots next", slot->label);
+#endif
     s_state = NET_DONE;
 }
-#else
-/* (0.4.4, the big screens) the update check and the download are not here yet: they answer NOT YET (update.c) */
-static void do_check(void) { ESP_LOGI(TAG, "update check: not over Wi-Fi on this board yet"); s_err = NET_ERR_LATER; s_state = NET_FAILED; }
-static void do_install(void) { s_err = NET_ERR_LATER; s_state = NET_FAILED; }
+#endif
+#if NET_HOSTED
+/* (0.4.5, update.h) asked by update.c when the check found an update: would the download be let through? NET_ERR_NONE,
+   NET_ERR_RADIO_UPDATE (the radio chip's own update first) or NET_ERR_CABLE (the C6's stage: home_net_stage) */
+int net_port_install_may(void) {
+    const int sr = radio_hosted_stage_rule(esp_ota_get_next_update_partition(NULL));
+    return sr == HN_STAGE_FREE ? NET_ERR_NONE : sr == HN_STAGE_WAIT ? NET_ERR_RADIO_UPDATE : NET_ERR_CABLE;
+}
 #endif
 #if NET_HOSTED
 /* the station's off, finished (net_port_off, or the worker for an off it was owed): off the network, the C6's station
@@ -980,7 +1181,15 @@ void net_port_connect_start(const char *ssid, const char *pass) {
 int  net_port_connect_state(void) { return s_op == OP_CONNECT ? s_state : NET_IDLE; }
 void net_port_check_start(void) { begin(OP_CHECK); }
 int  net_port_check_state(const update_manifest_t **m) { if (s_op != OP_CHECK) return NET_IDLE; if (s_state == NET_DONE) *m = &s_m; return s_state; }
-void net_port_install_start(void) { s_percent = 0; begin(OP_INSTALL); }
+void net_port_install_start(void) { s_percent = 0; s_finishing = false; begin(OP_INSTALL); }
+/* (0.4.5 audit, update.h) CANCEL's ONE MOMENT settled: the abort made final unless the worker is past its last look (the bytes
+   all in, the image being checked and armed). Nothing is closed under the worker: stuck in a read or the TLS handshake, it
+   stops at its next look (do_install), and BACK TO TANK's net_port_off waits for it as for any op */
+bool net_port_cancel_settled(void) {
+    taskENTER_CRITICAL(&s_fin_mux); s_abort = true; const bool settled = !s_finishing; taskEXIT_CRITICAL(&s_fin_mux);
+    if (settled) ESP_LOGW(TAG, "CANCEL: no answer from the download yet - settled: it never arms the slot now");
+    return settled;
+}
 int  net_port_install_state(int *percent) { if (s_op != OP_INSTALL) return NET_IDLE; *percent = s_percent; return s_state; }
 #if NET_HOSTED
 void net_port_abort(void) { s_abort = true; if (s_op == OP_CONNECT && s_hn.up) esp_wifi_disconnect(); }   /* (only the station's own radio) */
@@ -988,6 +1197,7 @@ void net_port_abort(void) { s_abort = true; if (s_op == OP_CONNECT && s_hn.up) e
 void net_port_abort(void) { s_abort = true; if (s_op == OP_CONNECT) esp_wifi_disconnect(); }
 #endif
 int  net_port_fail_reason(void) { return s_err; }
+bool net_port_busy(void) { return s_state == NET_BUSY; }
 void net_port_off(void) {
     s_abort = true;
 #if NET_HOSTED

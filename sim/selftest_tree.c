@@ -73,6 +73,7 @@ static long sand_lum(int sy, int x0) {   /* the scene's sand brightness over 7 p
     for (int dx = -3; dx <= 3; dx++) { const uint16_t v = FB_SWAP16(sc[sy * TANK_W + x0 + dx]); a += ((v >> 11) << 3) * 30 + (((v >> 5) & 63) << 2) * 59 + ((v & 31) << 3) * 11; }
     return a / 700;
 }
+const char *render_shop_shelf_line(const tank_t *t, int item, char *out, size_t n);   /* (render.c, PT_SIM_SWITCHES) */
 static void own_pumpkin(void) { T.sd_unlocks |= SD_ITEM_PUMPKIN; tank_pumpkin_place(&T); tank_decor_raise(&T, I_PUMPKIN); }   /* (out of season: as an owner from October has it) */
 static int lum(uint16_t q) { q = FB_SWAP16(q); return ((q >> 11) << 3) * 30 + (((q >> 5) & 63) << 2) * 59 + ((q & 31) << 3) * 11; }   /* x100 */
 static void *tr_alloc64(size_t n) { void *p = NULL; return posix_memalign(&p, 64, n) ? NULL : p; }
@@ -540,8 +541,9 @@ int selftest_tree(void) {
                 TRF("K: grass %.2f: %d of %d holds on the tree (%.0f%%), %d on blades - want 20..45%% on the tree and the blades still most", GH[g], on_tree, holds, share * 100, blades);
             printf("tree K: grass %.2f, %d h: %d holds, %d on the tree's star (%.0f%%), %d on blades\n", GH[g], hours, holds, on_tree, share * 100, blades);
         }
-        {   /* ... and a tank with NO tree picks exactly as before: the draw never runs (no random number taken: the same picks, the same
-               sequence after them), with the castle's posts and the grass there, for hours; nor does a placement (a load, the shelf) with one */
+        {   /* ... and a tank with NO tree never draws for the star (0.4.5: the castle here has its own draw, THE PIECES' SHARE -
+               --selftest-sh-share C pins a tank with no piece picking exactly as before), with the castle's posts and the grass there, for
+               hours; nor does a placement (a load, the shelf) with one */
             fresh2(61, false); T.sd_balance = 2000; progression_buy(&T, 2); progression_buy(&T, 7);
             if (!tank_crit_in(&T, SD_ITEM_SEAHORSE)) tank_seahorse_place(&T);
             for (int b = 0; b < tank_veg_beds(&T); b++) tank_veg_set(&T, b, 0.35f);
@@ -556,6 +558,36 @@ int selftest_tree(void) {
             if (tank_debug_sh_tree_draws() != d1) TRF("K: a placement with a tree in drew for the star (the old rule there)");
             printf("tree K: no tree: %d picks over 3 h, the topper's draw %ld times; 20 placements with a tree in: %ld\n", moves, tank_debug_sh_tree_draws() - d0, tank_debug_sh_tree_draws() - d1);
         }
+    }
+    {   /* M (0.4.5 audit, the pages fix 3): THE SHOP MODAL'S LINE under IN THE TANK / ON THE SHELF. A season's piece in the tank and
+           LOCKED says LOCKED IN PLACE first (a hold on it opens nothing: what the keeper needs there) - the pumpkin out of season
+           today, the tree from January. The season's line stays on the shelf and unlocked; a locked castle and a growing plant
+           on the shelf as before */
+        fresh(4242); own_pumpkin(); char sub[28];
+        #define LINE(i_) render_shop_shelf_line(&T, (i_), sub, sizeof sub)
+        #define SAYS(i_, w_, what_) do { const char *l_ = LINE(i_); if (!l_ ? (w_) != NULL : !(w_) || strcmp(l_, (w_))) TRF("M: %s says '%s' (want '%s')", (what_), l_ ? l_ : "nothing", (w_) ? (w_) : "nothing"); } while (0)
+        const char *season = SD_PUMPKIN_IN_SHOP ? NULL : "NOT IN THE SHOP NOW";
+        SAYS(I_PUMPKIN, season, "the pumpkin in the tank, unlocked");
+        if (!progression_lock(&T, I_PUMPKIN, true)) TRF("M: the pumpkin would not lock");
+        SAYS(I_PUMPKIN, "LOCKED IN PLACE", "the pumpkin in the tank, LOCKED");
+        T.sd_shelved |= SD_ITEM_PUMPKIN;
+        SAYS(I_PUMPKIN, season, "the pumpkin on the shelf (its lock kept)");
+        T.sd_shelved &= ~SD_ITEM_PUMPKIN; progression_lock(&T, I_PUMPKIN, false);
+        if (!progression_buy(&T, I_TREE) && !(T.sd_unlocks & SD_ITEM_TREE)) { T.sd_balance += SD_PRICE_TREE; if (!progression_buy(&T, I_TREE)) TRF("M: no tree"); }
+        const char *tseason = SD_TREE_IN_SHOP ? NULL : "NOT IN THE SHOP NOW";
+        SAYS(I_TREE, tseason, "the tree in the tank, unlocked");
+        progression_lock(&T, I_TREE, true);
+        SAYS(I_TREE, "LOCKED IN PLACE", "the tree in the tank, LOCKED");
+        T.sd_shelved |= SD_ITEM_TREE;
+        SAYS(I_TREE, tseason, "the tree on the shelf");
+        T.sd_unlocks |= SD_ITEMS[2].bit; progression_lock(&T, 2, true);
+        SAYS(2, "LOCKED IN PLACE", "the castle in the tank, LOCKED");
+        T.sd_unlocks |= SD_ITEMS[0].bit; T.sd_shelved |= SD_ITEMS[0].bit;
+        SAYS(0, "GROWING", "the plant on the shelf");
+        #undef SAYS
+        #undef LINE
+        printf("tree M: the shop modal's line - a season's piece LOCKED in the tank says LOCKED IN PLACE; on the shelf and unlocked its season's line (%s); the castle, the plant as before\n",
+               season ? season : "none: in season");
     }
     render_set_scene_cache(NULL); render_set_vignette_cache(NULL); render_set_dirty_mask(NULL);
     remove(sav);

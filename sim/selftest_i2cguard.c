@@ -7,10 +7,13 @@
  *
  * The guard's loop is modeled as i2c_guard.c's end() and recover_locked() run it. The control: PT_I2C_OLDRULE=1 makes the
  * model decide by 0.4.3's rule (i2c_guard_should_recover_043) - the replay's limits must then FAIL (the Makefile runs it
- * and wants a failure). */
+ * and wants a failure). 0.4.5, the clears (section 9): PT_I2C_NOHOLDER=1 runs them without the touch chip's reset pin, as
+ * 0.4.4 had them - 9b and 9e must then FAIL; PT_I2C_NOWAIT=1 pulses with no wait - 9f and 9i must then FAIL (the Makefile
+ * checks exactly those). PT_I2C_BOOTSTUCK_ALL=1 refuses after a held boot on every board (65b9d9e9) - 9j must FAIL. */
 #include "../firmware/main/i2c_guard_rule.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static int fail;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL: i2cguard: " __VA_ARGS__); printf("\n"); fail++; } } while (0)
@@ -71,6 +74,60 @@ static int replay(bool old, int hold, model_t *m) {
     return m->recov;
 }
 
+/* 0.4.5 THE CLEARS (i2c_guard_clears_run) on a model bus: who holds SDA, and what lets it go.
+   MIDBYTE: a chip cut off mid-byte - the controller's reset or the nine clocks free it. TOUCH_HUNG: the watch's touch chip
+   ignoring the clock (12-13, 12-14/15: SDA low through every clock and every chip restart) - its reset pin frees it, the
+   line up while the chip is in reset. OTHER_HUNG: another chip the same way - nothing the guard has frees it. SELF_AT: a
+   hold that lets go by itself at a given time (a short hold, or another chip ending its own). Model time in us.
+   Controls: PT_I2C_NOHOLDER=1 runs the clears without the reset pin, as 0.4.4 - 9b and 9e must FAIL; PT_I2C_NOWAIT=1
+   pulses at the first recovery and at boot with no wait - 9f and 9i must FAIL (a hold that would have let go by itself
+   costs the keeper a press) */
+enum { H_NONE, H_MIDBYTE, H_TOUCH_HUNG, H_OTHER_HUNG, H_SELF_AT };
+typedef struct { int holder; int64_t release_at; int resets, softs, pulses; bool in_reset, go_at_sample; } bus_t;
+static bus_t bus(int holder, int64_t release_at) { bus_t b = { holder, release_at, 0, 0, 0, false, false }; return b; }
+static int64_t g_t;   /* the model's clock, us */
+static bool b_low_now(bus_t *b) { if (b->holder == H_SELF_AT && g_t >= b->release_at) b->holder = H_NONE; return b->holder != H_NONE; }
+static void b_reset(void *c) { bus_t *b = c; b->resets++; if (b->holder == H_MIDBYTE) b->holder = H_NONE; }
+static void b_soft(void *c)  { bus_t *b = c; b->softs++; if (b->holder == H_MIDBYTE) b->holder = H_NONE; }
+static void b_set(void *c, bool in_reset) { bus_t *b = c; b->in_reset = in_reset; if (in_reset) { b->pulses++; if (b->holder == H_TOUCH_HUNG) b->holder = H_NONE; } }
+static void b_sleep(void *c, int us) { (void)c; g_t += us; }
+static bool b_low(void *c) { bus_t *b = c; if (b->go_at_sample) { b->go_at_sample = false; b->holder = H_NONE; } return b_low_now(b); }   /* (go_at_sample: it lets go just as the line is read) */
+static bool b_free(void *c, int us) {
+    bus_t *b = c;
+    if (!b_low_now(b)) return true;
+    if (b->holder == H_SELF_AT && b->release_at <= g_t + us) { g_t = b->release_at; b->holder = H_NONE; return true; }
+    g_t += us; return false;
+}
+static bool s_noholder, s_nowait;
+static i2c_guard_clears_res_t clears(bus_t *b, bool may_pulse, int hold_wait_us, bool boot) {
+    i2c_guard_clears_t o = { boot ? NULL : b_reset, b_soft, s_noholder || !may_pulse ? NULL : b_set, b_sleep, b_low, b_free,
+                             s_nowait ? 0 : hold_wait_us, b };
+    return i2c_guard_clears_run(&o);
+}
+static bool may(bool parked, bool stuck_before) { return i2c_guard_holder_may_pulse(true, parked, s_nowait || stuck_before); }
+/* a run of the guard: a transaction every 50 ms for `secs` (from t0), the bus as `b` makes it; the recovery's pulse gated as
+   i2c_guard.c's recover_locked gates it. Returns the transactions refused */
+static long run_guard(model_t *m, bus_t *b, int64_t t0, double secs, int hang_kind, int64_t hang_at, int64_t release_at) {
+    m_init(m, false);
+    const int64_t step = 50000, end = t0 + (int64_t)(secs * 1e6);
+    for (int64_t t = t0; t < end; t += step) {
+        g_t = t;
+        if (t == hang_at) { b->holder = hang_kind; b->release_at = release_at; }
+        const bool low = b_low_now(b);
+        m_refuse(m, low);                             /* (refused or not, a held line is a failure: end() runs the rule) */
+        if (!low) { m_ok(m); continue; }
+        if (i2c_guard_rule_fail(&m->r, t, false, true)) {
+            m->polls++;
+            if (i2c_guard_rule_should_recover(&m->r, true)) {
+                m->recov++;
+                const bool freed = clears(b, may(false, m->stuck), 0, false).flags & I2C_CLEAR_FREED;
+                m->stuck = !freed;
+                i2c_guard_rule_recovered(&m->r, t, true, freed);
+            }
+        }
+    }
+    return m->refused;
+}
 int selftest_i2cguard(void) {
     const bool control = getenv("PT_I2C_OLDRULE") && atoi(getenv("PT_I2C_OLDRULE"));
     model_t m;
@@ -138,6 +195,71 @@ int selftest_i2cguard(void) {
       CHECK(short_hold == 0, "short holds: %d recoveries, want 0 (each let go within %d us)", short_hold, I2C_GUARD_HOLD_US);
       CHECK(lasting <= 30, "a lasting hold: %d recoveries in 3 h 10 min, want at most 30 (the back-off)", lasting); }
 
-    printf("i2cguard: %s (%d failures)%s\n", fail ? "FAILED" : "all checks pass", fail, control ? " [CONTROL: 0.4.3's rule]" : "");
+    /* 9. THE CLEARS (0.4.5) */
+    s_noholder = getenv("PT_I2C_NOHOLDER") && atoi(getenv("PT_I2C_NOHOLDER"));
+    s_nowait = getenv("PT_I2C_NOWAIT") && atoi(getenv("PT_I2C_NOWAIT"));
+    { bus_t b; i2c_guard_clears_res_t r; g_t = 0;
+      b = bus(H_MIDBYTE, 0); r = clears(&b, true, 0, false);
+      CHECK((r.flags & I2C_CLEAR_FREED) && b.pulses == 0, "9a: a chip mid-byte: freed %d, the touch chip reset %d times (want freed, never reset)", !!(r.flags & I2C_CLEAR_FREED), b.pulses);
+      b = bus(H_TOUCH_HUNG, 0); r = clears(&b, true, 0, false);
+      CHECK((r.flags & I2C_CLEAR_FREED) && (r.flags & I2C_CLEAR_CREDIT), "9b: the touch chip ignoring the clock: freed %d, credited %d (the clears ran: reset %d, soft %d, touch reset %d)",
+            !!(r.flags & I2C_CLEAR_FREED), !!(r.flags & I2C_CLEAR_CREDIT), b.resets, b.softs, b.pulses);
+      CHECK(b.pulses <= 1 && b.resets == 1 && b.softs == 1 && !b.in_reset, "9b: the order: reset %d, soft %d, touch reset %d, left in reset %d (want 1, 1, at most once, let go)", b.resets, b.softs, b.pulses, b.in_reset);
+      CHECK(s_noholder || (r.before == 1 && r.in_reset == 0 && r.after == 0), "9b: the samples %d %d %d, want low, free in reset, free", r.before, r.in_reset, r.after);
+      b = bus(H_OTHER_HUNG, 0); r = clears(&b, true, 0, false);
+      CHECK(!(r.flags & (I2C_CLEAR_FREED | I2C_CLEAR_CREDIT)), "9c: another chip ignoring the clock: said freed or credited the touch chip");
+      CHECK(s_noholder || ((r.flags & I2C_CLEAR_HOLDER) && b.pulses == 1 && r.in_reset == 1 && r.after == 1), "9c: another chip: pulsed %d times, samples %d %d %d (want once, low low low)", b.pulses, r.before, r.in_reset, r.after);
+      b = bus(H_NONE, 0); r = clears(&b, true, 0, false);
+      CHECK((r.flags & I2C_CLEAR_FREED) && !(r.flags & (I2C_CLEAR_SOFT | I2C_CLEAR_HOLDER | I2C_CLEAR_SELF)), "9d: a free bus: the clears ran past the controller's reset (soft %d, touch %d)", !!(r.flags & I2C_CLEAR_SOFT), b.pulses);
+      /* 9f: THE BOOT'S WAIT - a hold that lets go by itself 400 ms in: no pulse, not credited (the clocks first, then the wait) */
+      g_t = 0; b = bus(H_SELF_AT, 400000); r = clears(&b, !s_noholder, I2C_GUARD_BOOT_HOLD_US, true);
+      CHECK(s_noholder || ((r.flags & I2C_CLEAR_FREED) && b.pulses == 0 && !(r.flags & I2C_CLEAR_CREDIT)), "9f: a hold that let go by itself 400 ms into the boot's wait: pulsed %d times, credited %d (want none)", b.pulses, !!(r.flags & I2C_CLEAR_CREDIT));
+      /* ... and the touch chip hung at boot: pulsed after the wait, credited */
+      g_t = 0; b = bus(H_TOUCH_HUNG, 0); r = clears(&b, true, I2C_GUARD_BOOT_HOLD_US, true);
+      CHECK(s_noholder || ((r.flags & I2C_CLEAR_CREDIT) && (s_nowait || g_t >= I2C_GUARD_BOOT_HOLD_US)), "9f: the touch chip hung at boot: credited %d after %lld us (want credited, after the %d us wait)",
+            !!(r.flags & I2C_CLEAR_CREDIT), (long long)g_t, I2C_GUARD_BOOT_HOLD_US);
+      /* 9g: ATTRIBUTION - a line that lets go by itself after the release (in the 5 ms wait): freed, NOT credited */
+      g_t = 0; b = bus(H_SELF_AT, 2000 + I2C_GUARD_HOLDER_LOW_US + 2000); r = clears(&b, true, 0, true);   /* (the boot: 2 ms of clocks, the 10 ms low, 2 ms into the wait) */
+      CHECK(s_noholder || ((r.flags & I2C_CLEAR_FREED) && (r.flags & I2C_CLEAR_SELF) && !(r.flags & I2C_CLEAR_CREDIT) && r.in_reset == 1),
+            "9g: a line that let go after the release: freed %d, self %d, credited %d, in reset %d (want freed, self, not credited, low in reset)",
+            !!(r.flags & I2C_CLEAR_FREED), !!(r.flags & I2C_CLEAR_SELF), !!(r.flags & I2C_CLEAR_CREDIT), r.in_reset);
+      /* ... one that lets go just before the pulse (between the clocks' check and the sample): the chip is not pulsed */
+      g_t = 0; b = bus(H_OTHER_HUNG, 0); b.go_at_sample = true; r = clears(&b, true, 0, false);
+      CHECK(s_noholder || (b.pulses == 0 && (r.flags & I2C_CLEAR_FREED) && (r.flags & I2C_CLEAR_SELF)), "9g: a line free just before the pulse: pulsed %d times (want 0)", b.pulses); }
+    /* 9h: THE DROWSE GATE - a chip its owner holds in reset is never pulsed; nor one whose hold has not outlived a recovery */
+    CHECK(!i2c_guard_holder_may_pulse(true, true, true), "9h: the touch chip held in reset on purpose (the drowse) would be pulsed");
+    CHECK(!i2c_guard_holder_may_pulse(false, false, true), "9h: a board with no pin would be pulsed");
+    CHECK(s_nowait || !may(false, false), "9h: the first recovery of a hold would pulse");
+    CHECK(i2c_guard_holder_may_pulse(true, false, true), "9h: a hold that outlived a recovery would not be pulsed");
+    /* 9j: THE BOOT ON A BOARD WITH NO PIN (the 1.8, the pendant, the square) is 794222f7's step for step, whatever the bus:
+          the clocks, then the first probe goes to the driver - no wait, no pulse, nothing refused. Control:
+          PT_I2C_BOOTSTUCK_ALL=1 refuses after a held boot on every board, as 65b9d9e9 did - 9j must FAIL */
+    { const bool all = getenv("PT_I2C_BOOTSTUCK_ALL") && atoi(getenv("PT_I2C_BOOTSTUCK_ALL"));
+      for (int held = 0; held < 2; held++) for (int parked = 0; parked < 2; parked++) {
+          char got[64], want[64];
+          snprintf(want, sizeof want, "clocks probe->driver");                 /* 794222f7: i2c_guard_boot_clear, then probe_chips */
+          const bool pulse = i2c_guard_boot_may_pulse(false, parked, held);
+          const bool stuck = all ? held : i2c_guard_boot_leaves_stuck(false, held);
+          snprintf(got, sizeof got, "clocks%s probe->%s", pulse ? " wait pulse" : "", stuck ? "REFUSED" : "driver");
+          CHECK(!strcmp(got, want), "9j: a board with no pin, the bus %s%s: boot \"%s\", want 794222f7's \"%s\"", held ? "held" : "free", parked ? " (after a deep sleep)" : "", got, want);
+      }
+      /* ... and the watch still pulses and refuses after a held boot */
+      CHECK(i2c_guard_boot_may_pulse(true, false, true) && i2c_guard_boot_leaves_stuck(true, true) && !i2c_guard_boot_may_pulse(true, true, true),
+            "9j: the watch's boot: pulse %d, refuse %d, pulse after a deep sleep %d (want 1 1 0)", i2c_guard_boot_may_pulse(true, false, true),
+            i2c_guard_boot_leaves_stuck(true, true), i2c_guard_boot_may_pulse(true, true, true)); }
+    if (!control) { model_t m9; bus_t b9 = bus(H_NONE, 0);
+      /* 9e: the watch's night of 12-14/15: the touch chip hung at hour 9, 18.5 h more */
+      const int64_t hang = 9LL * 3600 * 1000000;
+      const long refused = run_guard(&m9, &b9, 0, 9 * 3600 + 18.5 * 3600, H_TOUCH_HUNG, hang, 0);
+      printf("i2cguard: the watch's night of 12-14/15 (the touch chip hung 18.5 h): %d recoveries, %ld transactions refused, the touch chip reset %d times; the watch refused 1,549,061 and was hard-rebooted\n",
+             m9.recov, refused, b9.pulses);
+      CHECK(b9.holder == H_NONE && m9.recov <= 2 && refused <= 2 * I2C_GUARD_GAP_US / 50000 + 1 && b9.pulses == 1,
+            "9e: the hung touch chip: %d recoveries, %ld refused, %d pulses, the bus %s (want at most 2 recoveries, at most %lld refused - the 4 s before the second - one pulse, free)",
+            m9.recov, refused, b9.pulses, b9.holder == H_NONE ? "free" : "STILL HELD", (long long)(2 * I2C_GUARD_GAP_US / 50000 + 1));
+      /* 9i: a hold of 1 s in the run (past the 5 ms poll, short of the second recovery): let go by itself, never pulsed */
+      b9 = bus(H_NONE, 0);
+      run_guard(&m9, &b9, 0, 60, H_SELF_AT, 10LL * 1000000, 11LL * 1000000);
+      CHECK(b9.pulses == 0 && b9.holder == H_NONE, "9i: a 1 s hold in the run: the touch chip pulsed %d times (want 0: it let go by itself, a press kept)", b9.pulses); }
+    printf("i2cguard: %s (%d failures)%s\n", fail ? "FAILED" : "all checks pass", fail, control ? " [CONTROL: 0.4.3's rule]" : s_noholder ? " [CONTROL: no touch reset]" : s_nowait ? " [CONTROL: no wait before the pulse]" : "");
     return fail ? 1 : 0;
 }

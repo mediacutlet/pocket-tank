@@ -18,4 +18,8 @@ void brightness_restore(void);           /* a preview undone: the level last sav
 void brightness_cycle(void);             /* 100 -> 60 -> 30 -> 100; saved */
 void brightness_save(void);              /* re-save after an NVS erase (reset) */
 void brightness_apply(bool night);       /* once per frame: pushes a changed target to the panel */
+#ifdef TANK_P4
+void brightness_director_raw(void);      /* the director's `bright` / `bldty` wrote the panel: the picture's light-off share is 1
+                                            (undimmed, as the floors were measured) until the next level change (0.4.5) */
+#endif
 #endif

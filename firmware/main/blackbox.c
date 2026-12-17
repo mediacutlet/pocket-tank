@@ -1,5 +1,6 @@
 /* blackbox.c - THE BLACK BOX (blackbox.h has what it keeps; blackbox_ring.h where and how). */
 #include "blackbox.h"
+#include "director.h"
 #include "display_port.h"
 #include "i2c_guard.h"
 #include "version.h"
@@ -46,7 +47,10 @@ static bool crumb_ok(void) { return s_crumb.magic == CRUMB_MAGIC && s_crumb.sum 
 /* ---- a panic, waiting in RTC memory for the next boot to write it ---- */
 typedef struct { uint32_t magic; uint16_t crc, pad; bb_panic_t p; } rpanic_t;
 #define PANIC_MAGIC 0x50414E43u          /* "PANC" */
+#define OTHER_MAGIC 0x4F544852u          /* "OTHR" */
 RTC_NOINIT_ATTR static rpanic_t s_rp;
+RTC_NOINIT_ATTR static rpanic_t s_ro;    /* (0.4.5) THE OTHER CORE at a watchdog's panic (BB_PANIC_OTHER): 72 B of RTC memory, none internal */
+static bool s_have_other;
 
 /* ---- the flash ---- */
 static const esp_partition_t *s_part;
@@ -83,6 +87,8 @@ void blackbox_boot_begin(void) {
         s_panic = s_rp.p; s_have_panic = true; s_boot.flags |= BB_BF_PANIC;
     }
     s_rp.magic = 0;
+    s_have_other = s_have_panic && s_ro.magic == OTHER_MAGIC && s_ro.crc == bb_crc16(&s_ro.p, sizeof s_ro.p);   /* (never alone: it rides
+                                                                       with the panic it was taken at; written from RTC memory at the commit) */
     s_boot.panel_restarts = panel_restarts;
     memset(&s_crumb, 0, sizeof s_crumb);
     s_crumb.magic = CRUMB_MAGIC; s_crumb.phase = BB_PH_BOOT; s_crumb.panel_restarts = panel_restarts; s_crumb.late_restarts = late_restarts;
@@ -119,6 +125,7 @@ void blackbox_boot_commit(bool restarting) {
     s_boot.crumb_i2c = i2c_guard_prev_inflight(); s_boot.crumb_i2c_fails = i2c_guard_prev_fails();
     if (i2c_guard_boot_stuck()) s_boot.flags |= BB_BF_BUS_STUCK;
     if (i2c_guard_boot_freed()) s_boot.flags |= BB_BF_BUS_FREED;
+    s_boot.touch_rst = i2c_guard_boot_touch();
     if (restarting) s_boot.flags |= BB_BF_NO_PANEL;
     s_boot.panel_restarts = s_crumb.panel_restarts;
     if (!restarting && s_boot.tries > 0 && display_port_panel_up()) { s_crumb.panel_restarts = 0; crumb_seal(); }   /* the board answered and its panel
@@ -128,6 +135,8 @@ void blackbox_boot_commit(bool restarting) {
     if (!bb_ring_append(&s_boots, &s_boot, BB_T_BOOT)) { ESP_LOGW(TAG, "the boot record could not be written"); return; }
     s_boot_seq = s_boots.seq;
     if (s_have_panic && !bb_ring_append(&s_boots, &s_panic, BB_T_PANIC)) ESP_LOGW(TAG, "the panic record could not be written");
+    else if (s_have_other) { bb_panic_t o = s_ro.p; if (!bb_ring_append(&s_boots, &o, BB_T_PANIC)) ESP_LOGW(TAG, "the other core's record could not be written"); }
+    s_ro.magic = 0;
     ESP_LOGI(TAG, "boot %lu recorded: reset reason %d (ROM %02x/%02x), the run before %s%s | %lu boots and %lu heartbeats kept (director `blackbox`)",
              (unsigned long)s_boot_seq, s_boot.reset, s_boot.rom0, s_boot.rom1,
              s_boot.flags & BB_BF_CRUMB ? bb_phase_name(s_boot.crumb_phase) : "left no breadcrumb (a power-on)", s_have_panic ? ", WITH A PANIC RECORD" : "",
@@ -167,8 +176,52 @@ void blackbox_rwdt_disarm(void) {
 /* ---- the panic: wrapped (-Wl,--wrap=esp_panic_handler). panicHandler has put the flash cache back before this runs
    (esp_system/port/panic_handler.c), and nothing here waits or prints: the record, then ESP-IDF's own handler ---- */
 void __real_esp_panic_handler(panic_info_t *info);
+#if __XTENSA__
+static void walk(bb_panic_t *p, uint16_t *crc, const XtExcFrame *f) {   /* the backtrace from an exception frame, the CRC kept true at each step */
+    esp_backtrace_frame_t fr = { .pc = f->pc, .sp = f->a1, .next_pc = f->a0, .exc_frame = (void *)f };
+    p->bt[p->nbt++] = esp_cpu_process_stack_pc(fr.pc);
+    *crc = bb_crc16(p, sizeof *p);
+    while (p->nbt < 8 && fr.next_pc && esp_stack_ptr_is_sane(fr.sp) && esp_backtrace_get_next_frame(&fr)) {
+        p->bt[p->nbt++] = esp_cpu_process_stack_pc(fr.pc);
+        *crc = bb_crc16(p, sizeof *p);
+    }
+}
+#endif
+/* THE OTHER CORE (0.4.5, the second watch's 11-29 INTERRUPT WATCHDOG: core 0 unresponsive, and its record held no frame of
+   the culprit - a core spinning on a lock the other core held shows only the wait). On a watchdog's panic, a second record:
+   the other core's task, and where it was when ESP-IDF kept its frame. The interrupt watchdog reaches both cores (each routes
+   it, esp_int_wdt_cpu_init), and the core that does not handle the panic saves its frame in g_exc_frames before it waits
+   (panic_handler.c); by now it is stalled, its stack untouched. The task watchdog panics on the starved core alone: the
+   other core's task is all there is. Nothing here waits, locks or allocates; RTC memory only, sealed before the walk */
+extern bool g_twdt_isr;                  /* (task_wdt.c: set by its abort; IDF 5.4.1 hands that panic over as a FAULT, never as TWDT) */
+static void other_core(const panic_info_t *info) {
+    s_ro.magic = 0;
+    if (info->exception != PANIC_EXCEPTION_IWDT && !(info->exception == PANIC_EXCEPTION_FAULT && g_twdt_isr)) return;
+    if (info->core < 0 || info->core >= portNUM_PROCESSORS || portNUM_PROCESSORS < 2) return;
+    const int oc = !info->core;
+    bb_panic_t *p = &s_ro.p;
+    memset(p, 0, sizeof *p);
+    p->core = (uint8_t)oc; p->exception = (uint8_t)((info->exception == PANIC_EXCEPTION_IWDT ? PANIC_EXCEPTION_IWDT : PANIC_EXCEPTION_TWDT) | BB_PANIC_OTHER);
+    TaskHandle_t t = xTaskGetCurrentTaskHandleForCore(oc);
+    const char *nm = t ? pcTaskGetName(t) : NULL;
+    for (int i = 0; nm && i < (int)sizeof p->task - 1 && esp_ptr_byte_accessible(nm + i) && nm[i]; i++) p->task[i] = nm[i];
+    s_ro.crc = bb_crc16(p, sizeof *p); s_ro.magic = OTHER_MAGIC;
+#if __XTENSA__
+    const XtExcFrame *f = g_exc_frames[oc];
+    if (f && esp_ptr_byte_accessible(f) && esp_ptr_byte_accessible((const uint8_t *)f + sizeof *f - 1)) {
+        p->pc = f->pc; p->exccause = (uint8_t)f->exccause;
+        s_ro.crc = bb_crc16(p, sizeof *p);
+        walk(p, &s_ro.crc, f);
+    }
+#endif
+}
+static volatile bool s_in_panic;          /* (0.4.5, the blind review) a fault inside the records below re-enters this handler (panic_handler.c
+                                             has no guard): the second time, the records are left as they stand and ESP-IDF's handler runs */
 void __wrap_esp_panic_handler(panic_info_t *info) {
+    if (s_in_panic) { __real_esp_panic_handler(info); return; }
+    s_in_panic = true;
     bb_panic_t *p = &s_rp.p;
+    s_ro.magic = 0;
     memset(p, 0, sizeof *p);
     if (info) {
         p->core = (uint8_t)info->core; p->exception = (uint8_t)info->exception; p->pc = (uint32_t)info->addr;
@@ -183,18 +236,12 @@ void __wrap_esp_panic_handler(panic_info_t *info) {
         s_rp.crc = bb_crc16(p, sizeof *p); s_rp.magic = PANIC_MAGIC;   /* sealed before the stack walk: a walk that faults on a broken
                                                                          stack still leaves the PC and the task */
 #if __XTENSA__
-        if (fr_ok) {
-            esp_backtrace_frame_t fr = { .pc = f->pc, .sp = f->a1, .next_pc = f->a0, .exc_frame = f };
-            p->bt[p->nbt++] = esp_cpu_process_stack_pc(fr.pc);
-            s_rp.crc = bb_crc16(p, sizeof *p);
-            while (p->nbt < 8 && fr.next_pc && esp_stack_ptr_is_sane(fr.sp) && esp_backtrace_get_next_frame(&fr)) {
-                p->bt[p->nbt++] = esp_cpu_process_stack_pc(fr.pc);
-                s_rp.crc = bb_crc16(p, sizeof *p);
-            }
-        }
+        if (fr_ok) walk(p, &s_rp.crc, f);
 #endif
     }
     s_rp.crc = bb_crc16(p, sizeof *p); s_rp.magic = PANIC_MAGIC;
+    if (info) other_core(info);          /* (after this core's record is whole: a walk that faults there re-enters the handler, which
+                                            then leaves both records as they stand - the second sealed at its last good step) */
     __real_esp_panic_handler(info);
 }
 
@@ -223,6 +270,9 @@ static void beat(int ev, const bb_state_t *s, int64_t now) {
     s_last_beat = now;
 }
 void blackbox_event(int ev, const bb_state_t *s) { beat(ev, s, esp_timer_get_time()); }
+#if I2C_GUARD_HOLDER
+static uint32_t s_prev_credits, s_prev_pulses;   /* (0.4.5) the touch chip's resets as the last beat saw them (the boot's own count at BOOTED) */
+#endif
 void blackbox_tick(int64_t now, const bb_state_t *s) {
     if (!s_on || !s_committed) return;
     const uint32_t f = i2c_guard_fails(), r = i2c_guard_recoveries();
@@ -235,11 +285,22 @@ void blackbox_tick(int64_t now, const bb_state_t *s) {
     else if (s->night != s_prev_night) ev = s->night ? BB_EV_LIGHT_OFF : BB_EV_LIGHT_ON;
     else if (s->link != s_prev_link) ev = s->link ? BB_EV_LINK_UP : BB_EV_LINK_DOWN;
     else if (s->heals != s_prev_heals) ev = BB_EV_PANEL_HEAL;
+#if I2C_GUARD_HOLDER
+    else if (i2c_guard_holder_credits() != s_prev_credits) ev = BB_EV_TOUCH_HELD_BUS;   /* (0.4.5) before the recovery's own edge: it says more */
+    else if (i2c_guard_holder_pulses() != s_prev_pulses) ev = BB_EV_TOUCH_RESET_NOT;
+#endif
     else if (r != s_prev_recov) ev = BB_EV_I2C_RECOVER;
     else if (f - s_prev_fails >= 3 && now - s_last_burst >= 60000000LL) { ev = BB_EV_I2C_BURST; s_last_burst = now; }
     else if (now - s_last_beat >= (int64_t)BB_BEAT_S * 1000000) ev = BB_EV_TICK;
     if (ev >= 0 && ev != BB_EV_TICK) s_last_edge = now;
 beat_now:
+#if I2C_GUARD_HOLDER
+    if (ev == BB_EV_BOOTED) {   /* (the second review) the boot record holds the boot clear's pulse only: any after it - the board probe's
+                                   recoveries, the time before this first tick - is a heartbeat event at the next edge */
+        const uint8_t bt = i2c_guard_boot_touch();
+        s_prev_pulses = bt & I2C_GUARD_BT_FIRED ? 1 : 0; s_prev_credits = bt & I2C_GUARD_BT_CREDIT ? 1 : 0;
+    } else if (ev == BB_EV_TOUCH_HELD_BUS || ev == BB_EV_TOUCH_RESET_NOT) { s_prev_credits = i2c_guard_holder_credits(); s_prev_pulses = i2c_guard_holder_pulses(); }
+#endif
     s_have_prev = true; s_prev_night = s->night; s_prev_link = s->link; s_prev_heals = s->heals; s_prev_recov = r; s_prev_fails = f;
     if (ev >= 0) beat(ev, s, now);
 }
@@ -274,6 +335,12 @@ static void wall(uint32_t t, char *b, size_t n) {       /* UTC, without newlib's
     snprintf(b, n, "%04hu-%02hu-%02hu %02hu:%02hu UTC", (unsigned short)(yoe + era * 400 + (m <= 2)), (unsigned short)m, (unsigned short)d,
              (unsigned short)(sec / 3600), (unsigned short)(sec / 60 % 60));   /* (short: the compiler can bound the text) */
 }
+/* THE PRINTOUT'S PACE (0.4.4, 11-29): `blackbox all` printed ~1,000 lines from the tank task in one go, and the console's
+   UART at 115200 takes ~20 s for them - the task watchdog's whole span: the second watch restarted on it twice (boots 31-33,
+   the tank task stuck in uart_tx_char). Every 8 lines the task yields a tick and feeds its watchdog, as `shot` does
+   (director.c). The short printout (`blackbox`, ~90 lines, the help page's tank check) was never near it */
+static uint32_t s_lines;
+static void paced(void) { if ((++s_lines & 7) == 0) { vTaskDelay(1); device_wdt_feed(); } }
 static void print_beat(const bb_beat_t *b, const char *lead) {
     char u[16], w[48];
     dur(b->up_s, u, sizeof u); wall(b->wall, w, sizeof w);
@@ -282,12 +349,13 @@ static void print_beat(const bb_beat_t *b, const char *lead) {
              b->state & BB_S_NIGHT ? "light OFF " : "light on ", b->state & BB_S_LINK ? "linked " : "", b->state & BB_S_GRACE ? "IN THE SLEEP'S GRACE " : "",
              b->state & BB_S_CABLE ? "on the cable " : "on battery ", b->state & BB_S_CHARGING ? "charging " : "", b->state & BB_S_NO_PANEL ? "NO PANEL " : "",
              b->state & BB_S_LOCKED ? "touch locked " : "", b->pct == 255 ? "? " : "", b->pct == 255 ? 0 : b->pct, b->mv, b->heap_kb, b->i2c_fails, b->i2c_last, b->i2c_tmo, b->i2c_recov, b->fps, b->heals);
+    paced();
 }
 typedef struct { uint32_t n, cap; bb_boot_t *boot; bb_beat_t *last; bool *has; } coll_t;
 static void collect_boot(const void *rec, void *ctx) {
     coll_t *c = ctx; const bb_hdr_t *h = rec;
     if (h->type == BB_T_BOOT && c->n < c->cap) { memcpy(&c->boot[c->n], rec, sizeof(bb_boot_t)); c->has[c->n] = false; c->n++; }
-    else if (h->type == BB_T_PANIC && c->n && c->n <= c->cap) {    /* a panic follows its boot: kept in the boot's spare room for the printout */
+    else if (h->type == BB_T_PANIC && !(((const bb_panic_t *)rec)->exception & BB_PANIC_OTHER) && c->n && c->n <= c->cap) {    /* a panic follows its boot: kept in the boot's spare room for the printout */
         const bb_panic_t *p = rec; bb_boot_t *b = &c->boot[c->n - 1];
         memcpy(b->spare, &p->pc, 4); b->spare[4] = 1;
     }
@@ -301,8 +369,15 @@ static void print_panic(const void *rec, void *ctx) {
     if (p->h.type != BB_T_PANIC) return;
     char bt[8 * 12 + 1]; size_t o = 0; bt[0] = 0;
     for (int i = 0; i < p->nbt && i < 8; i++) o += (size_t)snprintf(bt + o, sizeof bt - o, " 0x%08lx", (unsigned long)p->bt[i]);
+    if (p->exception & BB_PANIC_OTHER) {   /* (0.4.5; not "PANIC (record": the site's tank check reads those lines as crashes) */
+        if (p->nbt) ESP_LOGW(TAG, "    the other core then (record %lu): core %u, task '%.11s', cause %u, PC 0x%08lx | backtrace%s", (unsigned long)p->h.seq, p->core, p->task, p->exccause, (unsigned long)p->pc, bt);
+        else ESP_LOGW(TAG, "    the other core then (record %lu): core %u, task '%.11s' (no frame kept: a task watchdog's, or the core was stalled before it saved one)", (unsigned long)p->h.seq, p->core, p->task);
+        paced();
+        return;
+    }
     ESP_LOGW(TAG, "  PANIC (record %lu): core %u, task '%.11s', exception %u, cause %u, PC 0x%08lx, address 0x%08lx | backtrace%s  (decode: xtensa-esp32s3-elf-addr2line -pfiaC -e pocket_tank.elf <addresses>)",
              (unsigned long)p->h.seq, p->core, p->task, p->exception, p->exccause, (unsigned long)p->pc, (unsigned long)p->excvaddr, bt);
+    paced();
 }
 static void print_beat_cb(const void *rec, void *ctx) { (void)ctx; print_beat(rec, "  "); }
 void blackbox_print(bool all) {
@@ -326,6 +401,11 @@ void blackbox_print(bool all) {
                  (unsigned long)b->h.seq, b->ver, (unsigned long)__builtin_bswap32(b->build), rst_name(b->reset), rom_name(b->rom0), rom_name(b->rom1), wake_name(b->wake),
                  b->tries == 1 ? "at once" : b->tries ? "after retries" : "NEVER", b->flags & BB_BF_BUS_STUCK ? (b->flags & BB_BF_BUS_FREED ? " | the I2C bus was STUCK, freed" : " | the I2C bus was STUCK, NOT freed") : "",
                  b->flags & BB_BF_NO_PANEL ? " | NO PANEL: restarted" : "", b->spare[4] ? "A PANIC RECORD FOLLOWS" : "");
+#if I2C_GUARD_HOLDER
+        if (b->touch_rst)   /* (0.4.5) */
+            ESP_LOGI(TAG, "  boot clear: touch reset%s%s%s", b->touch_rst & I2C_GUARD_BT_CREDIT ? ": THE TOUCH CHIP HELD THE BUS" : b->touch_rst & I2C_GUARD_BT_FIRED ? ": not it" : "",
+                     b->touch_rst & I2C_GUARD_BT_SELF ? " | let go by itself" : "", b->touch_rst & I2C_GUARD_BT_PARKED ? " | in reset since a deep sleep, not pulsed" : "");
+#endif
         if (b->flags & BB_BF_CRUMB)
             ESP_LOGI(TAG, "  the run before it was %s, up %s, %lu frames, %u I2C failures%s", bb_phase_name(b->crumb_phase), up, (unsigned long)b->crumb_frames,
                      b->crumb_i2c_fails, b->crumb_i2c ? " - STOPPED INSIDE an I2C transaction" : "");
@@ -338,6 +418,7 @@ void blackbox_print(bool all) {
         else ESP_LOGI(TAG, "  PMIC at boot: not read");
         if (c.has[i]) print_beat(&c.last[i], "  its last heartbeat: ");
         else ESP_LOGI(TAG, "  its last heartbeat: none kept");
+        paced(); paced();       /* (a boot is up to 6 lines) */
     }
     bb_ring_walk(&s_boots, 0, print_panic, NULL);
     ESP_LOGI(TAG, "heartbeats, oldest first:");
@@ -362,5 +443,13 @@ void blackbox_test(const char *what) {
         ESP_LOGW(TAG, "test: a panic on purpose - the next boot writes its record");
         vTaskDelay(pdMS_TO_TICKS(100));
         abort();
-    } else ESP_LOGW(TAG, "blackbox test rwdt | blackbox test panic");
+    } else if (!strcmp(what, "iwdt")) {   /* (0.4.5) this core's interrupts off past the interrupt watchdog's 300 ms: the next boot
+                                             shows the panic and THE OTHER CORE's record after it */
+        ESP_LOGW(TAG, "test: interrupts off on core %d for 2 s - the interrupt watchdog should restart the chip", xPortGetCoreID());
+        vTaskDelay(pdMS_TO_TICKS(100));
+        portDISABLE_INTERRUPTS();
+        esp_rom_delay_us(2000000);
+        portENABLE_INTERRUPTS();
+        ESP_LOGE(TAG, "test: the interrupt watchdog did NOT fire");
+    } else ESP_LOGW(TAG, "blackbox test rwdt | blackbox test panic | blackbox test iwdt");
 }

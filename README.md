@@ -33,7 +33,7 @@ wall clear last explore time day  ->  seek_food urgency 8
 
 This repo is the complete project: the trained model, the distillation
 pipeline that made it, a PC simulator, and the firmware. The current release
-is **v0.4.4** (alpha).
+is **v0.4.5** (alpha).
 
 **Just want a tank?** Get one of the boards below, open the
 [install page](https://pocketank.com/install/) in Chrome or Edge, and click
@@ -67,9 +67,9 @@ motion sensor and a battery. Same fish, same shop, same saves on all four.
 
 ![The same tank on the 1.8, the pendant, the watch and the square](docs/media/sim-four-boards.png)
 
-Builds for two big screens (the Waveshare ESP32-P4 10.1 and the M5Stack
-Tab5) are in the tree and still in progress; they are not on the install
-page yet.
+Builds for four big screens (the Waveshare ESP32-P4 10.1, 8 and 7 inch,
+and the M5Stack Tab5) are in the tree and still in progress; they are not
+on the install page yet.
 
 ## The numbers
 

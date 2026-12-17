@@ -87,16 +87,11 @@ static bool rtc_write(const struct tm *t) {
 #endif
 }
 
-static time_t build_unix(void) {                        /* "Aug 21 2026" "10:15:00" */
-    static const char mon[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
-    char ms[4] = {0}; int d = 1, y = 2026, hh = 0, mm = 0, ss = 0;
-    sscanf(__DATE__, "%3s %d %d", ms, &d, &y); sscanf(__TIME__, "%d:%d:%d", &hh, &mm, &ss);
-    struct tm t; memset(&t, 0, sizeof t);
-    const char *m = strstr(mon, ms);
-    t.tm_mon = m ? (int)((m - mon) / 3) : 0; t.tm_mday = d; t.tm_year = y - 1900;
-    t.tm_hour = hh; t.tm_min = mm; t.tm_sec = ss;
-    return mktime(&t);
-}
+#ifndef PT_BUILD_UNIX   /* (int-045 review) the fallback reads the build machine's local time as UTC: never on a board */
+#error "PT_BUILD_UNIX missing: tankcore's CMakeLists.txt gives this file the configure's UTC second (rtc_judge.h THE BUILD TIME)"
+#endif
+static time_t build_unix(void) { return (time_t)rtcj_build_unix(); }   /* (0.4.5: UTC - rtc_judge.h THE BUILD TIME; was the build Mac's
+                                                                        local __DATE__ / __TIME__ through mktime as if UTC, 5 h behind) */
 void rtc_port_seed(int64_t not_before) {
     time_t at = build_unix();
     if (not_before > (int64_t)at) at = (time_t)not_before;

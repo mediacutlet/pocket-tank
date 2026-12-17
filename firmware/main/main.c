@@ -2708,6 +2708,13 @@ static void tank_task(void *arg) {
                     loading = now - s_load_t0 < 15000000LL;
                     if (!loading) { s_loaded = true; ESP_LOGW(TAG, "loading: 15 s and the loop is not whole - the tank as it is"); }
                 } else if (s_load_t0) { s_loaded = true; ESP_LOGI(TAG, "loading: the tank is ready after %lld ms", (now - s_load_t0) / 1000); }
+#ifdef TANK_P4
+                /* (0.4.5, Strato 12-17: "the tank froze for a second and then completely restarted") A START WITH THE LIGHT OFF has no
+                   boot show, as on the pocket boards: there the grass loop's warming opens LOADING on the first frame and the dark ends it.
+                   The big screens run no loop, so the show stayed owed and played, 1.7 s of still picture first, at the first lights-on -
+                   minutes or days after the start. light_known: the tick has read the light the save left */
+                else if (tank.light_known && tank.night) { s_loaded = true; ESP_LOGI(TAG, "loading: started with the light off - no boot show, now or at the first light"); }
+#endif
             }
             s_loading_last = loading;
             touch_port_set_quiet(loading);             /* the boot show takes no tap (0.4, the 11-02 sweep) */
